@@ -1,0 +1,6 @@
+{
+  "name": "StemForge",
+  "description": "Web app leggera per separare tracce audio tramite intelligenza artificiale nel browser, mixare stem in tempo reale con forme d'onda interattive, EQ, riverbero ed esportazione WAV.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": []
+}
