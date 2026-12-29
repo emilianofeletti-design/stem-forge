@@ -17,6 +17,7 @@ import {
   type SeparationEngine,
   type SeparationMode,
   type SeparationProgress,
+  type Stage1Profile,
   type StemControlState,
   type StemId,
 } from './types/audio';
@@ -55,8 +56,9 @@ export default function App() {
   const abortRef = useRef<AbortController | null>(null);
   const cachedSourceRef = useRef<CachedAudioSource | null>(null);
 
-  const [separationMode, setSeparationMode] = useState<SeparationMode>('10-stems');
-  const [separationEngine, setSeparationEngine] = useState<SeparationEngine>('roformer');
+  const [separationMode, setSeparationMode] = useState<SeparationMode>('4-stems');
+  const [separationEngine, setSeparationEngine] = useState<SeparationEngine>('cascade');
+  const [stage1Profile, setStage1Profile] = useState<Stage1Profile>('ensemble');
   const [track, setTrack] = useState<SeparatedTrack | null>(null);
   const [stemControls, setStemControls] = useState<Record<StemId, StemControlState>>(
     () => createInitialStemControls()
@@ -170,12 +172,13 @@ export default function App() {
     [track, engine]
   );
 
-  // Separate an already-decoded AudioBuffer using BS-RoFormer-SW, HTDemucs 6-Stem, or Fast STFT DSP
+  // Separate an already-decoded AudioBuffer using Cascata Pro (UVR -> BS-RoFormer), BS-RoFormer, HTDemucs, or DSP
   const runSeparation = useCallback(
     async (
       source: CachedAudioSource,
       mode: SeparationMode,
-      engineType: SeparationEngine
+      engineType: SeparationEngine,
+      s1Profile: Stage1Profile = stage1Profile
     ) => {
       abortRef.current?.abort();
       const controller = new AbortController();
@@ -194,6 +197,7 @@ export default function App() {
           sourceUrl: source.sourceUrl,
           thumbnailUrl: source.thumbnailUrl,
           mode,
+          stage1Profile: s1Profile,
           onProgress: (p: SeparationProgress) => setSeparationProgress(p),
           signal: controller.signal,
         };
@@ -243,27 +247,42 @@ export default function App() {
         setSeparationProgress(null);
       }
     },
-    [engine]
+    [engine, stage1Profile]
   );
 
   const handleChangeSeparationMode = useCallback(
     (nextMode: SeparationMode) => {
       setSeparationMode(nextMode);
       if (cachedSourceRef.current && track && track.mode !== nextMode) {
-        void runSeparation(cachedSourceRef.current, nextMode, separationEngine);
+        void runSeparation(cachedSourceRef.current, nextMode, separationEngine, stage1Profile);
       }
     },
-    [track, separationEngine, runSeparation]
+    [track, separationEngine, stage1Profile, runSeparation]
   );
 
   const handleChangeSeparationEngine = useCallback(
     (nextEngine: SeparationEngine) => {
       setSeparationEngine(nextEngine);
       if (cachedSourceRef.current && track && track.engineUsed !== nextEngine) {
-        void runSeparation(cachedSourceRef.current, separationMode, nextEngine);
+        void runSeparation(cachedSourceRef.current, separationMode, nextEngine, stage1Profile);
       }
     },
-    [track, separationMode, runSeparation]
+    [track, separationMode, stage1Profile, runSeparation]
+  );
+
+  const handleChangeStage1Profile = useCallback(
+    (nextProfile: Stage1Profile) => {
+      setStage1Profile(nextProfile);
+      if (
+        cachedSourceRef.current &&
+        track &&
+        separationEngine === 'cascade' &&
+        nextProfile !== stage1Profile
+      ) {
+        void runSeparation(cachedSourceRef.current, separationMode, 'cascade', nextProfile);
+      }
+    },
+    [track, separationEngine, separationMode, stage1Profile, runSeparation]
   );
 
   // Process a raw lossless AudioBuffer directly (e.g. from StereoPcmRecorder)
@@ -680,6 +699,8 @@ export default function App() {
           onChangeSeparationMode={handleChangeSeparationMode}
           separationEngine={separationEngine}
           onChangeSeparationEngine={handleChangeSeparationEngine}
+          stage1Profile={stage1Profile}
+          onChangeStage1Profile={handleChangeStage1Profile}
           separationProgress={separationProgress}
           errorMessage={errorMessage}
           onDismissError={() => setErrorMessage(null)}
@@ -723,18 +744,22 @@ export default function App() {
                   <span aria-hidden="true">·</span>
                   <span
                     className={`font-mono ${
-                      track.engineUsed === 'roformer'
-                        ? 'text-[#6EE7B7]'
-                        : track.engineUsed === 'htdemucs'
-                          ? 'text-[#7DD3FC]'
-                          : 'text-[#94A3B8]'
+                      track.engineUsed === 'cascade'
+                        ? 'text-[#FBD3C2]'
+                        : track.engineUsed === 'roformer'
+                          ? 'text-[#6EE7B7]'
+                          : track.engineUsed === 'htdemucs'
+                            ? 'text-[#7DD3FC]'
+                            : 'text-[#94A3B8]'
                     }`}
                   >
-                    {track.engineUsed === 'roformer'
-                      ? `BS-RoFormer Pro (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
-                      : track.engineUsed === 'htdemucs'
-                        ? `HTDemucs (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
-                        : 'DSP Veloce'}
+                    {track.engineUsed === 'cascade'
+                      ? `Cascata Pro (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
+                      : track.engineUsed === 'roformer'
+                        ? `BS-RoFormer (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
+                        : track.engineUsed === 'htdemucs'
+                          ? `HTDemucs (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
+                          : 'DSP Veloce'}
                   </span>
                   {track.bpm && (
                     <>
@@ -753,6 +778,20 @@ export default function App() {
                   aria-label="Cambia motore di separazione sul brano corrente"
                   className="flex items-center gap-1 rounded-md bg-[#0B0D10] p-0.5"
                 >
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={track.engineUsed === 'cascade'}
+                    disabled={Boolean(separationProgress)}
+                    onClick={() => handleChangeSeparationEngine('cascade')}
+                    className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                      track.engineUsed === 'cascade'
+                        ? 'bg-[#E85D2A]/25 text-[#FBD3C2]'
+                        : 'text-[#8A94A3] hover:text-white'
+                    }`}
+                  >
+                    Cascata Pro
+                  </button>
                   <button
                     type="button"
                     role="radio"
@@ -1040,10 +1079,10 @@ export default function App() {
         >
           <div>
             <h3 className="text-sm font-semibold text-[#F3F5F7]">
-              Separazione AI 4 / 6 / 8 / 10 Stem nel browser
+              Pipeline a Cascata UVR + BS-RoFormer (4→10 Stem)
             </h3>
             <p className="mt-1.5 text-xs leading-relaxed text-[#8A94A3]">
-              Integra i modelli open-source BS-RoFormer-SW 6-Stem e Meta HTDemucs 6-Stem tramite ONNX Runtime Web (WebGPU/WASM) con cache locale OPFS, più scomposizione batteria (Cassa, Rullante/Tom, Piatti), 3 chitarre (L/R/Solista) e motore DSP veloce offline.
+              Di default separa in 4 stem con pipeline sequenziale stile MVSEP/UVR5: Stadio 1 isola Voce e Strumentale con UVR MDX-Net (Voc_FT, Metal HQ5 o Ensemble coerente in fase), poi Stadio 2 esegue BS-RoFormer-SW solo sulla base senza voce con cache OPFS per espandere istantaneamente a 6, 8 o 10 stem.
             </p>
           </div>
           <div>

@@ -3,9 +3,11 @@ import {
   createInitialClickSettings,
   type SeparatedTrack,
   type SeparationProgress,
+  type Stage1Profile,
   type StemId,
 } from '../types/audio';
 import { detectBpmAndOffset, generateClickBuffer } from './clickTrack';
+import { getMdxCacheStatus, runStage1VocalSeparation } from './mdxSeparator';
 import { isModelCachedInOpfs, loadOrFetchModelBytes } from './modelCache';
 import {
   ROFORMER_CHUNK_SAMPLES,
@@ -22,7 +24,7 @@ import {
   type SeparateOptions,
 } from './stemSeparator';
 
-export type NeuralModelId = 'roformer' | 'htdemucs';
+export type NeuralModelId = 'cascade' | 'roformer' | 'htdemucs';
 
 // Open-source MIT browser-ready ONNX models on Hugging Face (CORS-enabled)
 const ROFORMER_URL =
@@ -62,9 +64,15 @@ const sessionPool = new Map<
   { session: import('onnxruntime-web/webgpu').InferenceSession; backend: 'webgpu' | 'wasm' }
 >();
 
-// Separate per-track stem caches for RoFormer and HTDemucs so 4/6/8/10 switching is instant
+// Cache resampled 44.1 kHz buffers so WeakMap caches hit even when source is 48 kHz
+const resampled44Cache = new WeakMap<AudioBuffer, AudioBuffer>();
+// Separate per-track stem caches so 4/6/8/10 stem re-separation is instant
 const roformerTrackCache = new WeakMap<AudioBuffer, NeuralSixStems>();
 const htdemucsTrackCache = new WeakMap<AudioBuffer, NeuralSixStems>();
+const cascadeTrackCache = new WeakMap<
+  AudioBuffer,
+  Partial<Record<Stage1Profile, NeuralSixStems>>
+>();
 
 async function loadOrt(): Promise<OrtModule> {
   if (!ortModulePromise) {
@@ -100,9 +108,11 @@ export async function detectWebGpuSupport(): Promise<boolean> {
 export async function getNeuralCacheStatus(): Promise<{
   roformerCached: boolean;
   htdemucsCached: boolean;
+  vocFtCached: boolean;
+  metalHq5Cached: boolean;
   hasWebGpu: boolean;
 }> {
-  const [roformerCached, htdemucsGpuCached, htdemucsWasmCached, hasWebGpu] =
+  const [roformerCached, htdemucsGpuCached, htdemucsWasmCached, mdx, hasWebGpu] =
     await Promise.all([
       sessionPool.has(ROFORMER_CACHE_KEY)
         ? Promise.resolve(true)
@@ -113,11 +123,14 @@ export async function getNeuralCacheStatus(): Promise<{
       sessionPool.has(HTDEMUCS_WASM_KEY)
         ? Promise.resolve(true)
         : isModelCachedInOpfs(HTDEMUCS_WASM_KEY),
+      getMdxCacheStatus(),
       detectWebGpuSupport(),
     ]);
   return {
     roformerCached,
     htdemucsCached: htdemucsGpuCached || htdemucsWasmCached,
+    vocFtCached: mdx.vocFtCached,
+    metalHq5Cached: mdx.metalHq5Cached,
     hasWebGpu,
   };
 }
@@ -238,13 +251,18 @@ async function resampleTo44100Stereo(source: AudioBuffer): Promise<AudioBuffer> 
   if (source.sampleRate === MODEL_SAMPLE_RATE && source.numberOfChannels >= 2) {
     return source;
   }
+  const hit = resampled44Cache.get(source);
+  if (hit) return hit;
+
   const targetLen = Math.max(1, Math.round(source.duration * MODEL_SAMPLE_RATE));
   const offline = new OfflineAudioContext(2, targetLen, MODEL_SAMPLE_RATE);
   const src = offline.createBufferSource();
   src.buffer = source;
   src.connect(offline.destination);
   src.start(0);
-  return offline.startRendering();
+  const rendered = await offline.startRendering();
+  resampled44Cache.set(source, rendered);
+  return rendered;
 }
 
 /**
@@ -255,7 +273,9 @@ async function runRoformerInference(
   sourceBuffer: AudioBuffer,
   audioCtx: BaseAudioContext,
   onProgress?: (p: SeparationProgress) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  progressRange: [number, number] = [28, 86],
+  labelPrefix = 'BS-RoFormer-SW 6-Stem'
 ): Promise<NeuralSixStems> {
   const cached = roformerTrackCache.get(sourceBuffer);
   if (cached) {
@@ -331,10 +351,12 @@ async function runRoformerInference(
 
     const etaStr =
       avgSegMs > 0 ? formatEta(((numSegments - seg) * avgSegMs) / 1000) : '';
-    const pct = Math.round(28 + (seg / numSegments) * 58);
+    const pct = Math.round(
+      progressRange[0] + (seg / numSegments) * (progressRange[1] - progressRange[0])
+    );
     onProgress?.({
       stage: 'separating',
-      label: `BS-RoFormer-SW 6-Stem · segmento ${seg + 1}/${numSegments} (${backend === 'webgpu' ? 'WebGPU' : 'WASM'}${etaStr})...`,
+      label: `${labelPrefix} · segmento ${seg + 1}/${numSegments} (${backend === 'webgpu' ? 'WebGPU' : 'WASM'}${etaStr})...`,
       percent: pct,
     });
     await yieldToUI();
@@ -599,22 +621,170 @@ function sumStereoBuffers(
 }
 
 /**
- * Unified Neural Stem Separator supporting both SOTA BS-RoFormer-SW 6-Stem and HTDemucs 6-Stem,
- * with hybrid 8-stem Drum Kit and 10-stem 3-Guitar spatial sub-splitters on the isolated stems.
+ * Reabsorbs Stage 2's residual `vocals` stem (guitar harmonics / lead bends left on the
+ * already vocal-free instrumental) back into `guitar` and `other` using a smooth local
+ * energy ratio so zero holes are punched in distorted guitars while keeping Stage 1 vocals pure.
+ */
+function reabsorbResidualVocals(
+  audioCtx: BaseAudioContext,
+  residual: AudioBuffer,
+  guitar: AudioBuffer,
+  other: AudioBuffer
+): { guitar: AudioBuffer; other: AudioBuffer } {
+  const len = residual.length;
+  const sr = residual.sampleRate;
+  const rL = residual.getChannelData(0);
+  const rR = residual.numberOfChannels > 1 ? residual.getChannelData(1) : rL;
+  const gL = guitar.getChannelData(0);
+  const gR = guitar.numberOfChannels > 1 ? guitar.getChannelData(1) : gL;
+  const oL = other.getChannelData(0);
+  const oR = other.numberOfChannels > 1 ? other.getChannelData(1) : oL;
+
+  const newGuitar = audioCtx.createBuffer(2, len, sr);
+  const newOther = audioCtx.createBuffer(2, len, sr);
+  const ngL = newGuitar.getChannelData(0);
+  const ngR = newGuitar.getChannelData(1);
+  const noL = newOther.getChannelData(0);
+  const noR = newOther.getChannelData(1);
+
+  // Smooth RMS envelope (~25 ms time constant) to route residual stably with zero zipper noise
+  const alpha = 1 - Math.exp(-1 / (0.025 * sr));
+  let envG = 1e-4;
+  let envO = 1e-4;
+
+  for (let i = 0; i < len; i++) {
+    const gAmp = 0.5 * (Math.abs(gL[i]) + Math.abs(gR[i]));
+    const oAmp = 0.5 * (Math.abs(oL[i]) + Math.abs(oR[i]));
+    envG += alpha * (gAmp - envG);
+    envO += alpha * (oAmp - envO);
+
+    // Slight bias toward guitar since distorted guitar harmonics are the #1 false-positive vocal bleed
+    const wg = envG * 1.35 + 1e-6;
+    const wo = envO + 1e-6;
+    const ratioG = wg / (wg + wo);
+    const ratioO = 1 - ratioG;
+
+    ngL[i] = gL[i] + rL[i] * ratioG;
+    ngR[i] = gR[i] + rR[i] * ratioG;
+    noL[i] = oL[i] + rL[i] * ratioO;
+    noR[i] = oR[i] + rR[i] * ratioO;
+  }
+
+  return { guitar: newGuitar, other: newOther };
+}
+
+/**
+ * MVSEP/UVR5-style Two-Stage Cascaded Pipeline:
+ *   Stage 1: Dedicated UVR MDX-Net Vocal/Instrumental isolation (Voc_FT, Metal HQ5, or Ensemble)
+ *            producing exact phase-coherent `instrumental = mix - vocals`.
+ *   Stage 2: BS-RoFormer-SW 6-Stem runs EXCLUSIVELY on the vocal-free `instrumental`,
+ *            so vocals can never bleed into guitar, piano, drums, bass, or other.
+ *            Residual "vocal" energy detected on Stage 2 is cleanly reabsorbed into guitar/other.
+ */
+async function runCascadeInference(
+  sourceBuffer: AudioBuffer,
+  audioCtx: BaseAudioContext,
+  stage1Profile: Stage1Profile,
+  onProgress?: (p: SeparationProgress) => void,
+  signal?: AbortSignal
+): Promise<NeuralSixStems> {
+  const cachedByProfile = cascadeTrackCache.get(sourceBuffer);
+  if (cachedByProfile?.[stage1Profile]) {
+    onProgress?.({
+      stage: 'separating',
+      label: 'Riutilizzo stem Cascata Pro dalla memoria...',
+      percent: 86,
+    });
+    return cachedByProfile[stage1Profile]!;
+  }
+
+  const [ort, webgpuAvailable, stereo44] = await Promise.all([
+    loadOrt(),
+    detectWebGpuSupport(),
+    resampleTo44100Stereo(sourceBuffer),
+  ]);
+
+  if (signal?.aborted) {
+    throw new DOMException('Separazione annullata', 'AbortError');
+  }
+
+  // Stage 1: Dedicated vocal/instrumental isolation
+  const stage1 = await runStage1VocalSeparation(
+    ort,
+    stereo44,
+    audioCtx,
+    stage1Profile,
+    webgpuAvailable,
+    [4, 42],
+    onProgress,
+    signal
+  );
+
+  // Stage 2: BS-RoFormer-SW 6-Stem on the vocal-free instrumental!
+  onProgress?.({
+    stage: 'analyzing',
+    label: 'Stadio 2 · avvio BS-RoFormer-SW 6-Stem sullo strumentale senza voce...',
+    percent: 44,
+  });
+
+  const stage2 = await runRoformerInference(
+    stage1.instrumental,
+    audioCtx,
+    onProgress,
+    signal,
+    [46, 87],
+    'Stadio 2 (BS-RoFormer su strumentale)'
+  );
+
+  // Energy-conserving reabsorption of Stage 2 false-positive vocal harmonics into guitar/other
+  const { guitar, other } = reabsorbResidualVocals(
+    audioCtx,
+    stage2.stems.vocals,
+    stage2.stems.guitar,
+    stage2.stems.other
+  );
+
+  const result: NeuralSixStems = {
+    sampleRate: MODEL_SAMPLE_RATE,
+    backend: stage1.backend === 'webgpu' && stage2.backend === 'webgpu' ? 'webgpu' : stage2.backend,
+    stems: {
+      vocals: stage1.vocals,
+      drums: stage2.stems.drums,
+      bass: stage2.stems.bass,
+      guitar,
+      piano: stage2.stems.piano,
+      other,
+    },
+  };
+
+  const entry = cascadeTrackCache.get(sourceBuffer) ?? {};
+  entry[stage1Profile] = result;
+  cascadeTrackCache.set(sourceBuffer, entry);
+  return result;
+}
+
+/**
+ * Unified Neural Stem Separator supporting:
+ *   - 'cascade' (default): Stage 1 UVR MDX-Net Vocals/Inst -> Stage 2 BS-RoFormer-SW on Instrumental
+ *   - 'roformer': Single-pass BS-RoFormer-SW 6-Stem
+ *   - 'htdemucs': Single-pass Meta HTDemucs 6-Stem
+ * With hybrid 8-stem Drum Kit and 10-stem 3-Guitar spatial sub-splitters on the isolated stems.
  */
 export async function separateAudioBufferNeural(
   sourceBuffer: AudioBuffer,
   audioCtx: BaseAudioContext,
   modelId: NeuralModelId,
-  options: SeparateOptions
+  options: SeparateOptions & { stage1Profile?: Stage1Profile }
 ): Promise<SeparatedTrack> {
-  const { onProgress, signal, mode } = options;
+  const { onProgress, signal, mode, stage1Profile = 'ensemble' } = options;
   const activeStems = SEPARATION_MODE_CONFIG[mode].stems;
 
   const neural =
-    modelId === 'roformer'
-      ? await runRoformerInference(sourceBuffer, audioCtx, onProgress, signal)
-      : await runHtdemucsInference(sourceBuffer, audioCtx, onProgress, signal);
+    modelId === 'cascade'
+      ? await runCascadeInference(sourceBuffer, audioCtx, stage1Profile, onProgress, signal)
+      : modelId === 'roformer'
+        ? await runRoformerInference(sourceBuffer, audioCtx, onProgress, signal)
+        : await runHtdemucsInference(sourceBuffer, audioCtx, onProgress, signal);
 
   const outBuffers: Partial<Record<StemId, AudioBuffer>> = {};
   outBuffers.vocals = neural.stems.vocals;

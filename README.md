@@ -8,11 +8,14 @@ Tutta l'elaborazione audio gira direttamente nel browser tramite **Web Audio API
 
 ## Funzionalità principali
 
-- **3 Motori di separazione AI & DSP selezionabili nel browser**:
-  - **BS-RoFormer Pro (predefinito — SOTA open-source)**: esegue **BS-RoFormer-SW 6-Stem** (`elicwhite/bs-roformer-sw-6stem-onnx` / `jarredou/BS-ROFO-SW-Fixed`, licenza MIT) via `onnxruntime-web` (**WebGPU** o **WASM**) con salvataggio streaming su disco in **OPFS** (~336 MB al primo avvio). Garantisce separazione di livello da studio tra **voce, chitarra, basso, batteria, piano e altri strumenti**, anche su rock/metal densi e chitarre distorte.
-  - **HTDemucs 6-Stem**: rete neurale alternativa **Meta HTDemucs 6-Stem** in ONNX (più leggera, ~136–272 MB in cache OPFS).
-  - **Modalità 4 / 6 / 8 / 10 Stem Pro**:
-    - **4 Stem**: Voce, Batteria, Basso, Strumenti.
+- **4 Motori di separazione AI & DSP nel browser (predefinito: 4 Stem con Cascata Pro)**:
+  - **Cascata Pro (predefinito — pipeline sequenziale a 2 stadi stile MVSEP/UVR5)**:
+    - **Stadio 1 (Voce / Strumentale dedicato)**: isola la voce tramite **UVR MDX-Net** (`UVR-MDX-NET-Voc_FT` 66 MB, `UVR_MDX_NET_Inst_HQ_5_FT_Metal` 59 MB per chitarre distorte, oppure **Ensemble coerente in fase** di entrambi, con Denoise automatico su WebGPU) generando uno strumentale privo di voce (`Strumentale = Mix − Voce`).
+    - **Stadio 2 (Strumenti su base senza voce)**: esegue **BS-RoFormer-SW 6-Stem** *esclusivamente* sullo strumentale pulito dello Stadio 1, evitando il rientro vocale nelle chitarre e riassorbendo le armoniche residue di chitarra (conservazione dell'energia).
+  - **BS-RoFormer 6-Stem (passata singola)**: esegue direttamente **BS-RoFormer-SW 6-Stem** (`elicwhite/bs-roformer-sw-6stem-onnx` / `jarredou/BS-ROFO-SW-Fixed`, ~336 MB in cache OPFS).
+  - **HTDemucs 6-Stem**: rete neurale alternativa **Meta HTDemucs 6-Stem** in ONNX (~136–272 MB in cache OPFS).
+  - **Modalità 4 → 6 / 8 / 10 Stem (ri-separazione istantanea)**:
+    - **4 Stem (predefinito)**: Voce, Batteria, Basso, Strumenti.
     - **6 Stem**: Voce, Batteria, Basso, **Chitarra**, **Piano & Tastiere**, Altri Strumenti.
     - **8 Stem**: 6 Stem + scomposizione della batteria neurale in **Cassa (Kick)**, **Rullante & Tom** e **Piatti & Hi-Hat**.
     - **10 Stem Pro**: 8 Stem + scomposizione spaziale della chitarra neurale in **Chitarra Ritmica L**, **Chitarra Ritmica R** e **Chitarra Solista**.
@@ -90,7 +93,8 @@ Il progetto include già:
 
 Distribuito con licenza **MIT**. Vedi il file [LICENSE](./LICENSE) per i dettagli.
 
-Modelli e runtime open-source utilizzati lato client (tutti con licenza MIT):
-- **BS-RoFormer-SW 6-Stem** (`jarredou/BS-ROFO-SW-Fixed`, esportazione ONNX FP16 da `elicwhite/bs-roformer-sw-6stem-onnx`)
-- **HTDemucs 6-Stem** (Meta Research `facebookresearch/demucs`, esportazioni ONNX `kramp/htdemucs-6s-webgpu-onnx` e `StemSplitio/htdemucs-6s-onnx`)
-- **ONNX Runtime Web** (`microsoft/onnxruntime`)
+Modelli e runtime open-source utilizzati lato client:
+- **UVR MDX-Net (`Voc_FT` / `Inst_HQ_5_FT_Metal`)** (Ultimate Vocal Remover — Anjok07 & aufr33, architettura kuielab MDX-Net, mirror `aaatmy/uvr-mdx-net-onnx` e fine-tune `ArtyomSubDiv/UVR_MDX_NET_Inst_HQ_5_FT_Metal`)
+- **BS-RoFormer-SW 6-Stem** (`jarredou/BS-ROFO-SW-Fixed`, esportazione ONNX FP16 da `elicwhite/bs-roformer-sw-6stem-onnx`, MIT)
+- **HTDemucs 6-Stem** (Meta Research `facebookresearch/demucs`, esportazioni ONNX `kramp/htdemucs-6s-webgpu-onnx` e `StemSplitio/htdemucs-6s-onnx`, MIT)
+- **ONNX Runtime Web** (`microsoft/onnxruntime`, MIT)
