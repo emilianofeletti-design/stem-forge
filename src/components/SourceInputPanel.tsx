@@ -1,6 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Disc3,
   FileAudio,
   Info,
   Link2,
@@ -13,7 +12,6 @@ import {
   X,
 } from 'lucide-react';
 import type { SeparationProgress, YouTubeMetadata } from '../types/audio';
-import { DEMO_TRACKS } from '../audio/demoTracks';
 import {
   StaticHostingFallbackError,
   YouTubeBotCheckError,
@@ -24,12 +22,10 @@ import {
 } from '../audio/youtubeHelper';
 
 interface SourceInputPanelProps {
-  activeTrackId: string | null;
   separationProgress: SeparationProgress | null;
   errorMessage: string | null;
   onDismissError: () => void;
   onCancelSeparation: () => void;
-  onLoadDemo: (demoId: string) => void;
   onProcessAudioFile: (
     file: File,
     meta?: {
@@ -53,17 +49,15 @@ interface SourceInputPanelProps {
   fileInputRef: React.RefObject<HTMLInputElement | null>;
 }
 
-type InputTab = 'youtube' | 'file' | 'demo';
+type InputTab = 'youtube' | 'file';
 
 const ENDPOINT_STORAGE_KEY = 'stemforge_custom_extractor_url';
 
 export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
-  activeTrackId,
   separationProgress,
   errorMessage,
   onDismissError,
   onCancelSeparation,
-  onLoadDemo,
   onProcessAudioFile,
   onProcessArrayBuffer,
   fileInputRef,
@@ -467,20 +461,6 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
             <FileAudio className="h-3.5 w-3.5" />
             File locale
           </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'demo'}
-            onClick={() => setActiveTab('demo')}
-            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-              activeTab === 'demo'
-                ? 'bg-[#22262E] text-white'
-                : 'text-[#8A94A3] hover:text-white'
-            }`}
-          >
-            <Disc3 className="h-3.5 w-3.5" />
-            Demo Studio
-          </button>
         </div>
       </div>
 
@@ -738,40 +718,6 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
           >
             Scegli file audio
           </button>
-        </div>
-      )}
-
-      {/* Tab 3: Built-In Multi-Stem Demo Tracks */}
-      {activeTab === 'demo' && (
-        <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-3">
-          {DEMO_TRACKS.map((demo) => {
-            const isActive = activeTrackId === `demo_${demo.id}`;
-            return (
-              <button
-                key={demo.id}
-                type="button"
-                disabled={isBusy}
-                onClick={() => onLoadDemo(demo.id)}
-                className={`flex flex-col items-start rounded-lg border p-3.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
-                  isActive
-                    ? 'border-[#E85D2A]/80 bg-[#1B1F27]'
-                    : 'border-white/[0.08] bg-[#0F1216] hover:border-white/[0.18]'
-                }`}
-              >
-                <div className="flex w-full items-center justify-between gap-2">
-                  <span className="text-sm font-semibold text-[#F8FAFC]">
-                    {demo.title}
-                  </span>
-                  <span className="font-mono text-[11px] tabular-nums text-[#8A94A3]">
-                    {demo.durationLabel}
-                  </span>
-                </div>
-                <span className="mt-1 text-xs text-[#8A94A3]">
-                  {demo.genre} · {demo.bpm} BPM · {demo.keySignature}
-                </span>
-              </button>
-            );
-          })}
         </div>
       )}
 

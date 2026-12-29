@@ -12,7 +12,6 @@ Tutta l'elaborazione audio gira direttamente nel browser tramite **Web Audio API
 - **Sorgenti audio flessibili**:
   - **Link YouTube**: player integrato con cattura audio diretta dalla scheda del browser (`getDisplayMedia`), registrazione da ingresso/loopback, supporto a un endpoint estrattore personale opzionale, oppure estrazione diretta quando avviata con il server Node incluso (`npm run dev`).
   - **File locali**: drag & drop di MP3, WAV, FLAC, M4A e OGG.
-  - **Tracce Demo Studio**: 3 brani multitraccia generati via `OfflineAudioContext` per testare subito mixer, FX ed esportazione.
 - **Forme d'onda interattive HiDPI**: scrubbing preciso con clic e trascinamento, timeline master, **Loop A–B** e controllo velocità (`0.75×` – `1.25×`).
 - **Mixer multitraccia**: Volume in dB, **Mute (M)**, **Solo (S)**, Panoramica Stereo, Mandata Riverbero e misuratori RMS in tempo reale per ogni stem.
 - **Processore Effetti (EQ & Riverbero)**:

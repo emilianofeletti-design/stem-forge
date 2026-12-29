@@ -12,7 +12,6 @@ import {
   type StemId,
 } from './types/audio';
 import { StemAudioEngine } from './audio/audioEngine';
-import { generateDemoTrack } from './audio/demoTracks';
 import { separateAudioBuffer } from './audio/stemSeparator';
 import { renderAndDownloadWav } from './audio/wavExporter';
 import { SourceInputPanel } from './components/SourceInputPanel';
@@ -77,45 +76,6 @@ export default function App() {
       engine.dispose();
     };
   }, [engine]);
-
-  // Load initial studio demo track so the mixer is immediately playable
-  const loadDemo = useCallback(
-    async (demoId: string) => {
-      abortRef.current?.abort();
-      engine.pause();
-      setIsPlaying(false);
-      setErrorMessage(null);
-      setSeparationProgress({
-        stage: 'analyzing',
-        label: 'Sintesi tracce studio multitraccia...',
-        percent: 38,
-      });
-
-      try {
-        const nextTrack = await generateDemoTrack(demoId);
-        engine.loadTrack(nextTrack);
-        engine.applyStemControls(INITIAL_STEM_CONTROLS);
-        engine.applyMasterFx(INITIAL_MASTER_FX);
-
-        setTrack(nextTrack);
-        setStemControls(INITIAL_STEM_CONTROLS);
-        setMasterFx(INITIAL_MASTER_FX);
-        setActivePresetId('original');
-        setCurrentTime(0);
-        setLoopEnabled(false);
-        setLoopRange([0, Math.min(8, nextTrack.duration * 0.5)]);
-      } catch {
-        setErrorMessage('Impossibile generare la traccia demo sul browser corrente.');
-      } finally {
-        setSeparationProgress(null);
-      }
-    },
-    [engine]
-  );
-
-  useEffect(() => {
-    void loadDemo('notte-analogica');
-  }, [loadDemo]);
 
   // Real-time playback animation loop (playhead + meters + loop A-B enforcement)
   useEffect(() => {
@@ -488,9 +448,8 @@ export default function App() {
         id="studio"
         className="mx-auto flex max-w-[1400px] flex-col gap-6 px-4 py-6 sm:px-6 lg:px-8"
       >
-        {/* Source Input Hub: YouTube / File / Studio Demo */}
+        {/* Source Input Hub: YouTube / File */}
         <SourceInputPanel
-          activeTrackId={track?.id ?? null}
           separationProgress={separationProgress}
           errorMessage={errorMessage}
           onDismissError={() => setErrorMessage(null)}
@@ -498,14 +457,13 @@ export default function App() {
             abortRef.current?.abort();
             setSeparationProgress(null);
           }}
-          onLoadDemo={(id) => void loadDemo(id)}
           onProcessAudioFile={(file, meta) => void handleProcessAudioFile(file, meta)}
           onProcessArrayBuffer={(buf, meta) => void processArrayBuffer(buf, meta)}
           fileInputRef={fileInputRef}
         />
 
         {/* Multi-Track Mixer & Interactive Waveforms */}
-        {track && (
+        {track ? (
           <section
             aria-label="Mixer tracce separate"
             className="overflow-hidden rounded-xl border border-white/[0.08] bg-[#14171C]"
@@ -654,6 +612,25 @@ export default function App() {
                 />
               ))}
             </div>
+          </section>
+        ) : (
+          <section
+            aria-label="Nessuna traccia caricata"
+            className="flex flex-col items-center justify-center rounded-xl border border-dashed border-white/[0.1] bg-[#14171C]/60 px-6 py-14 text-center"
+          >
+            <h2 className="text-base font-semibold text-[#F3F5F7]">
+              Nessun brano caricato nel mixer
+            </h2>
+            <p className="mt-1.5 max-w-md text-sm text-[#8A94A3]">
+              Incolla un link YouTube qui sopra oppure carica un file audio dal dispositivo per separare Voce, Batteria, Basso e Strumenti con forme d’onda interattive.
+            </p>
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="mt-5 rounded-lg bg-[#E85D2A] px-5 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#D45121] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E85D2A]"
+            >
+              Carica file audio
+            </button>
           </section>
         )}
 

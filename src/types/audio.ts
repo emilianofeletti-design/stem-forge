@@ -41,7 +41,7 @@ export interface SeparatedTrack {
   id: string;
   title: string;
   artist: string;
-  sourceType: 'youtube' | 'file' | 'capture' | 'demo';
+  sourceType: 'youtube' | 'file' | 'capture';
   sourceUrl?: string;
   thumbnailUrl?: string;
   duration: number;
