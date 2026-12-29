@@ -1,22 +1,24 @@
 import React from 'react';
 import { Download, Loader2 } from 'lucide-react';
-import type { StemControlState, StemId } from '../types/audio';
+import type { ClickSettings, StemControlState, StemId } from '../types/audio';
 
 interface ExportPanelProps {
   trackTitle: string;
   sampleRate: number;
   activeStems: StemId[];
+  clickSettings: ClickSettings;
   includeFx: boolean;
-  exportingTarget: 'mix' | StemId | null;
+  exportingTarget: 'mix' | 'click' | StemId | null;
   stemControls: Record<StemId, StemControlState>;
   onToggleIncludeFx: (val: boolean) => void;
-  onExport: (target: 'mix' | StemId) => void;
+  onExport: (target: 'mix' | 'click' | StemId) => void;
 }
 
 export const ExportPanel: React.FC<ExportPanelProps> = ({
   trackTitle,
   sampleRate,
   activeStems,
+  clickSettings,
   includeFx,
   exportingTarget,
   stemControls,
@@ -31,7 +33,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
       <div className="flex flex-col gap-4 border-b border-white/[0.07] pb-4 lg:flex-row lg:items-center lg:justify-between">
         <div>
           <h2 className="text-base font-semibold text-[#F3F5F7]">
-            Esportazione Tracce WAV ({activeStems.length} Stem)
+            Esportazione Tracce WAV ({activeStems.length} Stem + Click)
           </h2>
           <p className="mt-0.5 text-xs text-[#8A94A3]">
             {trackTitle} · PCM Stereo 16-bit · {(sampleRate / 1000).toFixed(1)} kHz · Rendering offline nel browser
@@ -63,7 +65,9 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
             ) : (
               <>
                 <Download className="h-4 w-4" />
-                Scarica Mix Completo
+                {clickSettings.enabled
+                  ? 'Scarica Mix + Click'
+                  : 'Scarica Mix Completo'}
               </>
             )}
           </button>
@@ -110,6 +114,35 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
             </button>
           );
         })}
+
+        {/* Standalone Click Track WAV Export */}
+        <button
+          type="button"
+          disabled={exportingTarget !== null}
+          onClick={() => onExport('click')}
+          className="flex items-center justify-between gap-2 rounded-lg border border-[#FBBF24]/25 bg-[#12161E] px-3.5 py-3 text-left transition-colors hover:border-[#FBBF24]/50 hover:bg-[#181D27] disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[#E85D2A]"
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span
+              className="h-3.5 w-1.5 shrink-0 rounded-full bg-[#FBBF24]"
+              aria-hidden="true"
+            />
+            <div className="min-w-0">
+              <div className="truncate text-xs font-semibold text-[#FDE68A]">
+                Traccia Click
+              </div>
+              <div className="font-mono text-[11px] tabular-nums text-[#8A94A3]">
+                {clickSettings.bpm} BPM · {clickSettings.timeSignature} · WAV
+              </div>
+            </div>
+          </div>
+
+          {exportingTarget === 'click' ? (
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#FBBF24]" />
+          ) : (
+            <Download className="h-4 w-4 shrink-0 text-[#FBBF24]" />
+          )}
+        </button>
       </div>
     </section>
   );

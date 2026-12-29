@@ -1,4 +1,5 @@
 import type {
+  ClickSettings,
   MasterEffectsState,
   ParametricEQ,
   SeparatedTrack,
@@ -103,18 +104,110 @@ function buildOfflineEqChain(
 }
 
 /**
- * Renders either a single stem (with optional active FX & pitch shift) or the full custom mix
+ * Mixes a stereo Click AudioBuffer cleanly into a target AudioBuffer with pan & gain,
+ * resampled at effectiveSpeed so the click stays crisp & un-pitched even after tempo-preserved pitch shifting.
+ */
+function mixClickIntoBuffer(
+  target: AudioBuffer,
+  clickBuf: AudioBuffer,
+  effectiveSpeed: number,
+  volume: number,
+  pan: number
+): void {
+  const tL = target.getChannelData(0);
+  const tR = target.numberOfChannels > 1 ? target.getChannelData(1) : tL;
+  const cL = clickBuf.getChannelData(0);
+  const cR = clickBuf.numberOfChannels > 1 ? clickBuf.getChannelData(1) : cL;
+
+  // Constant-power stereo pan law matching Web Audio StereoPannerNode
+  const x = (Math.max(-1, Math.min(1, pan)) + 1) * 0.5;
+  const gainL = Math.cos(x * Math.PI * 0.5) * volume;
+  const gainR = Math.sin(x * Math.PI * 0.5) * volume;
+
+  const cLen = clickBuf.length;
+  const maxOut = Math.min(target.length, Math.floor((cLen - 1) / effectiveSpeed));
+
+  for (let i = 0; i < maxOut; i++) {
+    const srcPos = i * effectiveSpeed;
+    const idx = Math.floor(srcPos);
+    const frac = srcPos - idx;
+    const sL = cL[idx] + (cL[idx + 1] - cL[idx]) * frac;
+    const sR = cR[idx] + (cR[idx + 1] - cR[idx]) * frac;
+    tL[i] = Math.max(-1, Math.min(1, tL[i] + sL * gainL));
+    if (tR !== tL) {
+      tR[i] = Math.max(-1, Math.min(1, tR[i] + sR * gainR));
+    }
+  }
+}
+
+/**
+ * Renders a single stem, the Click Track, or the full custom mix (with active Click if enabled)
  * using OfflineAudioContext for bit-accurate, faster-than-realtime WAV export.
  */
 export async function renderAndDownloadWav(params: {
   track: SeparatedTrack;
   stemControls: Record<StemId, StemControlState>;
   masterFx: MasterEffectsState;
-  mode: 'mix' | StemId;
+  clickSettings: ClickSettings;
+  clickBuffer: AudioBuffer;
+  mode: 'mix' | 'click' | StemId;
   includeFx: boolean;
 }): Promise<void> {
-  const { track, stemControls, masterFx, mode, includeFx } = params;
+  const {
+    track,
+    stemControls,
+    masterFx,
+    clickSettings,
+    clickBuffer,
+    mode,
+    includeFx,
+  } = params;
   const baseSlug = slugify(track.title);
+  const sampleRate = track.sampleRate;
+
+  // Export standalone Click Track WAV
+  if (mode === 'click') {
+    if (!includeFx) {
+      const blob = encodeAudioBufferToWav(clickBuffer);
+      triggerBlobDownload(blob, `${baseSlug}_click_${clickSettings.bpm}bpm.wav`);
+      return;
+    }
+
+    const pitchRatio = semitonesAndCentsToRatio(
+      masterFx.pitchSemitones,
+      masterFx.pitchCents
+    );
+    const useVarispeed =
+      Math.abs(pitchRatio - 1) > 0.0005 && !masterFx.pitchPreserveTempo;
+    const effectiveSpeed = useVarispeed
+      ? masterFx.playbackRate * pitchRatio
+      : masterFx.playbackRate;
+    const totalSamples = Math.max(
+      1,
+      Math.ceil((track.duration / effectiveSpeed) * sampleRate)
+    );
+
+    const off = new OfflineAudioContext(2, totalSamples, sampleRate);
+    const src = off.createBufferSource();
+    src.buffer = clickBuffer;
+    src.playbackRate.value = effectiveSpeed;
+
+    const panner = off.createStereoPanner();
+    panner.pan.value = clickSettings.pan;
+
+    const gain = off.createGain();
+    gain.gain.value = Math.max(0.25, clickSettings.volume);
+
+    src.connect(panner);
+    panner.connect(gain);
+    gain.connect(off.destination);
+    src.start(0);
+
+    const renderedClick = await off.startRendering();
+    const blob = encodeAudioBufferToWav(renderedClick);
+    triggerBlobDownload(blob, `${baseSlug}_click_${clickSettings.bpm}bpm.wav`);
+    return;
+  }
 
   if (mode !== 'mix' && !includeFx) {
     const buf = track.stems[mode];
@@ -124,7 +217,6 @@ export async function renderAndDownloadWav(params: {
     return;
   }
 
-  const sampleRate = track.sampleRate;
   const tailSeconds =
     includeFx && masterFx.reverb.enabled ? Math.min(2.5, masterFx.reverb.decay * 0.6) : 0;
   const pitchRatio = includeFx
@@ -216,6 +308,17 @@ export async function renderAndDownloadWav(params: {
   let rendered = await off.startRendering();
   if (hasPitchShift && masterFx.pitchPreserveTempo) {
     rendered = pitchShiftAudioBufferFallback(rendered, pitchRatio);
+  }
+
+  // Mix dry un-pitched Click Track into full mix if enabled
+  if (mode === 'mix' && clickSettings.enabled && clickSettings.volume > 0.001) {
+    mixClickIntoBuffer(
+      rendered,
+      clickBuffer,
+      effectiveSpeed,
+      clickSettings.volume * masterFx.volume,
+      includeFx ? clickSettings.pan : 0
+    );
   }
 
   const blob = encodeAudioBufferToWav(rendered);

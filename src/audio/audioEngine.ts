@@ -1,6 +1,7 @@
 import {
   ALL_STEM_IDS,
   createZeroStemLevels,
+  type ClickSettings,
   type EQBand,
   type MasterEffectsState,
   type ParametricEQ,
@@ -91,6 +92,17 @@ export class StemAudioEngine {
   private masterAnalyser: AnalyserNode | null = null;
   private masterFreqData: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(512));
   private masterTimeData: Float32Array<ArrayBuffer> = new Float32Array(new ArrayBuffer(1024 * 4));
+
+  // Dedicated dry Click Track bus (bypasses master EQ, Reverb, and Pitch Worklet so click stays crisp)
+  private clickPanner: StereoPannerNode | null = null;
+  private clickGain: GainNode | null = null;
+  private clickAnalyser: AnalyserNode | null = null;
+  private clickMeterData: Float32Array<ArrayBuffer> = new Float32Array(new ArrayBuffer(512 * 4));
+  private clickSource: AudioBufferSourceNode | null = null;
+  private clickBuffer: AudioBuffer | null = null;
+  private clickEnabled = false;
+  private clickVolume = 0.85;
+  private clickPan = 0;
 
   private track: SeparatedTrack | null = null;
   private isPlaying = false;
@@ -209,6 +221,20 @@ export class StemAudioEngine {
     this.masterGain.connect(this.masterAnalyser);
     this.masterAnalyser.connect(ctx.destination);
 
+    // Click Track bus connects directly to compressor (stays dry & un-pitched)
+    this.clickPanner = ctx.createStereoPanner();
+    this.clickGain = ctx.createGain();
+    this.clickGain.gain.value = 0;
+    this.clickAnalyser = ctx.createAnalyser();
+    this.clickAnalyser.fftSize = 512;
+    this.clickAnalyser.smoothingTimeConstant = 0.72;
+    this.clickMeterData = new Float32Array(
+      new ArrayBuffer(this.clickAnalyser.fftSize * 4)
+    );
+    this.clickPanner.connect(this.clickGain);
+    this.clickGain.connect(this.compressor);
+    this.clickGain.connect(this.clickAnalyser);
+
     // Build initial IR
     this.convolver.buffer = buildReverbImpulse(ctx, 'studio', 1.8);
     this.lastReverbPreset = 'studio';
@@ -292,13 +318,50 @@ export class StemAudioEngine {
         }
       }
     }
+
+    // Keep click synced to effective playback speed without shifting click pitch
+    if (this.clickSource) {
+      this.clickSource.playbackRate.setTargetAtTime(
+        this.getEffectivePlaybackSpeed(),
+        now,
+        0.01
+      );
+    }
   }
 
   public loadTrack(track: SeparatedTrack): void {
     this.stopSources();
     this.track = track;
+    this.clickBuffer = track.clickBuffer;
     this.isPlaying = false;
     this.offsetSeconds = 0;
+  }
+
+  public updateClickBuffer(buffer: AudioBuffer): void {
+    this.clickBuffer = buffer;
+    if (this.isPlaying && this.ctx && this.clickPanner) {
+      this.stopClickSource();
+      const pos = this.getCurrentTime();
+      if (pos < buffer.duration - 0.02) {
+        const src = this.ctx.createBufferSource();
+        src.buffer = buffer;
+        src.playbackRate.value = this.getEffectivePlaybackSpeed();
+        src.connect(this.clickPanner);
+        src.start(this.ctx.currentTime + 0.01, pos);
+        this.clickSource = src;
+      }
+    }
+  }
+
+  public applyClickSettings(settings: ClickSettings): void {
+    this.clickEnabled = settings.enabled;
+    this.clickVolume = settings.volume;
+    this.clickPan = settings.pan;
+    if (!this.ctx || !this.clickGain || !this.clickPanner) return;
+    const now = this.ctx.currentTime;
+    const targetGain = settings.enabled ? settings.volume : 0;
+    this.clickGain.gain.setTargetAtTime(targetGain, now, 0.012);
+    this.clickPanner.pan.setTargetAtTime(settings.pan, now, 0.015);
   }
 
   private applyParametricEq(nodes: BiquadFilterNode[], eq: ParametricEQ, now: number): void {
@@ -421,6 +484,20 @@ export class StemAudioEngine {
       this.sources[id] = src;
     }
 
+    if (this.clickBuffer && this.clickPanner && this.clickGain) {
+      this.clickGain.gain.setValueAtTime(
+        this.clickEnabled ? this.clickVolume : 0,
+        ctx.currentTime
+      );
+      this.clickPanner.pan.setValueAtTime(this.clickPan, ctx.currentTime);
+      const clickSrc = ctx.createBufferSource();
+      clickSrc.buffer = this.clickBuffer;
+      clickSrc.playbackRate.value = this.getEffectivePlaybackSpeed();
+      clickSrc.connect(this.clickPanner);
+      clickSrc.start(startAt, this.offsetSeconds);
+      this.clickSource = clickSrc;
+    }
+
     this.syncPitchParameters(startAt);
   }
 
@@ -492,6 +569,17 @@ export class StemAudioEngine {
     return chain.freqData;
   }
 
+  public getClickLevel(): number {
+    if (!this.clickAnalyser || !this.isPlaying || !this.clickEnabled) return 0;
+    this.clickAnalyser.getFloatTimeDomainData(this.clickMeterData);
+    let peak = 0;
+    for (let i = 0; i < this.clickMeterData.length; i++) {
+      const a = Math.abs(this.clickMeterData[i]);
+      if (a > peak) peak = a;
+    }
+    return Math.min(1, peak * 1.4);
+  }
+
   public getMasterLevel(): number {
     if (!this.masterAnalyser || !this.isPlaying) return 0;
     this.masterAnalyser.getFloatTimeDomainData(this.masterTimeData);
@@ -539,7 +627,20 @@ export class StemAudioEngine {
     return { totalDb, bandCurvesDb };
   }
 
+  private stopClickSource(): void {
+    if (this.clickSource) {
+      try {
+        this.clickSource.stop();
+        this.clickSource.disconnect();
+      } catch {
+        // Already stopped
+      }
+      this.clickSource = null;
+    }
+  }
+
   private stopSources(): void {
+    this.stopClickSource();
     for (const id of ALL_STEM_IDS) {
       const src = this.sources[id];
       if (src) {

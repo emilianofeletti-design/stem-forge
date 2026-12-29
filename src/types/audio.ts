@@ -286,6 +286,40 @@ export interface MasterEffectsState {
   reverb: ReverbSettings;
 }
 
+export type ClickSoundStyle = 'wood' | 'digital' | 'cowbell';
+export type TimeSignature = '4/4' | '3/4' | '6/8' | '2/4' | '5/4' | '7/8';
+
+export interface ClickSettings {
+  enabled: boolean;
+  bpm: number; // 40 to 240
+  timeSignature: TimeSignature;
+  subdivision: 1 | 2; // 1 = quarters, 2 = eighths
+  sound: ClickSoundStyle;
+  accentDownbeat: boolean;
+  beatOffsetSec: number; // detected or tapped beat-1 phase anchor in seconds
+  offsetMs: number; // user fine nudge -500..+500 ms
+  volume: number; // 0 to 1.5
+  pan: number; // -1 (L) to +1 (R) — ideal for L=Click / R=Mix live IEM
+}
+
+export function createInitialClickSettings(
+  bpm = 120,
+  beatOffsetSec = 0
+): ClickSettings {
+  return {
+    enabled: false,
+    bpm,
+    timeSignature: '4/4',
+    subdivision: 1,
+    sound: 'wood',
+    accentDownbeat: true,
+    beatOffsetSec,
+    offsetMs: 0,
+    volume: 0.85,
+    pan: 0,
+  };
+}
+
 export interface SeparatedTrack {
   id: string;
   title: string;
@@ -295,11 +329,14 @@ export interface SeparatedTrack {
   thumbnailUrl?: string;
   duration: number;
   sampleRate: number;
-  bpm?: number;
+  bpm: number;
+  beatOffset: number;
   mode: SeparationMode;
   activeStems: StemId[];
   stems: Partial<Record<StemId, AudioBuffer>>;
   peaks: Partial<Record<StemId, Float32Array>>;
+  clickBuffer: AudioBuffer;
+  clickPeaks: Float32Array;
   masterPeaks: Float32Array;
 }
 

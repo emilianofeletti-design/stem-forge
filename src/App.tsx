@@ -5,9 +5,11 @@ import {
   SEPARATION_MODE_CONFIG,
   SEPARATION_MODE_ORDER,
   createDefaultEq,
+  createInitialClickSettings,
   createInitialMasterFx,
   createInitialStemControls,
   createZeroStemLevels,
+  type ClickSettings,
   type EQBand,
   type MasterEffectsState,
   type MixPreset,
@@ -18,12 +20,14 @@ import {
   type StemId,
 } from './types/audio';
 import { StemAudioEngine } from './audio/audioEngine';
-import { separateAudioBuffer } from './audio/stemSeparator';
+import { generateClickBuffer } from './audio/clickTrack';
+import { extractPeaks, separateAudioBuffer } from './audio/stemSeparator';
 import { renderAndDownloadWav } from './audio/wavExporter';
 import { SourceInputPanel } from './components/SourceInputPanel';
 import { TransportBar, formatTimecode } from './components/TransportBar';
 import { WaveformCanvas } from './components/WaveformCanvas';
 import { StemTrackRow } from './components/StemTrackRow';
+import { ClickTrackRow } from './components/ClickTrackRow';
 import { EffectsRack } from './components/EffectsRack';
 import { ExportPanel } from './components/ExportPanel';
 
@@ -63,7 +67,14 @@ export default function App() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [stemLevels, setStemLevels] = useState<Record<StemId, number>>(ZERO_LEVELS);
+  const [clickLevel, setClickLevel] = useState(0);
   const [masterLevel, setMasterLevel] = useState(0);
+
+  const [clickSettings, setClickSettings] = useState<ClickSettings>(() =>
+    createInitialClickSettings()
+  );
+  const [clickBuffer, setClickBuffer] = useState<AudioBuffer | null>(null);
+  const [clickPeaks, setClickPeaks] = useState<Float32Array>(() => new Float32Array(0));
 
   const [loopEnabled, setLoopEnabled] = useState(false);
   const [loopRange, setLoopRange] = useState<[number, number]>([0, 8]);
@@ -72,9 +83,9 @@ export default function App() {
     useState<SeparationProgress | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [includeFxInExport, setIncludeFxInExport] = useState(true);
-  const [exportingTarget, setExportingTarget] = useState<'mix' | StemId | null>(null);
+  const [exportingTarget, setExportingTarget] = useState<'mix' | 'click' | StemId | null>(null);
 
-  // Sync audio graph whenever controls or master FX change
+  // Sync audio graph whenever controls, master FX, or click settings change
   useEffect(() => {
     engine.applyStemControls(stemControls);
   }, [engine, stemControls]);
@@ -82,6 +93,10 @@ export default function App() {
   useEffect(() => {
     engine.applyMasterFx(masterFx);
   }, [engine, masterFx]);
+
+  useEffect(() => {
+    engine.applyClickSettings(clickSettings);
+  }, [engine, clickSettings]);
 
   // Clean up audio engine on unmount
   useEffect(() => {
@@ -95,6 +110,7 @@ export default function App() {
   useEffect(() => {
     if (!isPlaying || !track) {
       setStemLevels(ZERO_LEVELS);
+      setClickLevel(0);
       setMasterLevel(0);
       return;
     }
@@ -116,6 +132,7 @@ export default function App() {
       }
 
       setStemLevels(engine.getStemLevels());
+      setClickLevel(engine.getClickLevel());
       setMasterLevel(engine.getMasterLevel());
       rafId = requestAnimationFrame(tick);
     };
@@ -129,6 +146,7 @@ export default function App() {
     engine.ensureContext();
     engine.applyStemControls(stemControls);
     engine.applyMasterFx(masterFx);
+    engine.applyClickSettings(clickSettings);
 
     if (engine.getIsPlaying()) {
       engine.pause();
@@ -137,7 +155,7 @@ export default function App() {
       engine.play();
       setIsPlaying(true);
     }
-  }, [track, engine, stemControls, masterFx]);
+  }, [track, engine, stemControls, masterFx, clickSettings]);
 
   const handleSeek = useCallback(
     (seconds: number) => {
@@ -175,13 +193,21 @@ export default function App() {
 
         const freshStems = createInitialStemControls();
         const freshMaster = createInitialMasterFx();
+        const freshClick = createInitialClickSettings(
+          separated.bpm,
+          separated.beatOffset
+        );
         engine.loadTrack(separated);
         engine.applyStemControls(freshStems);
         engine.applyMasterFx(freshMaster);
+        engine.applyClickSettings(freshClick);
 
         setTrack(separated);
         setStemControls(freshStems);
         setMasterFx(freshMaster);
+        setClickSettings(freshClick);
+        setClickBuffer(separated.clickBuffer);
+        setClickPeaks(separated.clickPeaks);
         setSelectedFxTarget((prev) =>
           prev === 'master' || separated.activeStems.includes(prev) ? prev : 'master'
         );
@@ -306,6 +332,9 @@ export default function App() {
       if (e.code === 'Space') {
         e.preventDefault();
         handleTogglePlay();
+      } else if (e.key.toLowerCase() === 'c' && track) {
+        e.preventDefault();
+        setClickSettings((prev) => ({ ...prev, enabled: !prev.enabled }));
       } else if (e.code === 'ArrowRight' && track) {
         e.preventDefault();
         handleSeek(currentTime + 5);
@@ -479,14 +508,53 @@ export default function App() {
     }));
   };
 
-  const handleExport = async (target: 'mix' | StemId) => {
-    if (!track || exportingTarget) return;
+  const handleUpdateClick = useCallback(
+    (patch: Partial<ClickSettings>) => {
+      const next = { ...clickSettings, ...patch };
+      setClickSettings(next);
+
+      const needsRebuild =
+        patch.bpm !== undefined ||
+        patch.timeSignature !== undefined ||
+        patch.subdivision !== undefined ||
+        patch.sound !== undefined ||
+        patch.accentDownbeat !== undefined ||
+        patch.beatOffsetSec !== undefined ||
+        patch.offsetMs !== undefined;
+
+      if (needsRebuild && track) {
+        const ctx = engine.ensureContext();
+        const newBuf = generateClickBuffer(
+          ctx,
+          track.duration,
+          track.sampleRate,
+          next
+        );
+        const newPeaks = extractPeaks(newBuf);
+        setClickBuffer(newBuf);
+        setClickPeaks(newPeaks);
+        engine.updateClickBuffer(newBuf);
+      }
+    },
+    [clickSettings, track, engine]
+  );
+
+  const handleAlignDownbeatHere = useCallback(() => {
+    if (!track) return;
+    const pos = engine.getCurrentTime();
+    handleUpdateClick({ beatOffsetSec: pos, offsetMs: 0, enabled: true });
+  }, [track, engine, handleUpdateClick]);
+
+  const handleExport = async (target: 'mix' | 'click' | StemId) => {
+    if (!track || !clickBuffer || exportingTarget) return;
     setExportingTarget(target);
     try {
       await renderAndDownloadWav({
         track,
         stemControls,
         masterFx,
+        clickSettings,
+        clickBuffer,
         mode: target,
         includeFx: includeFxInExport,
       });
@@ -603,7 +671,9 @@ export default function App() {
                   {track.bpm && (
                     <>
                       <span aria-hidden="true">·</span>
-                      <span className="font-mono tabular-nums">{track.bpm} BPM</span>
+                      <span className="font-mono tabular-nums text-[#FBBF24]">
+                        {clickSettings.bpm} BPM
+                      </span>
                     </>
                   )}
                 </div>
@@ -639,7 +709,7 @@ export default function App() {
                 </div>
 
                 <div className="hidden text-xs text-[#7E8898] xl:block">
-                  Spazio: Play · Tasti 1–{track.activeStems.length}: Mute · Shift+1–{track.activeStems.length}: Solo · ←/→: ±5s
+                  Spazio: Play · C: Click · 1–{track.activeStems.length}: Mute · Shift+1–{track.activeStems.length}: Solo
                 </div>
               </div>
             </div>
@@ -654,11 +724,16 @@ export default function App() {
               playbackRate={masterFx.playbackRate}
               pitchSemitones={masterFx.pitchSemitones}
               loopEnabled={loopEnabled}
+              clickEnabled={clickSettings.enabled}
+              clickBpm={clickSettings.bpm}
               activePresetId={activePresetId}
               onTogglePlay={handleTogglePlay}
               onRestart={() => handleSeek(0)}
               onSkipBack={() => handleSeek(currentTime - 5)}
               onToggleLoop={() => setLoopEnabled((v) => !v)}
+              onToggleClick={() =>
+                setClickSettings((prev) => ({ ...prev, enabled: !prev.enabled }))
+              }
               onMasterVolumeChange={(val) =>
                 setMasterFx((prev) => ({ ...prev, volume: val }))
               }
@@ -766,6 +841,23 @@ export default function App() {
                 );
               })}
             </div>
+
+            {/* Dedicated Synchronized Click Track Channel Strip */}
+            <ClickTrackRow
+              settings={clickSettings}
+              detectedBpm={track.bpm}
+              detectedOffset={track.beatOffset}
+              peaks={clickPeaks}
+              duration={track.duration}
+              currentTime={currentTime}
+              level={clickLevel}
+              isExporting={exportingTarget === 'click'}
+              loopRange={loopEnabled ? loopRange : null}
+              onUpdate={handleUpdateClick}
+              onAlignDownbeatHere={handleAlignDownbeatHere}
+              onDownloadClick={() => void handleExport('click')}
+              onSeek={handleSeek}
+            />
           </section>
         ) : (
           <section
@@ -776,7 +868,7 @@ export default function App() {
               Nessun brano caricato nel mixer
             </h2>
             <p className="mt-1.5 max-w-lg text-sm text-[#8A94A3]">
-              Incolla un link YouTube qui sopra oppure carica un file audio dal dispositivo per separare fino a 8 stem (Voce, Cassa, Rullante/Tom, Piatti, Basso, Chitarra, Piano e Altri Strumenti).
+              Incolla un link YouTube qui sopra oppure carica un file audio dal dispositivo per separare fino a 8 stem (Voce, Cassa, Rullante/Tom, Piatti, Basso, Chitarra, Piano e Altri Strumenti) con traccia Click automatica.
             </p>
             <button
               type="button"
@@ -809,12 +901,13 @@ export default function App() {
           }
         />
 
-        {/* Single-Stem & Full Mix WAV Exporter */}
+        {/* Single-Stem, Click Track & Full Mix WAV Exporter */}
         {track && (
           <ExportPanel
             trackTitle={track.title}
             sampleRate={track.sampleRate}
             activeStems={track.activeStems}
+            clickSettings={clickSettings}
             includeFx={includeFxInExport}
             exportingTarget={exportingTarget}
             stemControls={stemControls}

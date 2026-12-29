@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  Activity,
   Pause,
   Play,
   Repeat,
@@ -18,11 +19,14 @@ interface TransportBarProps {
   playbackRate: number;
   pitchSemitones: number;
   loopEnabled: boolean;
+  clickEnabled: boolean;
+  clickBpm: number;
   activePresetId: string | null;
   onTogglePlay: () => void;
   onRestart: () => void;
   onSkipBack: () => void;
   onToggleLoop: () => void;
+  onToggleClick: () => void;
   onMasterVolumeChange: (val: number) => void;
   onPlaybackRateChange: (rate: number) => void;
   onPitchSemitonesChange: (semitones: number) => void;
@@ -48,11 +52,14 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   playbackRate,
   pitchSemitones,
   loopEnabled,
+  clickEnabled,
+  clickBpm,
   activePresetId,
   onTogglePlay,
   onRestart,
   onSkipBack,
   onToggleLoop,
+  onToggleClick,
   onMasterVolumeChange,
   onPlaybackRateChange,
   onPitchSemitonesChange,
@@ -112,6 +119,24 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           >
             <Repeat className="h-3.5 w-3.5" />
             Loop A–B
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleClick}
+            aria-pressed={clickEnabled}
+            title="Attiva o disattiva la traccia Click sincronizzata"
+            className={`inline-flex h-10 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
+              clickEnabled
+                ? 'border-[#FBBF24]/70 bg-[#FBBF24]/15 text-[#FDE68A]'
+                : 'border-white/[0.09] bg-[#1A1E25] text-[#94A3B8] hover:border-white/20 hover:text-white'
+            }`}
+          >
+            <Activity className="h-3.5 w-3.5" />
+            <span>Click</span>
+            <span className="font-mono text-[11px] tabular-nums opacity-85">
+              {clickBpm}
+            </span>
           </button>
 
           <div className="ml-1 hidden items-baseline gap-1.5 font-mono text-sm tabular-nums sm:flex">

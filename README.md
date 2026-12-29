@@ -23,7 +23,8 @@ Tutta l'elaborazione audio gira direttamente nel browser tramite **Web Audio API
   - **Tonalità & Pitch Shifter in tempo reale**: spostamento da `-12` a `+12` semitoni, accordatura fine `±50 cent` con preset **432 Hz (`-32 ct`)**, modalità **Preserva Tempo** (AudioWorklet granulare a tempo indipendente) e modalità **Vinile** (varispeed).
   - **Riverbero Convolver stereo**: 4 spazi acustici procedurali (*Studio Intimo*, *Sala Concerti*, *Plate Vintage*, *Spazio Ambient*), Mix Wet, Decadimento e Damping.
   - Preset rapidi (*Mix Originale*, *Strumentale*, *Solo Voce*, *Sezione Ritmica*, *Senza Batteria*, *Spazio Ambient*).
-- **Esportazione WAV offline**: scarica ogni singola traccia separata (dry o con EQ, Pitch, Pan, Riverbero e velocità attivi) oppure il mix completo in PCM Stereo 16-bit.
+- **Traccia Click (Metronomo sincronizzato)**: rilevamento automatico di **BPM** e fase del primo battito, waveform dedicata sincronizzata agli stem, **Tap Tempo**, `÷2` / `×2`, metro (`4/4`, `3/4`, `6/8`, `2/4`, `5/4`, `7/8`), suddivisioni `1/4` o `1/8`, 3 timbri (*Legno/Rim*, *DAW Digitale*, *Campanaccio*), allineamento fine in ms + tasto **Imposta 1 qui**, Pan rapido `L/C/R` per IEM dal vivo e bus dry escluso dal Pitch Shifter.
+- **Esportazione WAV offline**: scarica ogni singola traccia separata (dry o con EQ, Pitch, Pan, Riverbero e velocità attivi), la **Traccia Click** isolata oppure il **Mix Completo (+ Click se attivo)** in PCM Stereo 16-bit.
 
 ---
 
@@ -32,6 +33,7 @@ Tutta l'elaborazione audio gira direttamente nel browser tramite **Web Audio API
 | Tasto | Azione |
 | --- | --- |
 | `Spazio` | Play / Pausa |
+| `C` | Attiva / disattiva Traccia Click |
 | `1` – `8` | Mute tracce attive (da 1 a 4/6/8) |
 | `Shift` + `1` – `8` | Solo tracce attive |
 | `←` / `→` | Indietro / Avanti di 5 secondi |
