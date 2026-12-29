@@ -11,7 +11,13 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { SeparationProgress, YouTubeMetadata } from '../types/audio';
+import {
+  SEPARATION_MODE_CONFIG,
+  SEPARATION_MODE_ORDER,
+  type SeparationMode,
+  type SeparationProgress,
+  type YouTubeMetadata,
+} from '../types/audio';
 import {
   StaticHostingFallbackError,
   YouTubeBotCheckError,
@@ -22,6 +28,8 @@ import {
 } from '../audio/youtubeHelper';
 
 interface SourceInputPanelProps {
+  separationMode: SeparationMode;
+  onChangeSeparationMode: (mode: SeparationMode) => void;
   separationProgress: SeparationProgress | null;
   errorMessage: string | null;
   onDismissError: () => void;
@@ -58,6 +66,8 @@ const ALLOWED_YT_ORIGINS = new Set([
 ]);
 
 export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
+  separationMode,
+  onChangeSeparationMode,
   separationProgress,
   errorMessage,
   onDismissError,
@@ -66,6 +76,8 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
   onProcessArrayBuffer,
   fileInputRef,
 }) => {
+  const activeModeCfg = SEPARATION_MODE_CONFIG[separationMode];
+  const stemCount = activeModeCfg.stems.length;
   const [activeTab, setActiveTab] = useState<InputTab>('youtube');
   const [youtubeUrl, setYoutubeUrl] = useState('');
   const [ytLoading, setYtLoading] = useState(false);
@@ -258,7 +270,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
 
         if (err instanceof YouTubeBotCheckError) {
           setFallbackNotice(
-            'Player YouTube pronto: premi "Cattura automatica YouTube" e conferma la scheda già pre-selezionata. Il video partirà da solo da 0:00 e al termine verrà separato automaticamente nei 4 stem.'
+            `Player YouTube pronto: premi "Cattura automatica YouTube" e conferma la scheda già pre-selezionata. Il video partirà da solo da 0:00 e al termine verrà separato automaticamente in ${stemCount} stem.`
           );
         } else if (err instanceof StaticHostingFallbackError) {
           setFallbackNotice(
@@ -540,10 +552,10 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-[#F8FAFC] sm:text-2xl">
-            Separa voce, batteria, basso e strumenti nel browser
+            Separa fino a 8 stem professionali nel browser
           </h1>
           <p className="mt-1 text-sm text-[#8A94A3]">
-            Incolla un link YouTube o carica un brano · Separazione spettrale Web Audio API · EQ Parametrico 6 bande
+            Incolla un link YouTube o carica un brano · EQ Parametrico 6 bande · Pitch &amp; Tonalità in tempo reale
           </p>
         </div>
 
@@ -581,6 +593,43 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
             File locale
           </button>
         </div>
+      </div>
+
+      {/* Stem Count Mode Selector (4 / 6 / 8 Stem Pro with Drum Kit Split) */}
+      <div className="mt-4 flex flex-col gap-2 rounded-lg border border-white/[0.07] bg-[#101318] px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-medium text-[#CBD5E1] whitespace-nowrap shrink-0">
+            Tracce da estrarre:
+          </span>
+          <div
+            role="radiogroup"
+            aria-label="Modalità numero di stem"
+            className="flex items-center gap-1 rounded-md bg-[#0B0D10] p-0.5"
+          >
+            {SEPARATION_MODE_ORDER.map((modeId) => {
+              const cfg = SEPARATION_MODE_CONFIG[modeId];
+              const active = separationMode === modeId;
+              return (
+                <button
+                  key={modeId}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  disabled={isBusy}
+                  onClick={() => onChangeSeparationMode(modeId)}
+                  className={`rounded px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
+                    active
+                      ? 'bg-[#E85D2A] text-white'
+                      : 'text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  {cfg.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        <span className="text-xs text-[#8A94A3]">{activeModeCfg.description}</span>
       </div>
 
       {/* Tab 1: YouTube Link Direct Extraction + Auto-Sync Tab Capture */}
@@ -756,7 +805,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                       className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#DC2626] px-4 text-xs font-semibold text-white transition-colors hover:bg-[#B91C1C] whitespace-nowrap shrink-0"
                     >
                       <Square className="h-3.5 w-3.5 fill-current" />
-                      Ferma e separa nei 4 stem ({captureSeconds}s)
+                      Ferma e separa in {stemCount} stem ({captureSeconds}s)
                     </button>
                   )}
                 </div>

@@ -1,18 +1,18 @@
 import React from 'react';
-import {
-  STEM_ORDER,
-  type EQBand,
-  type MasterEffectsState,
-  type ParametricEQ,
-  type ReverbPresetId,
-  type StemControlState,
-  type StemId,
+import type {
+  EQBand,
+  MasterEffectsState,
+  ParametricEQ,
+  ReverbPresetId,
+  StemControlState,
+  StemId,
 } from '../types/audio';
 import { REVERB_PRESETS } from '../audio/reverbIR';
 import type { StemAudioEngine } from '../audio/audioEngine';
 import { ParametricEqEditor } from './ParametricEqEditor';
 
 interface EffectsRackProps {
+  activeStems: StemId[];
   selectedTarget: 'master' | StemId;
   onSelectTarget: (target: 'master' | StemId) => void;
   stemControls: Record<StemId, StemControlState>;
@@ -33,17 +33,10 @@ interface EffectsRackProps {
   }) => void;
 }
 
-const TARGET_TABS: Array<{ id: 'master' | StemId; label: string }> = [
-  { id: 'master', label: 'Master' },
-  { id: 'vocals', label: 'Voce' },
-  { id: 'drums', label: 'Batteria' },
-  { id: 'bass', label: 'Basso' },
-  { id: 'other', label: 'Strumenti' },
-];
-
 const REVERB_LIST: ReverbPresetId[] = ['studio', 'hall', 'plate', 'ambient'];
 
 export const EffectsRack: React.FC<EffectsRackProps> = ({
+  activeStems,
   selectedTarget,
   onSelectTarget,
   stemControls,
@@ -59,16 +52,30 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
   onUpdateReverb,
   onUpdatePitch,
 }) => {
+  const safeTarget: 'master' | StemId =
+    selectedTarget === 'master' || activeStems.includes(selectedTarget)
+      ? selectedTarget
+      : 'master';
+
   const activeEq: ParametricEQ =
-    selectedTarget === 'master' ? masterFx.eq : stemControls[selectedTarget].eq;
+    safeTarget === 'master' ? masterFx.eq : stemControls[safeTarget].eq;
 
   const activeColor =
-    selectedTarget === 'master' ? '#E85D2A' : stemControls[selectedTarget].color;
+    safeTarget === 'master' ? '#E85D2A' : stemControls[safeTarget].color;
 
   const targetLabel =
-    selectedTarget === 'master' ? 'Master' : stemControls[selectedTarget].label;
+    safeTarget === 'master' ? 'Master' : stemControls[safeTarget].label;
 
-  const selectedStem = selectedTarget !== 'master' ? stemControls[selectedTarget] : null;
+  const selectedStem = safeTarget !== 'master' ? stemControls[safeTarget] : null;
+
+  const targetTabs: Array<{ id: 'master' | StemId; label: string; color: string }> = [
+    { id: 'master', label: 'Master', color: '#E85D2A' },
+    ...activeStems.map((id) => ({
+      id,
+      label: stemControls[id].label,
+      color: stemControls[id].color,
+    })),
+  ];
 
   return (
     <section
@@ -91,8 +98,8 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
           aria-label="Seleziona canale per EQ ed effetti"
           className="flex flex-wrap items-center gap-1 rounded-lg bg-[#0D0F12] p-1"
         >
-          {TARGET_TABS.map((tab) => {
-            const active = selectedTarget === tab.id;
+          {targetTabs.map((tab) => {
+            const active = safeTarget === tab.id;
             return (
               <button
                 key={tab.id}
@@ -100,12 +107,17 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                 type="button"
                 aria-selected={active}
                 onClick={() => onSelectTarget(tab.id)}
-                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
                   active
                     ? 'bg-[#22262E] text-white'
                     : 'text-[#8A94A3] hover:text-[#E2E8F0]'
                 }`}
               >
+                <span
+                  className="h-2.5 w-1 rounded-full shrink-0"
+                  style={{ backgroundColor: tab.color }}
+                  aria-hidden="true"
+                />
                 {tab.label}
               </button>
             );
@@ -117,15 +129,15 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
       <div className="mt-5 grid grid-cols-1 gap-6 xl:grid-cols-[1.45fr_1fr] xl:gap-8">
         {/* Left: Full 6-Band Parametric EQ */}
         <ParametricEqEditor
-          target={selectedTarget}
+          target={safeTarget}
           targetLabel={targetLabel}
           accentColor={activeColor}
           eq={activeEq}
           engine={engine}
           isPlaying={isPlaying}
-          onUpdateBand={(bandId, patch) => onUpdateBand(selectedTarget, bandId, patch)}
-          onToggleGlobalEq={(enabled) => onToggleGlobalEq(selectedTarget, enabled)}
-          onApplyEqPreset={(bands) => onApplyEqPreset(selectedTarget, bands)}
+          onUpdateBand={(bandId, patch) => onUpdateBand(safeTarget, bandId, patch)}
+          onToggleGlobalEq={(enabled) => onToggleGlobalEq(safeTarget, enabled)}
+          onApplyEqPreset={(bands) => onApplyEqPreset(safeTarget, bands)}
           onResetEq={onResetCurrentEq}
         />
 
@@ -445,7 +457,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                 Mandate riverbero per traccia
               </div>
               <div className="grid grid-cols-2 gap-x-4 gap-y-3">
-                {STEM_ORDER.map((id) => {
+                {activeStems.map((id) => {
                   const s = stemControls[id];
                   return (
                     <div key={id} className="flex flex-col gap-1">

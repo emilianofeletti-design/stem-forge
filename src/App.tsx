@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ALL_STEM_IDS,
   EQ_PRESETS,
-  STEM_ORDER,
+  SEPARATION_MODE_CONFIG,
+  SEPARATION_MODE_ORDER,
   createDefaultEq,
   createInitialMasterFx,
   createInitialStemControls,
+  createZeroStemLevels,
   type EQBand,
   type MasterEffectsState,
   type MixPreset,
   type SeparatedTrack,
+  type SeparationMode,
   type SeparationProgress,
   type StemControlState,
   type StemId,
@@ -23,12 +27,16 @@ import { StemTrackRow } from './components/StemTrackRow';
 import { EffectsRack } from './components/EffectsRack';
 import { ExportPanel } from './components/ExportPanel';
 
-const ZERO_LEVELS: Record<StemId, number> = {
-  vocals: 0,
-  drums: 0,
-  bass: 0,
-  other: 0,
-};
+const ZERO_LEVELS: Record<StemId, number> = createZeroStemLevels();
+
+interface CachedAudioSource {
+  buffer: AudioBuffer;
+  title: string;
+  artist: string;
+  sourceType: 'youtube' | 'file' | 'capture';
+  sourceUrl?: string;
+  thumbnailUrl?: string;
+}
 
 export default function App() {
   const engineRef = useRef<StemAudioEngine | null>(null);
@@ -39,7 +47,9 @@ export default function App() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const cachedSourceRef = useRef<CachedAudioSource | null>(null);
 
+  const [separationMode, setSeparationMode] = useState<SeparationMode>('8-stems');
   const [track, setTrack] = useState<SeparatedTrack | null>(null);
   const [stemControls, setStemControls] = useState<Record<StemId, StemControlState>>(
     () => createInitialStemControls()
@@ -139,18 +149,9 @@ export default function App() {
     [track, engine]
   );
 
-  // Decode & separate any uploaded file or captured audio buffer
-  const processArrayBuffer = useCallback(
-    async (
-      rawBytes: ArrayBuffer,
-      meta: {
-        title: string;
-        artist: string;
-        sourceType: 'youtube' | 'file' | 'capture';
-        sourceUrl?: string;
-        thumbnailUrl?: string;
-      }
-    ) => {
+  // Separate an already-decoded AudioBuffer into the requested stem mode (4, 6, or 8 stems)
+  const runSeparation = useCallback(
+    async (source: CachedAudioSource, mode: SeparationMode) => {
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
@@ -158,23 +159,16 @@ export default function App() {
       engine.pause();
       setIsPlaying(false);
       setErrorMessage(null);
-      setSeparationProgress({
-        stage: 'decoding',
-        label: 'Decodifica flusso audio con Web Audio API...',
-        percent: 6,
-      });
 
       try {
         const ctx = engine.ensureContext();
-        // Copy buffer because decodeAudioData detaches its input ArrayBuffer
-        const decoded = await ctx.decodeAudioData(rawBytes.slice(0));
-
-        const separated = await separateAudioBuffer(decoded, ctx, {
-          title: meta.title,
-          artist: meta.artist,
-          sourceType: meta.sourceType,
-          sourceUrl: meta.sourceUrl,
-          thumbnailUrl: meta.thumbnailUrl,
+        const separated = await separateAudioBuffer(source.buffer, ctx, {
+          title: source.title,
+          artist: source.artist,
+          sourceType: source.sourceType,
+          sourceUrl: source.sourceUrl,
+          thumbnailUrl: source.thumbnailUrl,
+          mode,
           onProgress: (p) => setSeparationProgress(p),
           signal: controller.signal,
         });
@@ -188,23 +182,80 @@ export default function App() {
         setTrack(separated);
         setStemControls(freshStems);
         setMasterFx(freshMaster);
+        setSelectedFxTarget((prev) =>
+          prev === 'master' || separated.activeStems.includes(prev) ? prev : 'master'
+        );
         setActivePresetId('original');
         setCurrentTime(0);
         setLoopEnabled(false);
         setLoopRange([0, Math.min(12, separated.duration * 0.4)]);
       } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') {
-          // User cancelled
-        } else {
-          setErrorMessage(
-            'Impossibile decodificare il file audio. Verifica che sia un formato valido (MP3, WAV, OGG, M4A, FLAC).'
-          );
+        if (!(err instanceof DOMException && err.name === 'AbortError')) {
+          setErrorMessage('Errore durante la separazione spettrale delle tracce.');
         }
       } finally {
         setSeparationProgress(null);
       }
     },
     [engine]
+  );
+
+  const handleChangeSeparationMode = useCallback(
+    (nextMode: SeparationMode) => {
+      setSeparationMode(nextMode);
+      if (cachedSourceRef.current && track && track.mode !== nextMode) {
+        void runSeparation(cachedSourceRef.current, nextMode);
+      }
+    },
+    [track, runSeparation]
+  );
+
+  // Decode & separate any uploaded file or captured audio buffer
+  const processArrayBuffer = useCallback(
+    async (
+      rawBytes: ArrayBuffer,
+      meta: {
+        title: string;
+        artist: string;
+        sourceType: 'youtube' | 'file' | 'capture';
+        sourceUrl?: string;
+        thumbnailUrl?: string;
+      }
+    ) => {
+      abortRef.current?.abort();
+      engine.pause();
+      setIsPlaying(false);
+      setErrorMessage(null);
+      setSeparationProgress({
+        stage: 'decoding',
+        label: 'Decodifica flusso audio con Web Audio API...',
+        percent: 6,
+      });
+
+      try {
+        const ctx = engine.ensureContext();
+        // Copy buffer because decodeAudioData detaches its input ArrayBuffer
+        const decoded = await ctx.decodeAudioData(rawBytes.slice(0));
+        const cached: CachedAudioSource = {
+          buffer: decoded,
+          title: meta.title,
+          artist: meta.artist,
+          sourceType: meta.sourceType,
+          sourceUrl: meta.sourceUrl,
+          thumbnailUrl: meta.thumbnailUrl,
+        };
+        cachedSourceRef.current = cached;
+        await runSeparation(cached, separationMode);
+      } catch (err) {
+        if (!(err instanceof DOMException && err.name === 'AbortError')) {
+          setErrorMessage(
+            'Impossibile decodificare il file audio. Verifica che sia un formato valido (MP3, WAV, OGG, M4A, FLAC).'
+          );
+        }
+        setSeparationProgress(null);
+      }
+    },
+    [engine, runSeparation, separationMode]
   );
 
   const handleProcessAudioFile = useCallback(
@@ -236,7 +287,10 @@ export default function App() {
     [processArrayBuffer]
   );
 
-  // Keyboard shortcuts (Space = Play/Pause, 1-4 Mute, Shift+1-4 Solo, Left/Right = Seek)
+  const activeStems: StemId[] =
+    track?.activeStems ?? SEPARATION_MODE_CONFIG[separationMode].stems;
+
+  // Keyboard shortcuts (Space = Play/Pause, 1-8 Mute, Shift+1-8 Solo, Left/Right = Seek)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -258,8 +312,8 @@ export default function App() {
       } else if (e.code === 'ArrowLeft' && track) {
         e.preventDefault();
         handleSeek(currentTime - 5);
-      } else if (['1', '2', '3', '4'].includes(e.key)) {
-        const stemId = STEM_ORDER[Number(e.key) - 1];
+      } else if (/^[1-8]$/.test(e.key)) {
+        const stemId = activeStems[Number(e.key) - 1];
         if (!stemId) return;
         setActivePresetId(null);
         if (e.shiftKey) {
@@ -278,7 +332,7 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleTogglePlay, handleSeek, currentTime, track]);
+  }, [handleTogglePlay, handleSeek, currentTime, track, activeStems]);
 
   // Stem & FX state handlers
   const handleVolumeChange = (id: StemId, volume: number) => {
@@ -399,7 +453,7 @@ export default function App() {
     setActivePresetId(preset.id);
     setStemControls((prev) => {
       const next = { ...prev };
-      for (const id of STEM_ORDER) {
+      for (const id of ALL_STEM_IDS) {
         const vol = preset.stemVolumes[id];
         next[id] = {
           ...prev[id],
@@ -443,7 +497,7 @@ export default function App() {
     }
   };
 
-  const anySolo = STEM_ORDER.some((id) => stemControls[id].solo);
+  const anySolo = activeStems.some((id) => stemControls[id].solo);
 
   return (
     <div className="min-h-screen bg-[#0D0F12] text-[#F1F3F5]">
@@ -504,8 +558,10 @@ export default function App() {
         id="studio"
         className="mx-auto flex max-w-[1400px] flex-col gap-6 px-4 py-6 sm:px-6 lg:px-8"
       >
-        {/* Source Input Hub: YouTube / File */}
+        {/* Source Input Hub: YouTube / File + 4/6/8 Stem Selector */}
         <SourceInputPanel
+          separationMode={separationMode}
+          onChangeSeparationMode={handleChangeSeparationMode}
           separationProgress={separationProgress}
           errorMessage={errorMessage}
           onDismissError={() => setErrorMessage(null)}
@@ -524,8 +580,8 @@ export default function App() {
             aria-label="Mixer tracce separate"
             className="overflow-hidden rounded-xl border border-white/[0.08] bg-[#14171C]"
           >
-            {/* Active Track Header Metadata (Zero-Pill Clean Typography) */}
-            <div className="flex flex-col gap-2 border-b border-white/[0.07] bg-[#111419] px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-5">
+            {/* Active Track Header Metadata + Live 4/6/8 Mode Switcher */}
+            <div className="flex flex-col gap-3 border-b border-white/[0.07] bg-[#111419] px-4 py-3.5 lg:flex-row lg:items-center lg:justify-between sm:px-5">
               <div className="min-w-0">
                 <h2 className="truncate text-base font-semibold text-[#F8FAFC]">
                   {track.title}
@@ -540,6 +596,10 @@ export default function App() {
                   <span className="font-mono tabular-nums">
                     {(track.sampleRate / 1000).toFixed(1)} kHz Stereo
                   </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono tabular-nums text-[#CBD5E1]">
+                    {track.activeStems.length} Stem
+                  </span>
                   {track.bpm && (
                     <>
                       <span aria-hidden="true">·</span>
@@ -549,8 +609,38 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="hidden text-xs text-[#7E8898] lg:block">
-                Spazio: Play/Pausa · Tasti 1–4: Mute · Shift+1–4: Solo · ←/→: ±5s
+              <div className="flex flex-wrap items-center gap-3">
+                <div
+                  role="radiogroup"
+                  aria-label="Cambia numero di stem sul brano corrente"
+                  className="flex items-center gap-1 rounded-md bg-[#0B0D10] p-0.5"
+                >
+                  {SEPARATION_MODE_ORDER.map((modeId) => {
+                    const cfg = SEPARATION_MODE_CONFIG[modeId];
+                    const active = track.mode === modeId;
+                    return (
+                      <button
+                        key={modeId}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        disabled={Boolean(separationProgress)}
+                        onClick={() => handleChangeSeparationMode(modeId)}
+                        className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                          active
+                            ? 'bg-[#22262E] text-white'
+                            : 'text-[#8A94A3] hover:text-white'
+                        }`}
+                      >
+                        {cfg.shortLabel}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="hidden text-xs text-[#7E8898] xl:block">
+                  Spazio: Play · Tasti 1–{track.activeStems.length}: Mute · Shift+1–{track.activeStems.length}: Solo · ←/→: ±5s
+                </div>
               </div>
             </div>
 
@@ -644,33 +734,37 @@ export default function App() {
               )}
             </div>
 
-            {/* 4 Interactive Stem Tracks */}
+            {/* Dynamic 4, 6, or 8 Interactive Stem Tracks */}
             <div className="divide-y divide-white/[0.06]">
-              {STEM_ORDER.map((id) => (
-                <StemTrackRow
-                  key={id}
-                  stem={stemControls[id]}
-                  peaks={track.peaks[id]}
-                  duration={track.duration}
-                  currentTime={currentTime}
-                  level={stemLevels[id]}
-                  anySolo={anySolo}
-                  isSelectedForFx={selectedFxTarget === id}
-                  isExporting={exportingTarget === id}
-                  loopRange={loopEnabled ? loopRange : null}
-                  onVolumeChange={handleVolumeChange}
-                  onToggleMute={handleToggleMute}
-                  onToggleSolo={handleToggleSolo}
-                  onSelectFx={(stemId) => {
-                    setSelectedFxTarget(stemId);
-                    document
-                      .getElementById('effetti')
-                      ?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-                  }}
-                  onDownloadStem={(stemId) => void handleExport(stemId)}
-                  onSeek={handleSeek}
-                />
-              ))}
+              {track.activeStems.map((id) => {
+                const stemPeaks = track.peaks[id];
+                if (!stemPeaks) return null;
+                return (
+                  <StemTrackRow
+                    key={id}
+                    stem={stemControls[id]}
+                    peaks={stemPeaks}
+                    duration={track.duration}
+                    currentTime={currentTime}
+                    level={stemLevels[id]}
+                    anySolo={anySolo}
+                    isSelectedForFx={selectedFxTarget === id}
+                    isExporting={exportingTarget === id}
+                    loopRange={loopEnabled ? loopRange : null}
+                    onVolumeChange={handleVolumeChange}
+                    onToggleMute={handleToggleMute}
+                    onToggleSolo={handleToggleSolo}
+                    onSelectFx={(stemId) => {
+                      setSelectedFxTarget(stemId);
+                      document
+                        .getElementById('effetti')
+                        ?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                    }}
+                    onDownloadStem={(stemId) => void handleExport(stemId)}
+                    onSeek={handleSeek}
+                  />
+                );
+              })}
             </div>
           </section>
         ) : (
@@ -681,8 +775,8 @@ export default function App() {
             <h2 className="text-base font-semibold text-[#F3F5F7]">
               Nessun brano caricato nel mixer
             </h2>
-            <p className="mt-1.5 max-w-md text-sm text-[#8A94A3]">
-              Incolla un link YouTube qui sopra oppure carica un file audio dal dispositivo per separare Voce, Batteria, Basso e Strumenti con forme d’onda interattive.
+            <p className="mt-1.5 max-w-lg text-sm text-[#8A94A3]">
+              Incolla un link YouTube qui sopra oppure carica un file audio dal dispositivo per separare fino a 8 stem (Voce, Cassa, Rullante/Tom, Piatti, Basso, Chitarra, Piano e Altri Strumenti).
             </p>
             <button
               type="button"
@@ -696,6 +790,7 @@ export default function App() {
 
         {/* Customizable Audio Effects Rack (Pro 6-Band Parametric EQ + Pitch + Reverb) */}
         <EffectsRack
+          activeStems={activeStems}
           selectedTarget={selectedFxTarget}
           onSelectTarget={setSelectedFxTarget}
           stemControls={stemControls}
@@ -719,6 +814,7 @@ export default function App() {
           <ExportPanel
             trackTitle={track.title}
             sampleRate={track.sampleRate}
+            activeStems={track.activeStems}
             includeFx={includeFxInExport}
             exportingTarget={exportingTarget}
             stemControls={stemControls}
@@ -734,18 +830,18 @@ export default function App() {
         >
           <div>
             <h3 className="text-sm font-semibold text-[#F3F5F7]">
-              Separazione spettrale nel browser
+              Separazione spettrale 4 / 6 / 8 Stem
             </h3>
             <p className="mt-1.5 text-xs leading-relaxed text-[#8A94A3]">
-              Ogni brano importato viene analizzato con trasformata STFT a 2048 campioni, filtraggio armonico-percussivo (HPSS), decomposizione Mid/Side e maschere morbide Wiener in modo che la somma delle 4 tracce resti fedele al mix originale.
+              Ogni brano viene scomposto con STFT 2048, filtraggio armonico-percussivo (HPSS), analisi Mid/Side e maschere morbide Wiener in 4, 6 o 8 canali (inclusi Cassa, Rullante/Tom, Piatti, Chitarra e Piano) conservando intatta la somma del mix originale.
             </p>
           </div>
           <div>
             <h3 className="text-sm font-semibold text-[#F3F5F7]">
-              Motore Web Audio a latenza minima
+              EQ Parametrico 6 bande &amp; Pitch Shifter
             </h3>
             <p className="mt-1.5 text-xs leading-relaxed text-[#8A94A3]">
-              Tutte le tracce sono sincronizzate al campione tramite AudioContext nativo, con equalizzatore a 3 bande per canale, panoramica stereo, riverbero Convolver procedurale e limitatore dinamico sul master.
+              Motore Web Audio sincronizzato al campione con EQ parametrico a 6 bande e 7 filtri per canale, trasposizione di tonalità ±12 semitoni / 432 Hz con preservazione del tempo (AudioWorklet), riverbero Convolver e limitatore sul master.
             </p>
           </div>
           <div>
@@ -753,7 +849,7 @@ export default function App() {
               Pronto per GitHub Pages
             </h3>
             <p className="mt-1.5 text-xs leading-relaxed text-[#8A94A3]">
-              Nessun backend obbligatorio e percorsi relativi già configurati. I file audio non lasciano mai il dispositivo dell’utente e il rendering WAV viene eseguito offline con OfflineAudioContext.
+              Nessun backend obbligatorio e percorsi relativi già configurati. I file audio non lasciano mai il dispositivo dell’utente e il rendering WAV offline di ogni stem o del mix completo gira con OfflineAudioContext.
             </p>
           </div>
         </section>

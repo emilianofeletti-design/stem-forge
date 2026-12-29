@@ -1,10 +1,9 @@
-import {
-  STEM_ORDER,
-  type MasterEffectsState,
-  type ParametricEQ,
-  type SeparatedTrack,
-  type StemControlState,
-  type StemId,
+import type {
+  MasterEffectsState,
+  ParametricEQ,
+  SeparatedTrack,
+  StemControlState,
+  StemId,
 } from '../types/audio';
 import { applyBandToNode } from './audioEngine';
 import {
@@ -118,7 +117,9 @@ export async function renderAndDownloadWav(params: {
   const baseSlug = slugify(track.title);
 
   if (mode !== 'mix' && !includeFx) {
-    const blob = encodeAudioBufferToWav(track.stems[mode]);
+    const buf = track.stems[mode];
+    if (!buf) return;
+    const blob = encodeAudioBufferToWav(buf);
     triggerBlobDownload(blob, `${baseSlug}_${mode}_dry.wav`);
     return;
   }
@@ -170,20 +171,23 @@ export async function renderAndDownloadWav(params: {
   limiter.connect(masterGain);
   masterGain.connect(off.destination);
 
-  const stemsToRender: StemId[] = mode === 'mix' ? STEM_ORDER : [mode];
-  const anySolo = STEM_ORDER.some((id) => stemControls[id].solo);
+  const activeStems = track.activeStems;
+  const stemsToRender: StemId[] = mode === 'mix' ? activeStems : [mode];
+  const anySolo = activeStems.some((id) => stemControls[id].solo);
   const detuneCents = useVarispeed
     ? masterFx.pitchSemitones * 100 + masterFx.pitchCents
     : 0;
 
   for (const id of stemsToRender) {
     const ctrl = stemControls[id];
+    const stemBuf = track.stems[id];
+    if (!stemBuf) continue;
     const audible =
       mode !== 'mix' ? true : anySolo ? ctrl.solo && !ctrl.muted : !ctrl.muted;
     if (!audible || ctrl.volume <= 0.001) continue;
 
     const src = off.createBufferSource();
-    src.buffer = track.stems[id];
+    src.buffer = stemBuf;
     src.playbackRate.value = rate;
     src.detune.value = detuneCents;
 

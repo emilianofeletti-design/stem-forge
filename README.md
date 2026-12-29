@@ -1,6 +1,6 @@
 # StemForge — Separazione Audio AI & Mixer Web
 
-Applicazione web leggera, responsive e pronta per **GitHub Pages** per separare tracce audio in 4 stem (**Voce**, **Batteria**, **Basso**, **Strumenti**), mixarle in tempo reale con forme d'onda interattive, applicare **EQ Parametrico a 6 bande**, **Pitch/Tonalità** e **Riverbero**, ed esportare le singole tracce o il mix completo in **WAV stereo 16-bit**.
+Applicazione web leggera, responsive e pronta per **GitHub Pages** per separare tracce audio fino a **8 stem professionali** (**Voce, Cassa, Rullante/Tom, Piatti/Hi-Hat, Basso, Chitarra, Piano/Tastiere, Altri Strumenti**), mixarle in tempo reale con forme d'onda interattive, applicare **EQ Parametrico a 6 bande**, **Pitch/Tonalità** e **Riverbero**, ed esportare le singole tracce o il mix completo in **WAV stereo 16-bit**.
 
 Tutta l'elaborazione audio gira direttamente nel browser tramite **Web Audio API** (`AudioContext`, `AudioWorkletNode`, `OfflineAudioContext`, `BiquadFilterNode`, `ConvolverNode`, `AnalyserNode`).
 
@@ -8,7 +8,11 @@ Tutta l'elaborazione audio gira direttamente nel browser tramite **Web Audio API
 
 ## Funzionalità principali
 
-- **Separazione spettrale nel browser (STFT 2048)**: combina filtraggio armonico-percussivo (HPSS), decomposizione stereo Mid/Side e maschere morbide Wiener con ricostruzione overlap-add fedele al mix originale.
+- **Separazione spettrale selezionabile (4 / 6 / 8 Stem Pro)**:
+  - **4 Stem**: Voce, Batteria, Basso, Strumenti.
+  - **6 Stem**: Voce, Batteria, Basso, **Chitarra**, **Piano & Tastiere**, Altri Strumenti.
+  - **8 Stem Pro**: 6 Stem + batteria scomposta in **Cassa (Kick)**, **Rullante & Tom** e **Piatti & Hi-Hat**.
+  - Cambia modalità al volo sul brano già caricato senza ricaricarlo, con conservazione della somma del mix originale.
 - **Sorgenti audio flessibili**:
   - **Link YouTube con cattura automatica**: il player YouTube integrato preseleziona automaticamente la scheda corrente (`preferCurrentTab`), avvia in automatico il video dall'inizio appena parte la registrazione, mette in pausa allo stop e termina automaticamente al termine del brano. Supporta anche registrazione da ingresso audio/loopback, endpoint estrattore opzionale o server Node locale (`npm run dev`).
   - **File locali**: drag & drop di MP3, WAV, FLAC, M4A e OGG.
@@ -18,7 +22,7 @@ Tutta l'elaborazione audio gira direttamente nel browser tramite **Web Audio API
   - **EQ Parametrico professionale a 6 bande** (per singolo stem e bus Master) con grafico interattivo a nodi trascinabili, analizzatore di spettro FFT live, 7 tipi di filtro per banda (*Bell*, *Low Shelf*, *High Shelf*, *High-Pass*, *Low-Pass*, *Band-Pass*, *Notch*), controllo frequenza (`20 Hz – 20 kHz`), Gain (`±18 dB`), Q (`0.3 – 18`), bypass globale/per banda e preset dedicati.
   - **Tonalità & Pitch Shifter in tempo reale**: spostamento da `-12` a `+12` semitoni, accordatura fine `±50 cent` con preset **432 Hz (`-32 ct`)**, modalità **Preserva Tempo** (AudioWorklet granulare a tempo indipendente) e modalità **Vinile** (varispeed).
   - **Riverbero Convolver stereo**: 4 spazi acustici procedurali (*Studio Intimo*, *Sala Concerti*, *Plate Vintage*, *Spazio Ambient*), Mix Wet, Decadimento e Damping.
-  - Preset rapidi (*Mix Originale*, *Strumentale*, *Solo Voce*, *Sezione Ritmica*, *Spazio Ambient*).
+  - Preset rapidi (*Mix Originale*, *Strumentale*, *Solo Voce*, *Sezione Ritmica*, *Senza Batteria*, *Spazio Ambient*).
 - **Esportazione WAV offline**: scarica ogni singola traccia separata (dry o con EQ, Pitch, Pan, Riverbero e velocità attivi) oppure il mix completo in PCM Stereo 16-bit.
 
 ---
@@ -28,8 +32,8 @@ Tutta l'elaborazione audio gira direttamente nel browser tramite **Web Audio API
 | Tasto | Azione |
 | --- | --- |
 | `Spazio` | Play / Pausa |
-| `1` – `4` | Mute Voce / Batteria / Basso / Strumenti |
-| `Shift` + `1` – `4` | Solo Voce / Batteria / Basso / Strumenti |
+| `1` – `8` | Mute tracce attive (da 1 a 4/6/8) |
+| `Shift` + `1` – `8` | Solo tracce attive |
 | `←` / `→` | Indietro / Avanti di 5 secondi |
 
 ---

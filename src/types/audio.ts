@@ -1,4 +1,66 @@
-export type StemId = 'vocals' | 'drums' | 'bass' | 'other';
+export type StemId =
+  | 'vocals'
+  | 'drums'
+  | 'kick'
+  | 'snare'
+  | 'hihat'
+  | 'bass'
+  | 'guitar'
+  | 'piano'
+  | 'other';
+
+export type SeparationMode = '4-stems' | '6-stems' | '8-stems';
+
+export const ALL_STEM_IDS: StemId[] = [
+  'vocals',
+  'drums',
+  'kick',
+  'snare',
+  'hihat',
+  'bass',
+  'guitar',
+  'piano',
+  'other',
+];
+
+export const SEPARATION_MODE_CONFIG: Record<
+  SeparationMode,
+  {
+    id: SeparationMode;
+    label: string;
+    shortLabel: string;
+    description: string;
+    stems: StemId[];
+  }
+> = {
+  '4-stems': {
+    id: '4-stems',
+    label: '4 Stem',
+    shortLabel: '4 Stem',
+    description: 'Voce, Batteria, Basso, Strumenti',
+    stems: ['vocals', 'drums', 'bass', 'other'],
+  },
+  '6-stems': {
+    id: '6-stems',
+    label: '6 Stem',
+    shortLabel: '6 Stem',
+    description: 'Voce, Batteria, Basso, Chitarra, Piano, Altri',
+    stems: ['vocals', 'drums', 'bass', 'guitar', 'piano', 'other'],
+  },
+  '8-stems': {
+    id: '8-stems',
+    label: '8 Stem Pro',
+    shortLabel: '8 Stem Pro',
+    description: '6 Stem + Cassa, Rullante/Tom e Piatti/Hi-Hat separati',
+    stems: ['vocals', 'kick', 'snare', 'hihat', 'bass', 'guitar', 'piano', 'other'],
+  },
+};
+
+export const SEPARATION_MODE_ORDER: SeparationMode[] = [
+  '4-stems',
+  '6-stems',
+  '8-stems',
+];
 
 export type EQFilterType =
   | 'peaking'
@@ -117,6 +179,18 @@ export const EQ_PRESETS: EQPreset[] = [
     ],
   },
   {
+    id: 'kick-sub',
+    name: 'Cassa Sub & Click',
+    bands: [
+      { id: 1, label: 'Banda 1', enabled: true, type: 'highpass', frequency: 30, gain: 0, q: 0.8 },
+      { id: 2, label: 'Banda 2', enabled: true, type: 'peaking', frequency: 58, gain: 5.0, q: 1.3 },
+      { id: 3, label: 'Banda 3', enabled: true, type: 'peaking', frequency: 260, gain: -4.5, q: 1.6 },
+      { id: 4, label: 'Banda 4', enabled: true, type: 'peaking', frequency: 3100, gain: 3.0, q: 1.8 },
+      { id: 5, label: 'Banda 5', enabled: true, type: 'lowpass', frequency: 6200, gain: 0, q: 0.75 },
+      { id: 6, label: 'Banda 6', enabled: false, type: 'highshelf', frequency: 10000, gain: 0, q: 0.71 },
+    ],
+  },
+  {
     id: 'clean-sub',
     name: 'Sub Basso Pulito',
     bands: [
@@ -126,6 +200,18 @@ export const EQ_PRESETS: EQPreset[] = [
       { id: 4, label: 'Banda 4', enabled: true, type: 'peaking', frequency: 780, gain: 2.5, q: 1.3 },
       { id: 5, label: 'Banda 5', enabled: true, type: 'lowpass', frequency: 2800, gain: 0, q: 0.75 },
       { id: 6, label: 'Banda 6', enabled: false, type: 'highshelf', frequency: 10000, gain: 0, q: 0.71 },
+    ],
+  },
+  {
+    id: 'guitar-piano',
+    name: 'Chitarra & Piano Nitidi',
+    bands: [
+      { id: 1, label: 'Banda 1', enabled: true, type: 'highpass', frequency: 95, gain: 0, q: 0.75 },
+      { id: 2, label: 'Banda 2', enabled: true, type: 'peaking', frequency: 280, gain: -2.0, q: 1.3 },
+      { id: 3, label: 'Banda 3', enabled: true, type: 'peaking', frequency: 1400, gain: 2.0, q: 1.1 },
+      { id: 4, label: 'Banda 4', enabled: true, type: 'peaking', frequency: 3400, gain: 3.0, q: 1.3 },
+      { id: 5, label: 'Banda 5', enabled: true, type: 'highshelf', frequency: 8500, gain: 2.5, q: 0.71 },
+      { id: 6, label: 'Banda 6', enabled: false, type: 'lowpass', frequency: 16000, gain: 0, q: 0.71 },
     ],
   },
   {
@@ -210,8 +296,10 @@ export interface SeparatedTrack {
   duration: number;
   sampleRate: number;
   bpm?: number;
-  stems: Record<StemId, AudioBuffer>;
-  peaks: Record<StemId, Float32Array>;
+  mode: SeparationMode;
+  activeStems: StemId[];
+  stems: Partial<Record<StemId, AudioBuffer>>;
+  peaks: Partial<Record<StemId, Float32Array>>;
   masterPeaks: Float32Array;
 }
 
@@ -239,7 +327,19 @@ export interface MixPreset {
   reverb: Partial<ReverbSettings>;
 }
 
-export const STEM_ORDER: StemId[] = ['vocals', 'drums', 'bass', 'other'];
+export function createZeroStemLevels(): Record<StemId, number> {
+  return {
+    vocals: 0,
+    drums: 0,
+    kick: 0,
+    snare: 0,
+    hihat: 0,
+    bass: 0,
+    guitar: 0,
+    piano: 0,
+    other: 0,
+  };
+}
 
 export function createInitialStemControls(): Record<StemId, StemControlState> {
   return {
@@ -259,7 +359,7 @@ export function createInitialStemControls(): Record<StemId, StemControlState> {
     drums: {
       id: 'drums',
       label: 'Batteria',
-      shortDesc: 'Transienti percussivi, cassa, rullante e piatti',
+      shortDesc: 'Kit percussivo completo (cassa, rullante, piatti)',
       color: '#38BDF8',
       mutedColor: '#2B3E4A',
       volume: 1,
@@ -267,6 +367,45 @@ export function createInitialStemControls(): Record<StemId, StemControlState> {
       muted: false,
       solo: false,
       reverbSend: 0.08,
+      eq: createDefaultEq(),
+    },
+    kick: {
+      id: 'kick',
+      label: 'Cassa (Kick)',
+      shortDesc: 'Sub-punch 35–160 Hz e attacco battente',
+      color: '#3B82F6',
+      mutedColor: '#283650',
+      volume: 1,
+      pan: 0,
+      muted: false,
+      solo: false,
+      reverbSend: 0,
+      eq: createDefaultEq(),
+    },
+    snare: {
+      id: 'snare',
+      label: 'Rullante & Tom',
+      shortDesc: 'Corpo medio-basso, pacca e transienti rullante',
+      color: '#06B6D4',
+      mutedColor: '#233F47',
+      volume: 1,
+      pan: 0,
+      muted: false,
+      solo: false,
+      reverbSend: 0.14,
+      eq: createDefaultEq(),
+    },
+    hihat: {
+      id: 'hihat',
+      label: 'Piatti & Hi-Hat',
+      shortDesc: 'Hi-hat, crash, ride e brillantezza percussiva',
+      color: '#67E8F9',
+      mutedColor: '#2E454A',
+      volume: 1,
+      pan: 0,
+      muted: false,
+      solo: false,
+      reverbSend: 0.1,
       eq: createDefaultEq(),
     },
     bass: {
@@ -282,17 +421,43 @@ export function createInitialStemControls(): Record<StemId, StemControlState> {
       reverbSend: 0,
       eq: createDefaultEq(),
     },
+    guitar: {
+      id: 'guitar',
+      label: 'Chitarra',
+      shortDesc: 'Corde pizzicate, riff ritmici e panning stereo',
+      color: '#F59E0B',
+      mutedColor: '#4A3B22',
+      volume: 1,
+      pan: 0,
+      muted: false,
+      solo: false,
+      reverbSend: 0.22,
+      eq: createDefaultEq(),
+    },
+    piano: {
+      id: 'piano',
+      label: 'Piano & Tastiere',
+      shortDesc: 'Armoniche tonali, accordi e tastiere',
+      color: '#EC4899',
+      mutedColor: '#4A293B',
+      volume: 1,
+      pan: 0,
+      muted: false,
+      solo: false,
+      reverbSend: 0.26,
+      eq: createDefaultEq(),
+    },
     other: {
       id: 'other',
-      label: 'Strumenti',
-      shortDesc: 'Armonia, synth, chitarre e tastiere stereo',
+      label: 'Altri Strumenti',
+      shortDesc: 'Synth, pad stereo, archi e atmosfere',
       color: '#C084FC',
       mutedColor: '#3E3348',
       volume: 1,
       pan: 0,
       muted: false,
       solo: false,
-      reverbSend: 0.25,
+      reverbSend: 0.28,
       eq: createDefaultEq(),
     },
   };
@@ -316,18 +481,33 @@ export function createInitialMasterFx(): MasterEffectsState {
   };
 }
 
-export const INITIAL_STEM_CONTROLS: Record<StemId, StemControlState> =
-  createInitialStemControls();
-
-export const INITIAL_MASTER_FX: MasterEffectsState = createInitialMasterFx();
-
 export const MIX_PRESETS: MixPreset[] = [
   {
     id: 'original',
     name: 'Mix Originale',
-    description: 'Bilanciamento neutro di tutte le 4 tracce',
-    stemVolumes: { vocals: 1, drums: 1, bass: 1, other: 1 },
-    stemReverb: { vocals: 0.18, drums: 0.06, bass: 0, other: 0.22 },
+    description: 'Bilanciamento neutro di tutte le tracce attive',
+    stemVolumes: {
+      vocals: 1,
+      drums: 1,
+      kick: 1,
+      snare: 1,
+      hihat: 1,
+      bass: 1,
+      guitar: 1,
+      piano: 1,
+      other: 1,
+    },
+    stemReverb: {
+      vocals: 0.18,
+      drums: 0.06,
+      kick: 0,
+      snare: 0.12,
+      hihat: 0.08,
+      bass: 0,
+      guitar: 0.2,
+      piano: 0.24,
+      other: 0.25,
+    },
     masterEqPresetId: 'flat',
     reverb: { enabled: true, wet: 0.18, preset: 'studio', decay: 1.6 },
   },
@@ -335,8 +515,28 @@ export const MIX_PRESETS: MixPreset[] = [
     id: 'karaoke',
     name: 'Strumentale',
     description: 'Rimuove la voce mantenendo base completa',
-    stemVolumes: { vocals: 0, drums: 1.05, bass: 1.05, other: 1.05 },
-    stemReverb: { vocals: 0, drums: 0.08, bass: 0, other: 0.25 },
+    stemVolumes: {
+      vocals: 0,
+      drums: 1.05,
+      kick: 1.05,
+      snare: 1.05,
+      hihat: 1.02,
+      bass: 1.05,
+      guitar: 1.05,
+      piano: 1.05,
+      other: 1.05,
+    },
+    stemReverb: {
+      vocals: 0,
+      drums: 0.08,
+      kick: 0,
+      snare: 0.14,
+      hihat: 0.08,
+      bass: 0,
+      guitar: 0.22,
+      piano: 0.25,
+      other: 0.26,
+    },
     masterEqPresetId: 'master-air',
     reverb: { enabled: true, wet: 0.2, preset: 'studio', decay: 1.8 },
   },
@@ -344,26 +544,115 @@ export const MIX_PRESETS: MixPreset[] = [
     id: 'acapella',
     name: 'Solo Voce',
     description: 'Isola la voce con EQ presenza e riverbero plate',
-    stemVolumes: { vocals: 1.15, drums: 0, bass: 0, other: 0 },
-    stemReverb: { vocals: 0.45, drums: 0, bass: 0, other: 0 },
+    stemVolumes: {
+      vocals: 1.15,
+      drums: 0,
+      kick: 0,
+      snare: 0,
+      hihat: 0,
+      bass: 0,
+      guitar: 0,
+      piano: 0,
+      other: 0,
+    },
+    stemReverb: {
+      vocals: 0.45,
+      drums: 0,
+      kick: 0,
+      snare: 0,
+      hihat: 0,
+      bass: 0,
+      guitar: 0,
+      piano: 0,
+      other: 0,
+    },
     masterEqPresetId: 'vocal-presence',
     reverb: { enabled: true, wet: 0.35, preset: 'plate', decay: 2.2 },
   },
   {
     id: 'rhythm',
     name: 'Sezione Ritmica',
-    description: 'Focus su batteria e basso con punch extra',
-    stemVolumes: { vocals: 0, drums: 1.12, bass: 1.15, other: 0.15 },
-    stemReverb: { vocals: 0, drums: 0.1, bass: 0, other: 0.15 },
+    description: 'Focus su batteria (cassa, rullante, piatti) e basso',
+    stemVolumes: {
+      vocals: 0,
+      drums: 1.12,
+      kick: 1.18,
+      snare: 1.12,
+      hihat: 1.05,
+      bass: 1.15,
+      guitar: 0.12,
+      piano: 0.1,
+      other: 0.1,
+    },
+    stemReverb: {
+      vocals: 0,
+      drums: 0.1,
+      kick: 0,
+      snare: 0.18,
+      hihat: 0.08,
+      bass: 0,
+      guitar: 0.15,
+      piano: 0.15,
+      other: 0.15,
+    },
     masterEqPresetId: 'drum-punch',
-    reverb: { enabled: true, wet: 0.12, preset: 'studio', decay: 1.1 },
+    reverb: { enabled: true, wet: 0.14, preset: 'studio', decay: 1.1 },
+  },
+  {
+    id: 'drumless',
+    name: 'Senza Batteria',
+    description: 'Rimuove cassa, rullante e piatti (ideale per batteristi)',
+    stemVolumes: {
+      vocals: 1.02,
+      drums: 0,
+      kick: 0,
+      snare: 0,
+      hihat: 0,
+      bass: 1.08,
+      guitar: 1.05,
+      piano: 1.05,
+      other: 1.04,
+    },
+    stemReverb: {
+      vocals: 0.2,
+      drums: 0,
+      kick: 0,
+      snare: 0,
+      hihat: 0,
+      bass: 0,
+      guitar: 0.22,
+      piano: 0.26,
+      other: 0.28,
+    },
+    masterEqPresetId: 'flat',
+    reverb: { enabled: true, wet: 0.18, preset: 'studio', decay: 1.6 },
   },
   {
     id: 'ambient',
     name: 'Spazio Ambient',
     description: 'Atmosfera estesa con calore analogico e riverbero',
-    stemVolumes: { vocals: 0.95, drums: 0.45, bass: 0.85, other: 1.15 },
-    stemReverb: { vocals: 0.65, drums: 0.25, bass: 0.05, other: 0.8 },
+    stemVolumes: {
+      vocals: 0.95,
+      drums: 0.45,
+      kick: 0.4,
+      snare: 0.42,
+      hihat: 0.55,
+      bass: 0.85,
+      guitar: 1.1,
+      piano: 1.15,
+      other: 1.2,
+    },
+    stemReverb: {
+      vocals: 0.65,
+      drums: 0.25,
+      kick: 0.05,
+      snare: 0.45,
+      hihat: 0.35,
+      bass: 0.05,
+      guitar: 0.72,
+      piano: 0.78,
+      other: 0.85,
+    },
     masterEqPresetId: 'analog-warm',
     reverb: { enabled: true, wet: 0.55, preset: 'ambient', decay: 4.0 },
   },

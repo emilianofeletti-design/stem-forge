@@ -1,5 +1,6 @@
 import {
-  STEM_ORDER,
+  ALL_STEM_IDS,
+  createZeroStemLevels,
   type EQBand,
   type MasterEffectsState,
   type ParametricEQ,
@@ -213,9 +214,9 @@ export class StemAudioEngine {
     this.lastReverbPreset = 'studio';
     this.lastReverbDecay = 1.8;
 
-    // Per-stem channel strips
+    // Per-stem channel strips (allocated once for all 4/6/8-stem modes)
     const chains = {} as Record<StemId, StemChain>;
-    for (const id of STEM_ORDER) {
+    for (const id of ALL_STEM_IDS) {
       const inputGain = ctx.createGain();
       const eqNodes = this.createEqChain(ctx);
       const panner = ctx.createStereoPanner();
@@ -273,7 +274,7 @@ export class StemAudioEngine {
       if (param) {
         param.setValueAtTime(ratio, now);
       }
-      for (const id of STEM_ORDER) {
+      for (const id of ALL_STEM_IDS) {
         const src = this.sources[id];
         if (src) {
           src.detune.setTargetAtTime(0, now, 0.015);
@@ -284,7 +285,7 @@ export class StemAudioEngine {
         const param = this.pitchWorkletNode.parameters.get('pitchRatio');
         if (param) param.setValueAtTime(1.0, now);
       }
-      for (const id of STEM_ORDER) {
+      for (const id of ALL_STEM_IDS) {
         const src = this.sources[id];
         if (src) {
           src.detune.setTargetAtTime(totalCents, now, 0.015);
@@ -312,9 +313,10 @@ export class StemAudioEngine {
   public applyStemControls(controls: Record<StemId, StemControlState>): void {
     if (!this.ctx || !this.chains) return;
     const now = this.ctx.currentTime;
-    const anySolo = STEM_ORDER.some((id) => controls[id].solo);
+    const activeIds = this.track?.activeStems ?? ALL_STEM_IDS;
+    const anySolo = activeIds.some((id) => controls[id].solo);
 
-    for (const id of STEM_ORDER) {
+    for (const id of ALL_STEM_IDS) {
       const ctrl = controls[id];
       const chain = this.chains[id];
       const isAudible = anySolo ? ctrl.solo && !ctrl.muted : !ctrl.muted;
@@ -375,7 +377,7 @@ export class StemAudioEngine {
       this.pitchPreserveTempo = master.pitchPreserveTempo;
 
       if (this.isPlaying) {
-        for (const id of STEM_ORDER) {
+        for (const id of ALL_STEM_IDS) {
           const src = this.sources[id];
           if (src) {
             src.playbackRate.setTargetAtTime(this.playbackRate, now, 0.01);
@@ -407,9 +409,11 @@ export class StemAudioEngine {
     const useVarispeed = !this.pitchPreserveTempo || !this.pitchWorkletReady;
     const detuneCents = useVarispeed ? this.pitchSemitones * 100 + this.pitchCents : 0;
 
-    for (const id of STEM_ORDER) {
+    for (const id of this.track.activeStems) {
+      const stemBuf = this.track.stems[id];
+      if (!stemBuf) continue;
       const src = ctx.createBufferSource();
-      src.buffer = this.track.stems[id];
+      src.buffer = stemBuf;
       src.playbackRate.value = this.playbackRate;
       src.detune.value = detuneCents;
       src.connect(this.chains[id].inputGain);
@@ -455,10 +459,11 @@ export class StemAudioEngine {
   }
 
   public getStemLevels(): Record<StemId, number> {
-    const out: Record<StemId, number> = { vocals: 0, drums: 0, bass: 0, other: 0 };
+    const out = createZeroStemLevels();
     if (!this.chains || !this.isPlaying) return out;
 
-    for (const id of STEM_ORDER) {
+    const activeIds = this.track?.activeStems ?? ALL_STEM_IDS;
+    for (const id of activeIds) {
       const { analyser, meterData } = this.chains[id];
       analyser.getFloatTimeDomainData(meterData);
       let sum = 0;
@@ -535,7 +540,7 @@ export class StemAudioEngine {
   }
 
   private stopSources(): void {
-    for (const id of STEM_ORDER) {
+    for (const id of ALL_STEM_IDS) {
       const src = this.sources[id];
       if (src) {
         try {
