@@ -6,6 +6,15 @@ import {
   type StemId,
 } from '../types/audio';
 import { detectBpmAndOffset, generateClickBuffer } from './clickTrack';
+import { isModelCachedInOpfs, loadOrFetchModelBytes } from './modelCache';
+import {
+  ROFORMER_CHUNK_SAMPLES,
+  ROFORMER_F,
+  ROFORMER_N_FFT,
+  ROFORMER_T,
+  roformerIstftChannel,
+  roformerStftStereo,
+} from './roformerStft';
 import {
   extractPeaks,
   splitDrumsStem,
@@ -13,25 +22,31 @@ import {
   type SeparateOptions,
 } from './stemSeparator';
 
-// HTDemucs 6-Stem ONNX models (MIT License, CORS-enabled on Hugging Face)
-// WebGPU-compatible constant-folded graph (runs on BOTH WebGPU & WASM)
-const WEBGPU_MODEL_URL =
+export type NeuralModelId = 'roformer' | 'htdemucs';
+
+// Open-source MIT browser-ready ONNX models on Hugging Face (CORS-enabled)
+const ROFORMER_URL =
+  'https://huggingface.co/elicwhite/bs-roformer-sw-6stem-onnx/resolve/main/bs_roformer_sw_6stem_fp16.onnx';
+const ROFORMER_CACHE_KEY = 'bs_roformer_sw_6stem_fp16.onnx';
+const ROFORMER_BYTES = 352_778_874;
+
+const HTDEMUCS_WEBGPU_URL =
   'https://huggingface.co/kramp/htdemucs-6s-webgpu-onnx/resolve/main/htdemucs_6s.onnx';
-// Half-size FP16-weight variant for non-WebGPU browsers (WASM CPU)
-const WASM_MODEL_URL =
+const HTDEMUCS_WEBGPU_KEY = 'htdemucs_6s_webgpu.onnx';
+const HTDEMUCS_WEBGPU_BYTES = 284_797_240;
+
+const HTDEMUCS_WASM_URL =
   'https://huggingface.co/StemSplitio/htdemucs-6s-onnx/resolve/main/htdemucs_6s_fp16weights.onnx';
+const HTDEMUCS_WASM_KEY = 'htdemucs_6s_fp16weights.onnx';
+const HTDEMUCS_WASM_BYTES = 136_428_532;
 
-const MODEL_CACHE_NAME = 'stemforge-htdemucs-6s-v1';
 const ORT_WASM_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
-
 const MODEL_SAMPLE_RATE = 44100;
-const SEGMENT_SAMPLES = 343980; // 7.8s @ 44.1 kHz
-const OVERLAP_SAMPLES = Math.floor(SEGMENT_SAMPLES / 4); // 85,995
-const STRIDE_SAMPLES = SEGMENT_SAMPLES - OVERLAP_SAMPLES; // 257,985
 
-// Exact htdemucs_6s output stem ordering: [0..5]
-const NEURAL_SOURCES = ['drums', 'bass', 'other', 'vocals', 'guitar', 'piano'] as const;
-type NeuralSourceKey = (typeof NEURAL_SOURCES)[number];
+// Exact stem ordering per neural architecture
+const ROFORMER_SOURCES = ['bass', 'drums', 'other', 'vocals', 'guitar', 'piano'] as const;
+const HTDEMUCS_SOURCES = ['drums', 'bass', 'other', 'vocals', 'guitar', 'piano'] as const;
+type NeuralSourceKey = (typeof HTDEMUCS_SOURCES)[number];
 
 type NeuralSixStems = {
   sampleRate: number;
@@ -42,12 +57,14 @@ type NeuralSixStems = {
 type OrtModule = typeof import('onnxruntime-web/webgpu');
 
 let ortModulePromise: Promise<OrtModule> | null = null;
-let cachedSession: import('onnxruntime-web/webgpu').InferenceSession | null = null;
-let cachedSessionBackend: 'webgpu' | 'wasm' = 'wasm';
-let cachedSessionUrl: string | null = null;
+const sessionPool = new Map<
+  string,
+  { session: import('onnxruntime-web/webgpu').InferenceSession; backend: 'webgpu' | 'wasm' }
+>();
 
-// Per-track cache so switching between 4 / 6 / 8 / 10 stems on the same song is instant!
-const trackNeuralCache = new WeakMap<AudioBuffer, NeuralSixStems>();
+// Separate per-track stem caches for RoFormer and HTDemucs so 4/6/8/10 switching is instant
+const roformerTrackCache = new WeakMap<AudioBuffer, NeuralSixStems>();
+const htdemucsTrackCache = new WeakMap<AudioBuffer, NeuralSixStems>();
 
 async function loadOrt(): Promise<OrtModule> {
   if (!ortModulePromise) {
@@ -55,7 +72,7 @@ async function loadOrt(): Promise<OrtModule> {
       ort.env.wasm.wasmPaths = ORT_WASM_CDN;
       ort.env.wasm.simd = true;
       // Only enable multi-threaded WASM when Cross-Origin Isolation is active
-      // (avoids SharedArrayBuffer errors on GitHub Pages / embedded YouTube iframes)
+      // (keeps GitHub Pages and embedded YouTube iframes working cleanly)
       ort.env.wasm.numThreads =
         typeof self !== 'undefined' && self.crossOriginIsolated
           ? Math.min(4, navigator.hardwareConcurrency || 2)
@@ -80,127 +97,41 @@ export async function detectWebGpuSupport(): Promise<boolean> {
   }
 }
 
-export async function isNeuralModelCached(): Promise<boolean> {
-  if (cachedSession) return true;
-  if (typeof caches === 'undefined') return false;
-  try {
-    const cache = await caches.open(MODEL_CACHE_NAME);
-    const [m1, m2] = await Promise.all([
-      cache.match(WEBGPU_MODEL_URL),
-      cache.match(WASM_MODEL_URL),
+export async function getNeuralCacheStatus(): Promise<{
+  roformerCached: boolean;
+  htdemucsCached: boolean;
+  hasWebGpu: boolean;
+}> {
+  const [roformerCached, htdemucsGpuCached, htdemucsWasmCached, hasWebGpu] =
+    await Promise.all([
+      sessionPool.has(ROFORMER_CACHE_KEY)
+        ? Promise.resolve(true)
+        : isModelCachedInOpfs(ROFORMER_CACHE_KEY),
+      sessionPool.has(HTDEMUCS_WEBGPU_KEY)
+        ? Promise.resolve(true)
+        : isModelCachedInOpfs(HTDEMUCS_WEBGPU_KEY),
+      sessionPool.has(HTDEMUCS_WASM_KEY)
+        ? Promise.resolve(true)
+        : isModelCachedInOpfs(HTDEMUCS_WASM_KEY),
+      detectWebGpuSupport(),
     ]);
-    return Boolean(m1 || m2);
-  } catch {
-    return false;
-  }
+  return {
+    roformerCached,
+    htdemucsCached: htdemucsGpuCached || htdemucsWasmCached,
+    hasWebGpu,
+  };
 }
 
-async function fetchModelWithCache(
-  url: string,
-  expectedMb: number,
-  onProgress?: (p: SeparationProgress) => void,
-  signal?: AbortSignal
-): Promise<Uint8Array> {
-  // 1. Check persistent browser Cache API first (zero re-download on repeat visits)
-  if (typeof caches !== 'undefined') {
-    try {
-      const cache = await caches.open(MODEL_CACHE_NAME);
-      const hit = await cache.match(url);
-      if (hit) {
-        onProgress?.({
-          stage: 'downloading',
-          label: 'Caricamento modello AI HTDemucs 6-Stem dalla cache locale...',
-          percent: 12,
-        });
-        const buf = await hit.arrayBuffer();
-        if (buf.byteLength > 50_000_000) {
-          return new Uint8Array(buf);
-        }
-      }
-    } catch {
-      // Cache API unavailable (e.g. private browsing) -> fetch directly
-    }
-  }
-
-  onProgress?.({
-    stage: 'downloading',
-    label: `Download modello AI HTDemucs 6-Stem (0 / ${expectedMb} MB · salvato in cache)...`,
-    percent: 4,
-  });
-
-  const resp = await fetch(url, { signal, mode: 'cors' });
-  if (!resp.ok) {
-    throw new Error(`Impossibile scaricare il modello AI HTDemucs (HTTP ${resp.status}).`);
-  }
-
-  const totalBytes =
-    Number(resp.headers.get('content-length') || 0) || expectedMb * 1024 * 1024;
-
-  let bytes: Uint8Array;
-  if (resp.body) {
-    const reader = resp.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let received = 0;
-    let lastReport = 0;
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (signal?.aborted) {
-        await reader.cancel();
-        throw new DOMException('Separazione annullata', 'AbortError');
-      }
-      if (value) {
-        chunks.push(value);
-        received += value.byteLength;
-        const now = performance.now();
-        if (now - lastReport > 180) {
-          lastReport = now;
-          const mbDone = (received / (1024 * 1024)).toFixed(0);
-          const mbTot = (totalBytes / (1024 * 1024)).toFixed(0);
-          const frac = Math.min(1, received / totalBytes);
-          onProgress?.({
-            stage: 'downloading',
-            label: `Download modello AI HTDemucs 6-Stem (${mbDone} / ${mbTot} MB · solo la prima volta)...`,
-            percent: Math.round(4 + frac * 18),
-          });
-        }
-      }
-    }
-
-    bytes = new Uint8Array(received);
-    let offset = 0;
-    for (const chunk of chunks) {
-      bytes.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-  } else {
-    bytes = new Uint8Array(await resp.arrayBuffer());
-  }
-
-  // Persist into browser Cache API for instant future runs
-  if (typeof caches !== 'undefined') {
-    try {
-      const cache = await caches.open(MODEL_CACHE_NAME);
-      const copy = bytes.slice().buffer;
-      await cache.put(
-        url,
-        new Response(copy, {
-          headers: {
-            'Content-Type': 'application/octet-stream',
-            'Content-Length': String(bytes.byteLength),
-          },
-        })
-      );
-    } catch {
-      // Ignore quota exceeded; model still runs in memory
-    }
-  }
-
-  return bytes;
+function formatEta(etaSec?: number): string {
+  if (!etaSec || !Number.isFinite(etaSec) || etaSec <= 1) return '';
+  if (etaSec < 60) return ` · ~${Math.ceil(etaSec)}s`;
+  const m = Math.floor(etaSec / 60);
+  const s = Math.ceil(etaSec % 60);
+  return ` · ~${m}m ${s}s`;
 }
 
-async function getOrCreateSession(
+async function getOrCreateModelSession(
+  modelId: NeuralModelId,
   onProgress?: (p: SeparationProgress) => void,
   signal?: AbortSignal
 ): Promise<{
@@ -209,15 +140,62 @@ async function getOrCreateSession(
   backend: 'webgpu' | 'wasm';
 }> {
   const ort = await loadOrt();
-  if (cachedSession && cachedSessionUrl) {
-    return { ort, session: cachedSession, backend: cachedSessionBackend };
+  const webgpuAvailable = await detectWebGpuSupport();
+
+  const spec =
+    modelId === 'roformer'
+      ? {
+          title: 'BS-RoFormer-SW 6-Stem',
+          url: ROFORMER_URL,
+          cacheKey: ROFORMER_CACHE_KEY,
+          expectedBytes: ROFORMER_BYTES,
+          webgpuOptLevel: 'disabled' as const, // Validated faster & cleaner on WebGPU for BS-RoFormer-SW
+        }
+      : webgpuAvailable
+        ? {
+            title: 'HTDemucs 6-Stem',
+            url: HTDEMUCS_WEBGPU_URL,
+            cacheKey: HTDEMUCS_WEBGPU_KEY,
+            expectedBytes: HTDEMUCS_WEBGPU_BYTES,
+            webgpuOptLevel: 'all' as const,
+          }
+        : {
+            title: 'HTDemucs 6-Stem',
+            url: HTDEMUCS_WASM_URL,
+            cacheKey: HTDEMUCS_WASM_KEY,
+            expectedBytes: HTDEMUCS_WASM_BYTES,
+            webgpuOptLevel: 'all' as const,
+          };
+
+  const hit = sessionPool.get(spec.cacheKey);
+  if (hit) {
+    return { ort, session: hit.session, backend: hit.backend };
   }
 
-  const webgpuAvailable = await detectWebGpuSupport();
-  const modelUrl = webgpuAvailable ? WEBGPU_MODEL_URL : WASM_MODEL_URL;
-  const expectedMb = webgpuAvailable ? 272 : 136;
-
-  const modelBytes = await fetchModelWithCache(modelUrl, expectedMb, onProgress, signal);
+  const bytes = await loadOrFetchModelBytes({
+    url: spec.url,
+    cacheKey: spec.cacheKey,
+    expectedBytes: spec.expectedBytes,
+    signal,
+    onProgress: (p) => {
+      if (p.phase === 'cache-hit') {
+        onProgress?.({
+          stage: 'downloading',
+          label: `Caricamento ${spec.title} dalla cache OPFS locale...`,
+          percent: 16,
+        });
+      } else if (p.phase === 'fetching') {
+        const mbDone = (p.loadedBytes / (1024 * 1024)).toFixed(0);
+        const mbTot = (p.totalBytes / (1024 * 1024)).toFixed(0);
+        const frac = Math.min(1, p.loadedBytes / Math.max(1, p.totalBytes));
+        onProgress?.({
+          stage: 'downloading',
+          label: `Download ${spec.title} (${mbDone} / ${mbTot} MB${formatEta(p.etaSec)} · salvato in cache)...`,
+          percent: Math.round(4 + frac * 18),
+        });
+      }
+    },
+  });
 
   if (signal?.aborted) {
     throw new DOMException('Separazione annullata', 'AbortError');
@@ -226,38 +204,33 @@ async function getOrCreateSession(
   onProgress?.({
     stage: 'analyzing',
     label: webgpuAvailable
-      ? 'Inizializzazione rete neurale HTDemucs su WebGPU...'
-      : 'Inizializzazione rete neurale HTDemucs su WASM...',
+      ? `Compilazione grafo neurale ${spec.title} su WebGPU...`
+      : `Inizializzazione grafo neurale ${spec.title} su WASM...`,
     percent: 24,
   });
 
   if (webgpuAvailable) {
     try {
-      const session = await ort.InferenceSession.create(modelBytes, {
+      const session = await ort.InferenceSession.create(bytes, {
         executionProviders: ['webgpu'],
-        graphOptimizationLevel: 'all',
+        graphOptimizationLevel: spec.webgpuOptLevel,
       });
-      cachedSession = session;
-      cachedSessionBackend = 'webgpu';
-      cachedSessionUrl = modelUrl;
+      sessionPool.set(spec.cacheKey, { session, backend: 'webgpu' });
       return { ort, session, backend: 'webgpu' };
     } catch {
-      // GPU adapter could not allocate graph buffers -> fall back cleanly to WASM CPU
       onProgress?.({
         stage: 'analyzing',
-        label: 'WebGPU non compatibile su questa scheda, passaggio a WASM...',
+        label: `WebGPU non compatibile su questa scheda, passaggio a WASM per ${spec.title}...`,
         percent: 25,
       });
     }
   }
 
-  const wasmSession = await ort.InferenceSession.create(modelBytes, {
+  const wasmSession = await ort.InferenceSession.create(bytes, {
     executionProviders: ['wasm'],
     graphOptimizationLevel: 'all',
   });
-  cachedSession = wasmSession;
-  cachedSessionBackend = 'wasm';
-  cachedSessionUrl = modelUrl;
+  sessionPool.set(spec.cacheKey, { session: wasmSession, backend: 'wasm' });
   return { ort, session: wasmSession, backend: 'wasm' };
 }
 
@@ -274,34 +247,226 @@ async function resampleTo44100Stereo(source: AudioBuffer): Promise<AudioBuffer> 
   return offline.startRendering();
 }
 
-function makeTrapezoidWindow(n: number, overlap: number): Float32Array {
-  const w = new Float32Array(n);
-  w.fill(1);
-  for (let i = 0; i < overlap; i++) {
-    const ramp = i / Math.max(1, overlap - 1);
-    w[i] = ramp;
-    w[n - 1 - i] = ramp;
-  }
-  return w;
-}
-
-async function runNeuralSixStemInference(
+/**
+ * State-of-the-Art BS-RoFormer-SW 6-Stem inference (4s segments, 25% crossfade overlap,
+ * external PyTorch-parity STFT/iSTFT, stems: bass, drums, other, vocals, guitar, piano).
+ */
+async function runRoformerInference(
   sourceBuffer: AudioBuffer,
   audioCtx: BaseAudioContext,
   onProgress?: (p: SeparationProgress) => void,
   signal?: AbortSignal
 ): Promise<NeuralSixStems> {
-  const cached = trackNeuralCache.get(sourceBuffer);
+  const cached = roformerTrackCache.get(sourceBuffer);
   if (cached) {
     onProgress?.({
       stage: 'separating',
-      label: 'Riutilizzo stem neurali HTDemucs dalla memoria...',
-      percent: 82,
+      label: 'Riutilizzo stem BS-RoFormer-SW dalla memoria...',
+      percent: 84,
     });
     return cached;
   }
 
-  const { ort, session, backend } = await getOrCreateSession(onProgress, signal);
+  const { ort, session, backend } = await getOrCreateModelSession(
+    'roformer',
+    onProgress,
+    signal
+  );
+
+  if (signal?.aborted) {
+    throw new DOMException('Separazione annullata', 'AbortError');
+  }
+
+  onProgress?.({
+    stage: 'analyzing',
+    label: 'Preparazione audio stereo 44,1 kHz per BS-RoFormer-SW...',
+    percent: 27,
+  });
+
+  const stereo44 = await resampleTo44100Stereo(sourceBuffer);
+  const inL = stereo44.getChannelData(0);
+  const inR = stereo44.numberOfChannels > 1 ? stereo44.getChannelData(1) : inL;
+  const total = stereo44.length;
+
+  const OVERLAP = Math.floor(ROFORMER_CHUNK_SAMPLES * 0.25); // 44,100 samples (1.0s)
+  const STEP = ROFORMER_CHUNK_SAMPLES - OVERLAP; // 132,300 samples (3.0s)
+  const numSegments = Math.max(1, Math.ceil((total - OVERLAP) / STEP));
+
+  const fadeIn = new Float32Array(OVERLAP);
+  const fadeOut = new Float32Array(OVERLAP);
+  for (let i = 0; i < OVERLAP; i++) {
+    fadeIn[i] = i / OVERLAP;
+    fadeOut[i] = 1 - i / OVERLAP;
+  }
+
+  // Output buffers in ROFORMER_SOURCES order: bass, drums, other, vocals, guitar, piano
+  const outL = ROFORMER_SOURCES.map(() => new Float32Array(total));
+  const outR = ROFORMER_SOURCES.map(() => new Float32Array(total));
+
+  // Reusable per-chunk buffers (minimal GC pressure)
+  const chunkL = new Float32Array(ROFORMER_CHUNK_SAMPLES);
+  const chunkR = new Float32Array(ROFORMER_CHUNK_SAMPLES);
+  const specReal = new Float32Array(2 * ROFORMER_F * ROFORMER_T);
+  const specImag = new Float32Array(2 * ROFORMER_F * ROFORMER_T);
+  const scratchRe = new Float32Array(ROFORMER_N_FFT);
+  const scratchIm = new Float32Array(ROFORMER_N_FFT);
+  const paddedScratch = new Float32Array((ROFORMER_T - 1) * 512 + ROFORMER_N_FFT);
+  const stemChanBuf = new Float32Array(ROFORMER_CHUNK_SAMPLES);
+
+  const yieldToUI = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+  let avgSegMs = 0;
+
+  for (let seg = 0; seg < numSegments; seg++) {
+    if (signal?.aborted) {
+      throw new DOMException('Separazione annullata', 'AbortError');
+    }
+
+    const segStart = seg * STEP;
+    const segLen = Math.min(ROFORMER_CHUNK_SAMPLES, total - segStart);
+
+    chunkL.fill(0);
+    chunkR.fill(0);
+    chunkL.set(inL.subarray(segStart, segStart + segLen), 0);
+    chunkR.set(inR.subarray(segStart, segStart + segLen), 0);
+
+    const etaStr =
+      avgSegMs > 0 ? formatEta(((numSegments - seg) * avgSegMs) / 1000) : '';
+    const pct = Math.round(28 + (seg / numSegments) * 58);
+    onProgress?.({
+      stage: 'separating',
+      label: `BS-RoFormer-SW 6-Stem · segmento ${seg + 1}/${numSegments} (${backend === 'webgpu' ? 'WebGPU' : 'WASM'}${etaStr})...`,
+      percent: pct,
+    });
+    await yieldToUI();
+
+    const tSeg0 = performance.now();
+
+    // 1. Exact PyTorch-parity STFT
+    roformerStftStereo(chunkL, chunkR, specReal, specImag, scratchRe, scratchIm);
+
+    const tInReal = new ort.Tensor('float32', specReal, [1, 2, ROFORMER_F, ROFORMER_T]);
+    const tInImag = new ort.Tensor('float32', specImag, [1, 2, ROFORMER_F, ROFORMER_T]);
+
+    let outRealTensor: import('onnxruntime-web/webgpu').Tensor | null = null;
+    let outImagTensor: import('onnxruntime-web/webgpu').Tensor | null = null;
+
+    try {
+      const results = await session.run({
+        spec_real: tInReal,
+        spec_imag: tInImag,
+      });
+      outRealTensor = results.out_spec_real ?? results[session.outputNames[0]];
+      outImagTensor = results.out_spec_imag ?? results[session.outputNames[1]];
+
+      // getData() works safely whether ORT places output tensors in CPU or WebGPU memory
+      const outRealData = (await outRealTensor.getData()) as Float32Array;
+      const outImagData = (await outImagTensor.getData()) as Float32Array;
+
+      const sliceStride = ROFORMER_F * ROFORMER_T;
+      const stemStride = 2 * sliceStride;
+      const hasPrevOverlap = seg > 0;
+      const hasNextOverlap = seg < numSegments - 1;
+      const fadeOutStart = ROFORMER_CHUNK_SAMPLES - OVERLAP;
+
+      // 2. Inverse STFT & linear crossfade overlap-add for all 6 stereo stems
+      for (let s = 0; s < 6; s++) {
+        const dstL = outL[s];
+        const dstR = outR[s];
+
+        // Left channel
+        roformerIstftChannel(
+          outRealData,
+          outImagData,
+          s * stemStride,
+          stemChanBuf,
+          scratchRe,
+          scratchIm,
+          paddedScratch
+        );
+        for (let i = 0; i < segLen; i++) {
+          let w = 1;
+          if (hasPrevOverlap && i < OVERLAP) {
+            w = fadeIn[i];
+          } else if (hasNextOverlap && i >= fadeOutStart) {
+            w = fadeOut[i - fadeOutStart];
+          }
+          dstL[segStart + i] += stemChanBuf[i] * w;
+        }
+
+        // Right channel
+        roformerIstftChannel(
+          outRealData,
+          outImagData,
+          s * stemStride + sliceStride,
+          stemChanBuf,
+          scratchRe,
+          scratchIm,
+          paddedScratch
+        );
+        for (let i = 0; i < segLen; i++) {
+          let w = 1;
+          if (hasPrevOverlap && i < OVERLAP) {
+            w = fadeIn[i];
+          } else if (hasNextOverlap && i >= fadeOutStart) {
+            w = fadeOut[i - fadeOutStart];
+          }
+          dstR[segStart + i] += stemChanBuf[i] * w;
+        }
+      }
+    } finally {
+      tInReal.dispose();
+      tInImag.dispose();
+      outRealTensor?.dispose();
+      outImagTensor?.dispose();
+    }
+
+    const segMs = performance.now() - tSeg0;
+    avgSegMs = avgSegMs === 0 ? segMs : avgSegMs * 0.75 + segMs * 0.25;
+  }
+
+  const stems = {} as Record<NeuralSourceKey, AudioBuffer>;
+  for (let s = 0; s < 6; s++) {
+    const key = ROFORMER_SOURCES[s];
+    const buf = audioCtx.createBuffer(2, total, MODEL_SAMPLE_RATE);
+    buf.getChannelData(0).set(outL[s]);
+    buf.getChannelData(1).set(outR[s]);
+    stems[key] = buf;
+  }
+
+  const result: NeuralSixStems = {
+    sampleRate: MODEL_SAMPLE_RATE,
+    backend,
+    stems,
+  };
+  roformerTrackCache.set(sourceBuffer, result);
+  return result;
+}
+
+/**
+ * Meta HTDemucs 6-Stem inference (7.8s segments, 25% trapezoid overlap-add,
+ * stems: drums, bass, other, vocals, guitar, piano).
+ */
+async function runHtdemucsInference(
+  sourceBuffer: AudioBuffer,
+  audioCtx: BaseAudioContext,
+  onProgress?: (p: SeparationProgress) => void,
+  signal?: AbortSignal
+): Promise<NeuralSixStems> {
+  const cached = htdemucsTrackCache.get(sourceBuffer);
+  if (cached) {
+    onProgress?.({
+      stage: 'separating',
+      label: 'Riutilizzo stem HTDemucs dalla memoria...',
+      percent: 84,
+    });
+    return cached;
+  }
+
+  const { ort, session, backend } = await getOrCreateModelSession(
+    'htdemucs',
+    onProgress,
+    signal
+  );
 
   if (signal?.aborted) {
     throw new DOMException('Separazione annullata', 'AbortError');
@@ -318,12 +483,21 @@ async function runNeuralSixStemInference(
   const inR = stereo44.numberOfChannels > 1 ? stereo44.getChannelData(1) : inL;
   const total = stereo44.length;
 
+  const SEGMENT_SAMPLES = 343980;
+  const OVERLAP_SAMPLES = Math.floor(SEGMENT_SAMPLES / 4);
+  const STRIDE_SAMPLES = SEGMENT_SAMPLES - OVERLAP_SAMPLES;
   const nChunks = Math.max(1, Math.ceil((total - OVERLAP_SAMPLES) / STRIDE_SAMPLES));
-  const window = makeTrapezoidWindow(SEGMENT_SAMPLES, OVERLAP_SAMPLES);
 
-  // Allocate 6 stereo output accumulators
-  const outL: Float32Array[] = NEURAL_SOURCES.map(() => new Float32Array(total));
-  const outR: Float32Array[] = NEURAL_SOURCES.map(() => new Float32Array(total));
+  const window = new Float32Array(SEGMENT_SAMPLES);
+  window.fill(1);
+  for (let i = 0; i < OVERLAP_SAMPLES; i++) {
+    const ramp = i / Math.max(1, OVERLAP_SAMPLES - 1);
+    window[i] = ramp;
+    window[SEGMENT_SAMPLES - 1 - i] = ramp;
+  }
+
+  const outL = HTDEMUCS_SOURCES.map(() => new Float32Array(total));
+  const outR = HTDEMUCS_SOURCES.map(() => new Float32Array(total));
   const weight = new Float32Array(total);
   const chunkInput = new Float32Array(2 * SEGMENT_SAMPLES);
 
@@ -347,7 +521,7 @@ async function runNeuralSixStemInference(
     const pct = Math.round(28 + (i / nChunks) * 58);
     onProgress?.({
       stage: 'separating',
-      label: `Separazione AI HTDemucs 6-Stem · blocco ${i + 1}/${nChunks} (${backend === 'webgpu' ? 'WebGPU' : 'WASM'})...`,
+      label: `HTDemucs 6-Stem · blocco ${i + 1}/${nChunks} (${backend === 'webgpu' ? 'WebGPU' : 'WASM'})...`,
       percent: pct,
     });
     await yieldToUI();
@@ -357,9 +531,9 @@ async function runNeuralSixStemInference(
     try {
       const results = await session.run({ [inputName]: inputTensor });
       outputTensor = results[outputName];
-      const data = outputTensor.data as Float32Array;
-      // Layout: [1, 6, 2, SEGMENT_SAMPLES]
+      const data = (await outputTensor.getData()) as Float32Array;
       const stemStride = 2 * SEGMENT_SAMPLES;
+
       for (let s = 0; s < 6; s++) {
         const baseL = s * stemStride;
         const baseR = baseL + SEGMENT_SAMPLES;
@@ -380,10 +554,9 @@ async function runNeuralSixStemInference(
     }
   }
 
-  // Normalize overlap-add weights and pack into AudioBuffers
   const stems = {} as Record<NeuralSourceKey, AudioBuffer>;
   for (let s = 0; s < 6; s++) {
-    const key = NEURAL_SOURCES[s];
+    const key = HTDEMUCS_SOURCES[s];
     const buf = audioCtx.createBuffer(2, total, MODEL_SAMPLE_RATE);
     const dstL = buf.getChannelData(0);
     const dstR = buf.getChannelData(1);
@@ -402,7 +575,7 @@ async function runNeuralSixStemInference(
     backend,
     stems,
   };
-  trackNeuralCache.set(sourceBuffer, result);
+  htdemucsTrackCache.set(sourceBuffer, result);
   return result;
 }
 
@@ -426,26 +599,22 @@ function sumStereoBuffers(
 }
 
 /**
- * Full Hybrid Neural Stem Separator (HTDemucs 6-Stem ONNX + Specialized Sub-Splitters):
- * - 4 Stem: vocals, drums, bass, other (= neural other + guitar + piano)
- * - 6 Stem: vocals, drums, bass, guitar, piano, other (direct HTDemucs 6-Stem!)
- * - 8 Stem: 6-Stem + clean Kick / Snare & Tom / Hi-Hat split on the isolated neural drums stem
- * - 10 Stem Pro: 8-Stem + clean Rhythm L / Rhythm R / Lead split on the isolated neural guitar stem
+ * Unified Neural Stem Separator supporting both SOTA BS-RoFormer-SW 6-Stem and HTDemucs 6-Stem,
+ * with hybrid 8-stem Drum Kit and 10-stem 3-Guitar spatial sub-splitters on the isolated stems.
  */
 export async function separateAudioBufferNeural(
   sourceBuffer: AudioBuffer,
   audioCtx: BaseAudioContext,
+  modelId: NeuralModelId,
   options: SeparateOptions
 ): Promise<SeparatedTrack> {
   const { onProgress, signal, mode } = options;
   const activeStems = SEPARATION_MODE_CONFIG[mode].stems;
 
-  const neural = await runNeuralSixStemInference(
-    sourceBuffer,
-    audioCtx,
-    onProgress,
-    signal
-  );
+  const neural =
+    modelId === 'roformer'
+      ? await runRoformerInference(sourceBuffer, audioCtx, onProgress, signal)
+      : await runHtdemucsInference(sourceBuffer, audioCtx, onProgress, signal);
 
   const outBuffers: Partial<Record<StemId, AudioBuffer>> = {};
   outBuffers.vocals = neural.stems.vocals;
@@ -498,7 +667,6 @@ export async function separateAudioBufferNeural(
     percent: 96,
   });
 
-  // Use the studio-clean isolated neural drums stem for rock-solid BPM & Beat-1 detection!
   const { bpm, beatOffset } = detectBpmAndOffset(neural.stems.drums);
   const initialClick = createInitialClickSettings(bpm, beatOffset);
   const duration = neural.stems.vocals.duration;
@@ -534,7 +702,7 @@ export async function separateAudioBufferNeural(
     bpm,
     beatOffset,
     mode,
-    engineUsed: 'neural',
+    engineUsed: modelId,
     engineBackend: neural.backend,
     activeStems,
     stems: outBuffers,

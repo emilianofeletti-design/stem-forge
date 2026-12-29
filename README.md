@@ -8,14 +8,15 @@ Tutta l'elaborazione audio gira direttamente nel browser tramite **Web Audio API
 
 ## Funzionalità principali
 
-- **Motore di separazione AI Neurale (HTDemucs 6-Stem) + Veloce (DSP)**:
-  - **AI Neurale HTDemucs 6-Stem (predefinito)**: esegue la rete neurale **Meta HTDemucs 6-Stem** direttamente nel browser tramite `onnxruntime-web` (**WebGPU** o **WASM**, compatibile al 100% con GitHub Pages) con salvataggio permanente in **Cache API** dopo il primo download. Isola con qualità da studio voce, batteria, basso, **chitarra**, **piano** e altri strumenti anche su brani metal/rock dal vivo complessi.
+- **3 Motori di separazione AI & DSP selezionabili nel browser**:
+  - **BS-RoFormer Pro (predefinito — SOTA open-source)**: esegue **BS-RoFormer-SW 6-Stem** (`elicwhite/bs-roformer-sw-6stem-onnx` / `jarredou/BS-ROFO-SW-Fixed`, licenza MIT) via `onnxruntime-web` (**WebGPU** o **WASM**) con salvataggio streaming su disco in **OPFS** (~336 MB al primo avvio). Garantisce separazione di livello da studio tra **voce, chitarra, basso, batteria, piano e altri strumenti**, anche su rock/metal densi e chitarre distorte.
+  - **HTDemucs 6-Stem**: rete neurale alternativa **Meta HTDemucs 6-Stem** in ONNX (più leggera, ~136–272 MB in cache OPFS).
   - **Modalità 4 / 6 / 8 / 10 Stem Pro**:
     - **4 Stem**: Voce, Batteria, Basso, Strumenti.
     - **6 Stem**: Voce, Batteria, Basso, **Chitarra**, **Piano & Tastiere**, Altri Strumenti.
     - **8 Stem**: 6 Stem + scomposizione della batteria neurale in **Cassa (Kick)**, **Rullante & Tom** e **Piatti & Hi-Hat**.
     - **10 Stem Pro**: 8 Stem + scomposizione spaziale della chitarra neurale in **Chitarra Ritmica L**, **Chitarra Ritmica R** e **Chitarra Solista**.
-  - **Motore Veloce (DSP)**: filtro spettrale immediato (~2 s, zero download) attivabile in qualsiasi momento. Cambia modalità al volo sul brano già caricato riutilizzando istantaneamente gli stem neurali in memoria.
+  - **Motore DSP Veloce**: filtro spettrale immediato (~2 s, zero download) attivabile in qualsiasi momento. Cambiare tra 4/6/8/10 stem sullo stesso brano riutilizza istantaneamente gli stem neurali già calcolati in memoria.
 - **Sorgenti audio flessibili**:
   - **Link YouTube con cattura PCM Stereo lossless**: il player YouTube integrato preseleziona automaticamente la scheda corrente (`preferCurrentTab`), avvia il video da 0:00 e registra in **PCM Stereo non compresso** via Web Audio `AudioWorklet` (evitando il downmix mono di Opus su Chrome), fermandosi automaticamente a fine brano. Supporta anche ingresso audio/loopback, endpoint estrattore opzionale o server Node locale (`npm run dev`).
   - **File locali**: drag & drop di MP3, WAV, FLAC, M4A e OGG.
@@ -85,6 +86,11 @@ Il progetto include già:
 
 ---
 
-## Licenza
+## Licenza e Modelli Open Source
 
 Distribuito con licenza **MIT**. Vedi il file [LICENSE](./LICENSE) per i dettagli.
+
+Modelli e runtime open-source utilizzati lato client (tutti con licenza MIT):
+- **BS-RoFormer-SW 6-Stem** (`jarredou/BS-ROFO-SW-Fixed`, esportazione ONNX FP16 da `elicwhite/bs-roformer-sw-6stem-onnx`)
+- **HTDemucs 6-Stem** (Meta Research `facebookresearch/demucs`, esportazioni ONNX `kramp/htdemucs-6s-webgpu-onnx` e `StemSplitio/htdemucs-6s-onnx`)
+- **ONNX Runtime Web** (`microsoft/onnxruntime`)

@@ -13,7 +13,7 @@ export type StemId =
   | 'other';
 
 export type SeparationMode = '4-stems' | '6-stems' | '8-stems' | '10-stems';
-export type SeparationEngine = 'neural' | 'fast';
+export type SeparationEngine = 'roformer' | 'htdemucs' | 'fast';
 
 export const ALL_STEM_IDS: StemId[] = [
   'vocals',

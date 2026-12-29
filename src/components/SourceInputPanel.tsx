@@ -8,6 +8,7 @@ import {
   Mic,
   Radio,
   Settings2,
+  Sparkles,
   Square,
   Upload,
   X,
@@ -30,7 +31,7 @@ import {
   fetchYouTubeMetadata,
 } from '../audio/youtubeHelper';
 import { StereoPcmRecorder } from '../audio/pcmRecorder';
-import { detectWebGpuSupport, isNeuralModelCached } from '../audio/neuralSeparator';
+import { getNeuralCacheStatus } from '../audio/neuralSeparator';
 
 interface SourceInputPanelProps {
   separationMode: SeparationMode;
@@ -126,7 +127,8 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
   const [captureLevelR, setCaptureLevelR] = useState(0);
   const [captureIsStereo, setCaptureIsStereo] = useState(true);
 
-  const [modelCached, setModelCached] = useState(false);
+  const [roformerCached, setRoformerCached] = useState(false);
+  const [htdemucsCached, setHtdemucsCached] = useState(false);
   const [hasWebGpu, setHasWebGpu] = useState<boolean | null>(null);
 
   const ytIframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -136,12 +138,11 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
   const captureModeRef = useRef<'tab' | 'mic' | null>(null);
 
   useEffect(() => {
-    void Promise.all([isNeuralModelCached(), detectWebGpuSupport()]).then(
-      ([cached, gpu]) => {
-        setModelCached(cached);
-        setHasWebGpu(gpu);
-      }
-    );
+    void getNeuralCacheStatus().then(({ roformerCached: rf, htdemucsCached: hd, hasWebGpu: gpu }) => {
+      setRoformerCached(rf);
+      setHtdemucsCached(hd);
+      setHasWebGpu(gpu);
+    });
   }, [separationProgress]);
 
   useEffect(() => {
@@ -637,23 +638,39 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
             <div
               role="radiogroup"
               aria-label="Motore di separazione audio"
-              className="flex items-center gap-1 rounded-md bg-[#0B0D10] p-0.5"
+              className="flex flex-wrap items-center gap-1 rounded-md bg-[#0B0D10] p-0.5"
             >
               <button
                 type="button"
                 role="radio"
-                aria-checked={separationEngine === 'neural'}
+                aria-checked={separationEngine === 'roformer'}
                 disabled={isBusy}
-                onClick={() => onChangeSeparationEngine('neural')}
-                title="Rete neurale Meta HTDemucs 6-Stem nel browser (massima separazione voce/chitarra/batteria)"
+                onClick={() => onChangeSeparationEngine('roformer')}
+                title="BS-RoFormer-SW 6-Stem (modello open-source SOTA per massima pulizia tra voce e chitarre distorte)"
                 className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
-                  separationEngine === 'neural'
+                  separationEngine === 'roformer'
                     ? 'bg-[#10B981]/25 text-[#6EE7B7] ring-1 ring-[#10B981]/50'
                     : 'text-[#94A3B8] hover:text-white'
                 }`}
               >
+                <Sparkles className="h-3.5 w-3.5" />
+                BS-RoFormer Pro
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={separationEngine === 'htdemucs'}
+                disabled={isBusy}
+                onClick={() => onChangeSeparationEngine('htdemucs')}
+                title="Meta HTDemucs 6-Stem (rete neurale alternativa più leggera e veloce)"
+                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                  separationEngine === 'htdemucs'
+                    ? 'bg-[#38BDF8]/20 text-[#7DD3FC] ring-1 ring-[#38BDF8]/45'
+                    : 'text-[#94A3B8] hover:text-white'
+                }`}
+              >
                 <Cpu className="h-3.5 w-3.5" />
-                AI Neurale (HTDemucs)
+                HTDemucs
               </button>
               <button
                 type="button"
@@ -661,7 +678,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                 aria-checked={separationEngine === 'fast'}
                 disabled={isBusy}
                 onClick={() => onChangeSeparationEngine('fast')}
-                title="Separazione spettrale istantanea (2 sec, zero download)"
+                title="Separazione spettrale istantanea (~2 sec, zero download)"
                 className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
                   separationEngine === 'fast'
                     ? 'bg-[#22262E] text-white'
@@ -669,7 +686,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                 }`}
               >
                 <Zap className="h-3.5 w-3.5" />
-                Veloce (DSP)
+                DSP
               </button>
             </div>
           </div>
@@ -678,11 +695,15 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.05] pt-2 text-[11px] text-[#8A94A3]">
           <span>{activeModeCfg.description}</span>
           <span>
-            {separationEngine === 'neural'
-              ? modelCached
-                ? `HTDemucs 6-Stem pronto in cache locale (${hasWebGpu ? 'WebGPU' : 'WASM'})`
-                : `Rete neurale HTDemucs 6-Stem nel browser · ${hasWebGpu ? 'WebGPU veloce (~272 MB, salvato in cache al 1° avvio)' : 'WASM (~136 MB, salvato in cache al 1° avvio)'}`
-              : 'Filtro spettrale immediato (~2s, nessun download)'}
+            {separationEngine === 'roformer'
+              ? roformerCached
+                ? `BS-RoFormer-SW 6-Stem pronto in cache OPFS locale (${hasWebGpu ? 'WebGPU' : 'WASM'})`
+                : `BS-RoFormer-SW 6-Stem SOTA (voce & chitarre pulite) · ~336 MB in cache OPFS al 1° avvio (${hasWebGpu ? 'WebGPU' : 'WASM'})`
+              : separationEngine === 'htdemucs'
+                ? htdemucsCached
+                  ? `HTDemucs 6-Stem pronto in cache OPFS locale (${hasWebGpu ? 'WebGPU' : 'WASM'})`
+                  : `HTDemucs 6-Stem · ${hasWebGpu ? 'WebGPU (~272 MB, salvato in cache OPFS al 1° avvio)' : 'WASM (~136 MB, salvato in cache OPFS al 1° avvio)'}`
+                : 'Filtro spettrale immediato (~2s, nessun download)'}
           </span>
         </div>
       </div>

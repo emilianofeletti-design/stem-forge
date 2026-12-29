@@ -56,7 +56,7 @@ export default function App() {
   const cachedSourceRef = useRef<CachedAudioSource | null>(null);
 
   const [separationMode, setSeparationMode] = useState<SeparationMode>('10-stems');
-  const [separationEngine, setSeparationEngine] = useState<SeparationEngine>('neural');
+  const [separationEngine, setSeparationEngine] = useState<SeparationEngine>('roformer');
   const [track, setTrack] = useState<SeparatedTrack | null>(null);
   const [stemControls, setStemControls] = useState<Record<StemId, StemControlState>>(
     () => createInitialStemControls()
@@ -170,7 +170,7 @@ export default function App() {
     [track, engine]
   );
 
-  // Separate an already-decoded AudioBuffer using either HTDemucs 6-Stem Neural AI or Fast STFT DSP
+  // Separate an already-decoded AudioBuffer using BS-RoFormer-SW, HTDemucs 6-Stem, or Fast STFT DSP
   const runSeparation = useCallback(
     async (
       source: CachedAudioSource,
@@ -199,9 +199,9 @@ export default function App() {
         };
 
         const separated =
-          engineType === 'neural'
-            ? await separateAudioBufferNeural(source.buffer, ctx, sepOpts)
-            : await separateAudioBuffer(source.buffer, ctx, sepOpts);
+          engineType === 'fast'
+            ? await separateAudioBuffer(source.buffer, ctx, sepOpts)
+            : await separateAudioBufferNeural(source.buffer, ctx, engineType, sepOpts);
 
         const freshStems = createInitialStemControls();
         const freshMaster = createInitialMasterFx();
@@ -234,8 +234,8 @@ export default function App() {
               ? err.message
               : 'Errore durante la separazione delle tracce.';
           setErrorMessage(
-            engineType === 'neural'
-              ? `${msg} Puoi riprovare oppure selezionare il motore "Veloce (DSP)" per una separazione immediata offline.`
+            engineType !== 'fast'
+              ? `${msg} Puoi riprovare, passare all'altro modello AI oppure scegliere "DSP" per una separazione immediata offline.`
               : msg
           );
         }
@@ -328,7 +328,7 @@ export default function App() {
         setSeparationProgress(null);
       }
     },
-    [engine, runSeparation, separationMode]
+    [engine, processAudioBuffer]
   );
 
   const handleProcessAudioFile = useCallback(
@@ -723,14 +723,18 @@ export default function App() {
                   <span aria-hidden="true">·</span>
                   <span
                     className={`font-mono ${
-                      track.engineUsed === 'neural'
+                      track.engineUsed === 'roformer'
                         ? 'text-[#6EE7B7]'
-                        : 'text-[#94A3B8]'
+                        : track.engineUsed === 'htdemucs'
+                          ? 'text-[#7DD3FC]'
+                          : 'text-[#94A3B8]'
                     }`}
                   >
-                    {track.engineUsed === 'neural'
-                      ? `HTDemucs AI (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
-                      : 'DSP Veloce'}
+                    {track.engineUsed === 'roformer'
+                      ? `BS-RoFormer Pro (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
+                      : track.engineUsed === 'htdemucs'
+                        ? `HTDemucs (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
+                        : 'DSP Veloce'}
                   </span>
                   {track.bpm && (
                     <>
@@ -752,16 +756,30 @@ export default function App() {
                   <button
                     type="button"
                     role="radio"
-                    aria-checked={track.engineUsed === 'neural'}
+                    aria-checked={track.engineUsed === 'roformer'}
                     disabled={Boolean(separationProgress)}
-                    onClick={() => handleChangeSeparationEngine('neural')}
+                    onClick={() => handleChangeSeparationEngine('roformer')}
                     className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
-                      track.engineUsed === 'neural'
+                      track.engineUsed === 'roformer'
                         ? 'bg-[#10B981]/25 text-[#6EE7B7]'
                         : 'text-[#8A94A3] hover:text-white'
                     }`}
                   >
-                    HTDemucs AI
+                    BS-RoFormer
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={track.engineUsed === 'htdemucs'}
+                    disabled={Boolean(separationProgress)}
+                    onClick={() => handleChangeSeparationEngine('htdemucs')}
+                    className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                      track.engineUsed === 'htdemucs'
+                        ? 'bg-[#38BDF8]/20 text-[#7DD3FC]'
+                        : 'text-[#8A94A3] hover:text-white'
+                    }`}
+                  >
+                    HTDemucs
                   </button>
                   <button
                     type="button"
@@ -1022,10 +1040,10 @@ export default function App() {
         >
           <div>
             <h3 className="text-sm font-semibold text-[#F3F5F7]">
-              Separazione spettrale 4 / 6 / 8 / 10 Stem
+              Separazione AI 4 / 6 / 8 / 10 Stem nel browser
             </h3>
             <p className="mt-1.5 text-xs leading-relaxed text-[#8A94A3]">
-              Ogni brano viene scomposto con STFT 2048, filtraggio armonico-percussivo (HPSS), azimuth stereo L/R e maschere morbide Wiener fino a 10 canali (inclusi Cassa, Rullante/Tom, Piatti, 3 Chitarre L/R/Solista e Piano) conservando intatta la somma del mix originale.
+              Integra i modelli open-source BS-RoFormer-SW 6-Stem e Meta HTDemucs 6-Stem tramite ONNX Runtime Web (WebGPU/WASM) con cache locale OPFS, più scomposizione batteria (Cassa, Rullante/Tom, Piatti), 3 chitarre (L/R/Solista) e motore DSP veloce offline.
             </p>
           </div>
           <div>
