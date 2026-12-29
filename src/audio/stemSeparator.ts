@@ -984,6 +984,8 @@ export async function separateAudioBuffer(
     bpm,
     beatOffset,
     mode,
+    engineUsed: 'fast',
+    engineBackend: 'dsp',
     activeStems,
     stems: outBuffers,
     peaks,
@@ -992,3 +994,398 @@ export async function separateAudioBuffer(
     masterPeaks,
   };
 }
+
+/**
+ * Dedicated Drum Kit Sub-Splitter (runs ONLY on an already-isolated neural Drums stem):
+ * Splits neural Drums losslessly into Kick, Snare & Tom, and Hi-Hat & Cymbals.
+ */
+export async function splitDrumsStem(
+  drumsBuffer: AudioBuffer,
+  audioCtx: BaseAudioContext,
+  signal?: AbortSignal
+): Promise<{ kick: AudioBuffer; snare: AudioBuffer; hihat: AudioBuffer }> {
+  const sampleRate = drumsBuffer.sampleRate;
+  const length = drumsBuffer.length;
+  const inL = drumsBuffer.getChannelData(0);
+  const inR = drumsBuffer.numberOfChannels > 1 ? drumsBuffer.getChannelData(1) : inL;
+
+  const kickBuf = audioCtx.createBuffer(2, length, sampleRate);
+  const snareBuf = audioCtx.createBuffer(2, length, sampleRate);
+  const hihatBuf = audioCtx.createBuffer(2, length, sampleRate);
+
+  const kL = kickBuf.getChannelData(0);
+  const kR = kickBuf.getChannelData(1);
+  const sL = snareBuf.getChannelData(0);
+  const sR = snareBuf.getChannelData(1);
+  const hL = hihatBuf.getChannelData(0);
+  const hR = hihatBuf.getChannelData(1);
+
+  const binHz = sampleRate / FFT_SIZE;
+  const kickSubPrior = new Float32Array(HALF_BINS);
+  const kickClickPrior = new Float32Array(HALF_BINS);
+  const snareBodyPrior = new Float32Array(HALF_BINS);
+  const snareCrackPrior = new Float32Array(HALF_BINS);
+  const hihatPrior = new Float32Array(HALF_BINS);
+
+  const kickBinMin = Math.max(1, Math.floor(38 / binHz));
+  const kickBinMax = Math.min(HALF_BINS - 1, Math.ceil(135 / binHz));
+
+  for (let k = 0; k < HALF_BINS; k++) {
+    const f = k * binHz;
+    kickSubPrior[k] = sigmoid((f - 28) / 8) * sigmoid((155 - f) / 18);
+    kickClickPrior[k] = Math.exp(-Math.pow((f - 3100) / 900, 2));
+    snareBodyPrior[k] = sigmoid((f - 135) / 18) * sigmoid((480 - f) / 70);
+    snareCrackPrior[k] = sigmoid((f - 620) / 140) * sigmoid((4800 - f) / 620);
+    hihatPrior[k] = sigmoid((f - 3800) / 500);
+  }
+
+  const reL = new Float32Array(FFT_SIZE);
+  const imL = new Float32Array(FFT_SIZE);
+  const reR = new Float32Array(FFT_SIZE);
+  const imR = new Float32Array(FFT_SIZE);
+  const synRe = new Float32Array(FFT_SIZE);
+  const synIm = new Float32Array(FFT_SIZE);
+  const prevMag = new Float32Array(HALF_BINS);
+  const curMag = new Float32Array(HALF_BINS);
+  const mKick = new Float32Array(HALF_BINS);
+  const mSnare = new Float32Array(HALF_BINS);
+  const mHihat = new Float32Array(HALF_BINS);
+  const smoothScratch = new Float32Array(HALF_BINS);
+
+  const numFrames = Math.ceil((length + FFT_SIZE) / HOP_SIZE);
+  const yieldToUI = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+  for (let frameIdx = 0; frameIdx < numFrames; frameIdx++) {
+    if (signal?.aborted) {
+      throw new DOMException('Separazione annullata', 'AbortError');
+    }
+    const sampleStart = frameIdx * HOP_SIZE - HOP_SIZE;
+    for (let i = 0; i < FFT_SIZE; i++) {
+      const idx = sampleStart + i;
+      const w = sineWindow[i];
+      if (idx >= 0 && idx < length) {
+        reL[i] = inL[idx] * w;
+        reR[i] = inR[idx] * w;
+      } else {
+        reL[i] = 0;
+        reR[i] = 0;
+      }
+      imL[i] = 0;
+      imR[i] = 0;
+    }
+
+    fftInPlace(reL, imL, false);
+    fftInPlace(reR, imR, false);
+
+    let curKickE = 0;
+    let prevKickE = 0;
+    for (let k = 0; k < HALF_BINS; k++) {
+      const powL = reL[k] * reL[k] + imL[k] * imL[k];
+      const powR = reR[k] * reR[k] + imR[k] * imR[k];
+      curMag[k] = Math.sqrt(0.5 * (powL + powR));
+      if (k >= kickBinMin && k <= kickBinMax) {
+        curKickE += curMag[k];
+        prevKickE += prevMag[k];
+      }
+    }
+    const kickSubActivity = Math.max(
+      0,
+      Math.min(1, (curKickE / (prevKickE + curKickE * 0.35 + 1e-6) - 0.65) * 1.45)
+    );
+
+    for (let k = 0; k < HALF_BINS; k++) {
+      const powL = reL[k] * reL[k] + imL[k] * imL[k];
+      const powR = reR[k] * reR[k] + imR[k] * imR[k];
+      const dot = reL[k] * reR[k] + imL[k] * imR[k];
+      const coh = Math.max(0, (2 * dot) / (powL + powR + 1e-10));
+
+      const sKick =
+        kickSubPrior[k] * (0.75 + 0.55 * coh) +
+        0.4 * kickClickPrior[k] * kickSubActivity * coh;
+      const sSnare =
+        (1.0 * snareBodyPrior[k] + 0.92 * snareCrackPrior[k]) * (0.65 + 0.35 * coh);
+      const sHihat = hihatPrior[k] * (0.75 + 0.55 * (1 - coh));
+
+      const wk = wienerPow(sKick);
+      const ws = wienerPow(sSnare);
+      const wh = wienerPow(sHihat);
+      const norm = wk + ws + wh + 1e-12;
+      mKick[k] = wk / norm;
+      mSnare[k] = ws / norm;
+      mHihat[k] = wh / norm;
+      prevMag[k] = curMag[k];
+    }
+
+    smoothMaskInPlace(mKick, smoothScratch);
+    smoothMaskInPlace(mSnare, smoothScratch);
+    smoothMaskInPlace(mHihat, smoothScratch);
+
+    const targets: Array<[Float32Array, Float32Array, Float32Array]> = [
+      [mKick, kL, kR],
+      [mSnare, sL, sR],
+      [mHihat, hL, hR],
+    ];
+
+    for (const [m, destL, destR] of targets) {
+      for (let k = 0; k < HALF_BINS; k++) {
+        synRe[k] = reL[k] * m[k];
+        synIm[k] = imL[k] * m[k];
+      }
+      for (let k = 1; k < HALF_BINS - 1; k++) {
+        synRe[FFT_SIZE - k] = synRe[k];
+        synIm[FFT_SIZE - k] = -synIm[k];
+      }
+      fftInPlace(synRe, synIm, true);
+      for (let i = 0; i < FFT_SIZE; i++) {
+        const idx = sampleStart + i;
+        if (idx >= 0 && idx < length) destL[idx] += synRe[i] * sineWindow[i];
+      }
+
+      for (let k = 0; k < HALF_BINS; k++) {
+        synRe[k] = reR[k] * m[k];
+        synIm[k] = imR[k] * m[k];
+      }
+      for (let k = 1; k < HALF_BINS - 1; k++) {
+        synRe[FFT_SIZE - k] = synRe[k];
+        synIm[FFT_SIZE - k] = -synIm[k];
+      }
+      fftInPlace(synRe, synIm, true);
+      for (let i = 0; i < FFT_SIZE; i++) {
+        const idx = sampleStart + i;
+        if (idx >= 0 && idx < length) destR[idx] += synRe[i] * sineWindow[i];
+      }
+    }
+
+    if (frameIdx % 90 === 0) await yieldToUI();
+  }
+
+  return { kick: kickBuf, snare: snareBuf, hihat: hihatBuf };
+}
+
+/**
+ * Dedicated 3-Guitar Spatial Sub-Splitter (runs ONLY on an already-isolated neural Guitar stem):
+ * Uses exact complex stereo decomposition (L = C + ResL, R = C + ResR) so:
+ * - Rhythm L captures Left-panned & Left double-tracked guitar takes (ResL + left-leaning C)
+ * - Rhythm R captures Right-panned & Right double-tracked guitar takes (ResR + right-leaning C)
+ * - Lead / Solo captures center guitar solos & high-tonality center melodies (center C)
+ */
+export async function splitGuitarStem(
+  guitarBuffer: AudioBuffer,
+  audioCtx: BaseAudioContext,
+  signal?: AbortSignal
+): Promise<{ guitarL: AudioBuffer; guitarR: AudioBuffer; guitarLead: AudioBuffer }> {
+  const sampleRate = guitarBuffer.sampleRate;
+  const length = guitarBuffer.length;
+  const inL = guitarBuffer.getChannelData(0);
+  const inR = guitarBuffer.numberOfChannels > 1 ? guitarBuffer.getChannelData(1) : inL;
+  const isStereo = guitarBuffer.numberOfChannels > 1 && detectEffectiveStereo(inL, inR);
+
+  const gtrLBuf = audioCtx.createBuffer(2, length, sampleRate);
+  const gtrRBuf = audioCtx.createBuffer(2, length, sampleRate);
+  const gtrLeadBuf = audioCtx.createBuffer(2, length, sampleRate);
+
+  const oLL = gtrLBuf.getChannelData(0);
+  const oLR = gtrLBuf.getChannelData(1);
+  const oRL = gtrRBuf.getChannelData(0);
+  const oRR = gtrRBuf.getChannelData(1);
+  const oLeadL = gtrLeadBuf.getChannelData(0);
+  const oLeadR = gtrLeadBuf.getChannelData(1);
+
+  const binHz = sampleRate / FFT_SIZE;
+  const rhythmPrior = new Float32Array(HALF_BINS);
+  const leadPrior = new Float32Array(HALF_BINS);
+  for (let k = 0; k < HALF_BINS; k++) {
+    const f = k * binHz;
+    rhythmPrior[k] = 0.55 + 0.65 * sigmoid((4800 - f) / 700) * sigmoid((f - 95) / 22);
+    leadPrior[k] =
+      0.3 +
+      1.05 *
+        sigmoid((f - 460) / 120) *
+        sigmoid((5800 - f) / 720) *
+        (0.75 + 0.45 * Math.exp(-Math.pow((f - 2050) / 1100, 2)));
+  }
+
+  const reL = new Float32Array(FFT_SIZE);
+  const imL = new Float32Array(FFT_SIZE);
+  const reR = new Float32Array(FFT_SIZE);
+  const imR = new Float32Array(FFT_SIZE);
+  const synRe = new Float32Array(FFT_SIZE);
+  const synIm = new Float32Array(FFT_SIZE);
+
+  const binCRe = new Float32Array(HALF_BINS);
+  const binCIm = new Float32Array(HALF_BINS);
+  const binResLRe = new Float32Array(HALF_BINS);
+  const binResLIm = new Float32Array(HALF_BINS);
+  const binResRRe = new Float32Array(HALF_BINS);
+  const binResRIm = new Float32Array(HALF_BINS);
+
+  const mLC = new Float32Array(HALF_BINS);
+  const mRC = new Float32Array(HALF_BINS);
+  const mLeadC = new Float32Array(HALF_BINS);
+  const mLL = new Float32Array(HALF_BINS);
+  const mLeadL = new Float32Array(HALF_BINS);
+  const mRR = new Float32Array(HALF_BINS);
+  const mLeadR = new Float32Array(HALF_BINS);
+  const smoothScratch = new Float32Array(HALF_BINS);
+
+  const numFrames = Math.ceil((length + FFT_SIZE) / HOP_SIZE);
+  const yieldToUI = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+  for (let frameIdx = 0; frameIdx < numFrames; frameIdx++) {
+    if (signal?.aborted) {
+      throw new DOMException('Separazione annullata', 'AbortError');
+    }
+    const sampleStart = frameIdx * HOP_SIZE - HOP_SIZE;
+    for (let i = 0; i < FFT_SIZE; i++) {
+      const idx = sampleStart + i;
+      const w = sineWindow[i];
+      if (idx >= 0 && idx < length) {
+        reL[i] = inL[idx] * w;
+        reR[i] = inR[idx] * w;
+      } else {
+        reL[i] = 0;
+        reR[i] = 0;
+      }
+      imL[i] = 0;
+      imR[i] = 0;
+    }
+
+    fftInPlace(reL, imL, false);
+    fftInPlace(reR, imR, false);
+
+    for (let k = 0; k < HALF_BINS; k++) {
+      const lr = reL[k];
+      const li = imL[k];
+      const rr = reR[k];
+      const ri = imR[k];
+
+      const powL = lr * lr + li * li;
+      const powR = rr * rr + ri * ri;
+      const signedPan = isStereo ? (powL - powR) / (powL + powR + 1e-10) : 0;
+      const panAsym = Math.abs(signedPan);
+
+      let cRe = lr;
+      let cIm = li;
+      let resLRe = 0;
+      let resLIm = 0;
+      let resRRe = 0;
+      let resRIm = 0;
+
+      if (isStereo) {
+        const dot = lr * rr + li * ri;
+        const coh = Math.max(0, (2 * dot) / (powL + powR + 1e-10));
+        const mRe = 0.5 * (lr + rr);
+        const mIm = 0.5 * (li + ri);
+        const magM = Math.hypot(mRe, mIm);
+        const minLR = Math.min(Math.sqrt(powL), Math.sqrt(powR));
+        const cGain = magM > 1e-10 ? Math.min(coh, minLR / magM) : 0;
+
+        cRe = cGain * mRe;
+        cIm = cGain * mIm;
+        resLRe = lr - cRe;
+        resLIm = li - cIm;
+        resRRe = rr - cRe;
+        resRIm = ri - cIm;
+      }
+
+      binCRe[k] = cRe;
+      binCIm[k] = cIm;
+      binResLRe[k] = resLRe;
+      binResLIm[k] = resLIm;
+      binResRRe[k] = resRRe;
+      binResRIm[k] = resRIm;
+
+      // Center C -> mostly Guitar Lead (with off-center lean returning to L/R)
+      const leftLean = Math.max(0, signedPan);
+      const rightLean = Math.max(0, -signedPan);
+      const centerLean = Math.max(0, 1 - panAsym * 1.75);
+
+      const sLC = (0.04 + 1.4 * leftLean) * rhythmPrior[k];
+      const sRC = (0.04 + 1.4 * rightLean) * rhythmPrior[k];
+      const sLeadC = (0.2 + 1.15 * centerLean) * leadPrior[k];
+      const wLC = wienerPow(sLC);
+      const wRC = wienerPow(sRC);
+      const wLeadC = wienerPow(sLeadC);
+      const nC = wLC + wRC + wLeadC + 1e-12;
+      mLC[k] = wLC / nC;
+      mRC[k] = wRC / nC;
+      mLeadC[k] = wLeadC / nC;
+
+      if (isStereo) {
+        const magResL = Math.hypot(resLRe, resLIm);
+        const magResR = Math.hypot(resRRe, resRIm);
+        const rSum = magResL + magResR + 1e-10;
+        const leftDom = Math.max(0, (magResL - magResR) / rSum);
+        const rightDom = Math.max(0, (magResR - magResL) / rSum);
+
+        // ResL -> Guitar L (dominant) + tiny stereo lead delay
+        const wRL = wienerPow((0.75 + 1.2 * leftDom) * rhythmPrior[k]);
+        const wLL = wienerPow(0.28 * Math.max(0, 1 - leftDom * 2.2) * leadPrior[k]);
+        mLL[k] = wRL / (wRL + wLL + 1e-12);
+        mLeadL[k] = wLL / (wRL + wLL + 1e-12);
+
+        // ResR -> Guitar R (dominant) + tiny stereo lead delay
+        const wRR = wienerPow((0.75 + 1.2 * rightDom) * rhythmPrior[k]);
+        const wLR = wienerPow(0.28 * Math.max(0, 1 - rightDom * 2.2) * leadPrior[k]);
+        mRR[k] = wRR / (wRR + wLR + 1e-12);
+        mLeadR[k] = wLR / (wRR + wLR + 1e-12);
+      }
+    }
+
+    smoothMaskInPlace(mLC, smoothScratch);
+    smoothMaskInPlace(mRC, smoothScratch);
+    smoothMaskInPlace(mLeadC, smoothScratch);
+    if (isStereo) {
+      smoothMaskInPlace(mLL, smoothScratch);
+      smoothMaskInPlace(mLeadL, smoothScratch);
+      smoothMaskInPlace(mRR, smoothScratch);
+      smoothMaskInPlace(mLeadR, smoothScratch);
+    }
+
+    const synthesizeChannel = (
+      mC: Float32Array,
+      mRes: Float32Array | null,
+      resRe: Float32Array,
+      resIm: Float32Array,
+      dest: Float32Array
+    ) => {
+      for (let k = 0; k < HALF_BINS; k++) {
+        const mc = mC[k];
+        if (isStereo && mRes) {
+          const mr = mRes[k];
+          synRe[k] = mc * binCRe[k] + mr * resRe[k];
+          synIm[k] = mc * binCIm[k] + mr * resIm[k];
+        } else {
+          synRe[k] = mc * binCRe[k];
+          synIm[k] = mc * binCIm[k];
+        }
+      }
+      for (let k = 1; k < HALF_BINS - 1; k++) {
+        synRe[FFT_SIZE - k] = synRe[k];
+        synIm[FFT_SIZE - k] = -synIm[k];
+      }
+      fftInPlace(synRe, synIm, true);
+      for (let i = 0; i < FFT_SIZE; i++) {
+        const idx = sampleStart + i;
+        if (idx >= 0 && idx < length) dest[idx] += synRe[i] * sineWindow[i];
+      }
+    };
+
+    // Guitar L: C*mLC + ResL*mLL on L, C*mLC on R
+    synthesizeChannel(mLC, mLL, binResLRe, binResLIm, oLL);
+    synthesizeChannel(mLC, null, binResRRe, binResRIm, oLR);
+
+    // Guitar R: C*mRC on L, C*mRC + ResR*mRR on R
+    synthesizeChannel(mRC, null, binResLRe, binResLIm, oRL);
+    synthesizeChannel(mRC, mRR, binResRRe, binResRIm, oRR);
+
+    // Guitar Lead: C*mLeadC + ResL*mLeadL on L, C*mLeadC + ResR*mLeadR on R
+    synthesizeChannel(mLeadC, mLeadL, binResLRe, binResLIm, oLeadL);
+    synthesizeChannel(mLeadC, mLeadR, binResRRe, binResRIm, oLeadR);
+
+    if (frameIdx % 90 === 0) await yieldToUI();
+  }
+
+  return { guitarL: gtrLBuf, guitarR: gtrRBuf, guitarLead: gtrLeadBuf };
+}
+

@@ -14,6 +14,7 @@ import {
   type MasterEffectsState,
   type MixPreset,
   type SeparatedTrack,
+  type SeparationEngine,
   type SeparationMode,
   type SeparationProgress,
   type StemControlState,
@@ -21,6 +22,7 @@ import {
 } from './types/audio';
 import { StemAudioEngine } from './audio/audioEngine';
 import { generateClickBuffer } from './audio/clickTrack';
+import { separateAudioBufferNeural } from './audio/neuralSeparator';
 import { extractPeaks, separateAudioBuffer } from './audio/stemSeparator';
 import { renderAndDownloadWav } from './audio/wavExporter';
 import { SourceInputPanel } from './components/SourceInputPanel';
@@ -54,6 +56,7 @@ export default function App() {
   const cachedSourceRef = useRef<CachedAudioSource | null>(null);
 
   const [separationMode, setSeparationMode] = useState<SeparationMode>('10-stems');
+  const [separationEngine, setSeparationEngine] = useState<SeparationEngine>('neural');
   const [track, setTrack] = useState<SeparatedTrack | null>(null);
   const [stemControls, setStemControls] = useState<Record<StemId, StemControlState>>(
     () => createInitialStemControls()
@@ -167,9 +170,13 @@ export default function App() {
     [track, engine]
   );
 
-  // Separate an already-decoded AudioBuffer into the requested stem mode (4, 6, or 8 stems)
+  // Separate an already-decoded AudioBuffer using either HTDemucs 6-Stem Neural AI or Fast STFT DSP
   const runSeparation = useCallback(
-    async (source: CachedAudioSource, mode: SeparationMode) => {
+    async (
+      source: CachedAudioSource,
+      mode: SeparationMode,
+      engineType: SeparationEngine
+    ) => {
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
@@ -180,16 +187,21 @@ export default function App() {
 
       try {
         const ctx = engine.ensureContext();
-        const separated = await separateAudioBuffer(source.buffer, ctx, {
+        const sepOpts = {
           title: source.title,
           artist: source.artist,
           sourceType: source.sourceType,
           sourceUrl: source.sourceUrl,
           thumbnailUrl: source.thumbnailUrl,
           mode,
-          onProgress: (p) => setSeparationProgress(p),
+          onProgress: (p: SeparationProgress) => setSeparationProgress(p),
           signal: controller.signal,
-        });
+        };
+
+        const separated =
+          engineType === 'neural'
+            ? await separateAudioBufferNeural(source.buffer, ctx, sepOpts)
+            : await separateAudioBuffer(source.buffer, ctx, sepOpts);
 
         const freshStems = createInitialStemControls();
         const freshMaster = createInitialMasterFx();
@@ -217,7 +229,15 @@ export default function App() {
         setLoopRange([0, Math.min(12, separated.duration * 0.4)]);
       } catch (err) {
         if (!(err instanceof DOMException && err.name === 'AbortError')) {
-          setErrorMessage('Errore durante la separazione spettrale delle tracce.');
+          const msg =
+            err instanceof Error && err.message
+              ? err.message
+              : 'Errore durante la separazione delle tracce.';
+          setErrorMessage(
+            engineType === 'neural'
+              ? `${msg} Puoi riprovare oppure selezionare il motore "Veloce (DSP)" per una separazione immediata offline.`
+              : msg
+          );
         }
       } finally {
         setSeparationProgress(null);
@@ -230,13 +250,49 @@ export default function App() {
     (nextMode: SeparationMode) => {
       setSeparationMode(nextMode);
       if (cachedSourceRef.current && track && track.mode !== nextMode) {
-        void runSeparation(cachedSourceRef.current, nextMode);
+        void runSeparation(cachedSourceRef.current, nextMode, separationEngine);
       }
     },
-    [track, runSeparation]
+    [track, separationEngine, runSeparation]
   );
 
-  // Decode & separate any uploaded file or captured audio buffer
+  const handleChangeSeparationEngine = useCallback(
+    (nextEngine: SeparationEngine) => {
+      setSeparationEngine(nextEngine);
+      if (cachedSourceRef.current && track && track.engineUsed !== nextEngine) {
+        void runSeparation(cachedSourceRef.current, separationMode, nextEngine);
+      }
+    },
+    [track, separationMode, runSeparation]
+  );
+
+  // Process a raw lossless AudioBuffer directly (e.g. from StereoPcmRecorder)
+  const processAudioBuffer = useCallback(
+    async (
+      decoded: AudioBuffer,
+      meta: {
+        title: string;
+        artist: string;
+        sourceType: 'youtube' | 'file' | 'capture';
+        sourceUrl?: string;
+        thumbnailUrl?: string;
+      }
+    ) => {
+      const cached: CachedAudioSource = {
+        buffer: decoded,
+        title: meta.title,
+        artist: meta.artist,
+        sourceType: meta.sourceType,
+        sourceUrl: meta.sourceUrl,
+        thumbnailUrl: meta.thumbnailUrl,
+      };
+      cachedSourceRef.current = cached;
+      await runSeparation(cached, separationMode, separationEngine);
+    },
+    [runSeparation, separationMode, separationEngine]
+  );
+
+  // Decode & separate any uploaded file or downloaded audio ArrayBuffer
   const processArrayBuffer = useCallback(
     async (
       rawBytes: ArrayBuffer,
@@ -255,23 +311,14 @@ export default function App() {
       setSeparationProgress({
         stage: 'decoding',
         label: 'Decodifica flusso audio con Web Audio API...',
-        percent: 6,
+        percent: 4,
       });
 
       try {
         const ctx = engine.ensureContext();
         // Copy buffer because decodeAudioData detaches its input ArrayBuffer
         const decoded = await ctx.decodeAudioData(rawBytes.slice(0));
-        const cached: CachedAudioSource = {
-          buffer: decoded,
-          title: meta.title,
-          artist: meta.artist,
-          sourceType: meta.sourceType,
-          sourceUrl: meta.sourceUrl,
-          thumbnailUrl: meta.thumbnailUrl,
-        };
-        cachedSourceRef.current = cached;
-        await runSeparation(cached, separationMode);
+        await processAudioBuffer(decoded, meta);
       } catch (err) {
         if (!(err instanceof DOMException && err.name === 'AbortError')) {
           setErrorMessage(
@@ -627,10 +674,12 @@ export default function App() {
         id="studio"
         className="mx-auto flex max-w-[1400px] flex-col gap-6 px-4 py-6 sm:px-6 lg:px-8"
       >
-        {/* Source Input Hub: YouTube / File + 4/6/8 Stem Selector */}
+        {/* Source Input Hub: YouTube / File + 4/6/8/10 Stem & AI Engine Selector */}
         <SourceInputPanel
           separationMode={separationMode}
           onChangeSeparationMode={handleChangeSeparationMode}
+          separationEngine={separationEngine}
+          onChangeSeparationEngine={handleChangeSeparationEngine}
           separationProgress={separationProgress}
           errorMessage={errorMessage}
           onDismissError={() => setErrorMessage(null)}
@@ -638,8 +687,10 @@ export default function App() {
             abortRef.current?.abort();
             setSeparationProgress(null);
           }}
+          ensureAudioContext={() => engine.ensureContext()}
           onProcessAudioFile={(file, meta) => void handleProcessAudioFile(file, meta)}
           onProcessArrayBuffer={(buf, meta) => void processArrayBuffer(buf, meta)}
+          onProcessAudioBuffer={(audioBuf, meta) => void processAudioBuffer(audioBuf, meta)}
           fileInputRef={fileInputRef}
         />
 
@@ -649,7 +700,7 @@ export default function App() {
             aria-label="Mixer tracce separate"
             className="overflow-hidden rounded-xl border border-white/[0.08] bg-[#14171C]"
           >
-            {/* Active Track Header Metadata + Live 4/6/8 Mode Switcher */}
+            {/* Active Track Header Metadata + Live 4/6/8/10 Mode & Engine Switcher */}
             <div className="flex flex-col gap-3 border-b border-white/[0.07] bg-[#111419] px-4 py-3.5 lg:flex-row lg:items-center lg:justify-between sm:px-5">
               <div className="min-w-0">
                 <h2 className="truncate text-base font-semibold text-[#F8FAFC]">
@@ -669,6 +720,18 @@ export default function App() {
                   <span className="font-mono tabular-nums text-[#CBD5E1]">
                     {track.activeStems.length} Stem
                   </span>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    className={`font-mono ${
+                      track.engineUsed === 'neural'
+                        ? 'text-[#6EE7B7]'
+                        : 'text-[#94A3B8]'
+                    }`}
+                  >
+                    {track.engineUsed === 'neural'
+                      ? `HTDemucs AI (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
+                      : 'DSP Veloce'}
+                  </span>
                   {track.bpm && (
                     <>
                       <span aria-hidden="true">·</span>
@@ -680,7 +743,42 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <div
+                  role="radiogroup"
+                  aria-label="Cambia motore di separazione sul brano corrente"
+                  className="flex items-center gap-1 rounded-md bg-[#0B0D10] p-0.5"
+                >
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={track.engineUsed === 'neural'}
+                    disabled={Boolean(separationProgress)}
+                    onClick={() => handleChangeSeparationEngine('neural')}
+                    className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                      track.engineUsed === 'neural'
+                        ? 'bg-[#10B981]/25 text-[#6EE7B7]'
+                        : 'text-[#8A94A3] hover:text-white'
+                    }`}
+                  >
+                    HTDemucs AI
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={track.engineUsed === 'fast'}
+                    disabled={Boolean(separationProgress)}
+                    onClick={() => handleChangeSeparationEngine('fast')}
+                    className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                      track.engineUsed === 'fast'
+                        ? 'bg-[#22262E] text-white'
+                        : 'text-[#8A94A3] hover:text-white'
+                    }`}
+                  >
+                    DSP
+                  </button>
+                </div>
+
                 <div
                   role="radiogroup"
                   aria-label="Cambia numero di stem sul brano corrente"

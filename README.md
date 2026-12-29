@@ -8,14 +8,16 @@ Tutta l'elaborazione audio gira direttamente nel browser tramite **Web Audio API
 
 ## Funzionalità principali
 
-- **Separazione spettrale selezionabile (4 / 6 / 8 / 10 Stem Pro)**:
-  - **4 Stem**: Voce, Batteria, Basso, Strumenti.
-  - **6 Stem**: Voce, Batteria, Basso, **Chitarra**, **Piano & Tastiere**, Altri Strumenti.
-  - **8 Stem**: 6 Stem + batteria scomposta in **Cassa (Kick)**, **Rullante & Tom** e **Piatti & Hi-Hat**.
-  - **10 Stem Pro**: 8 Stem + 3 tracce chitarra separate tramite scomposizione spaziale complessa **Centro / Residuo L / Residuo R** e analisi di densità armonica (**Chitarra Ritmica L**, **Chitarra Ritmica R**, **Chitarra Solista**), riducendo il rientro delle chitarre in Voce e Altri Strumenti.
-  - Cambia modalità al volo sul brano già caricato senza ricaricarlo, con conservazione esatta della somma del mix originale.
+- **Motore di separazione AI Neurale (HTDemucs 6-Stem) + Veloce (DSP)**:
+  - **AI Neurale HTDemucs 6-Stem (predefinito)**: esegue la rete neurale **Meta HTDemucs 6-Stem** direttamente nel browser tramite `onnxruntime-web` (**WebGPU** o **WASM**, compatibile al 100% con GitHub Pages) con salvataggio permanente in **Cache API** dopo il primo download. Isola con qualità da studio voce, batteria, basso, **chitarra**, **piano** e altri strumenti anche su brani metal/rock dal vivo complessi.
+  - **Modalità 4 / 6 / 8 / 10 Stem Pro**:
+    - **4 Stem**: Voce, Batteria, Basso, Strumenti.
+    - **6 Stem**: Voce, Batteria, Basso, **Chitarra**, **Piano & Tastiere**, Altri Strumenti.
+    - **8 Stem**: 6 Stem + scomposizione della batteria neurale in **Cassa (Kick)**, **Rullante & Tom** e **Piatti & Hi-Hat**.
+    - **10 Stem Pro**: 8 Stem + scomposizione spaziale della chitarra neurale in **Chitarra Ritmica L**, **Chitarra Ritmica R** e **Chitarra Solista**.
+  - **Motore Veloce (DSP)**: filtro spettrale immediato (~2 s, zero download) attivabile in qualsiasi momento. Cambia modalità al volo sul brano già caricato riutilizzando istantaneamente gli stem neurali in memoria.
 - **Sorgenti audio flessibili**:
-  - **Link YouTube con cattura automatica**: il player YouTube integrato preseleziona automaticamente la scheda corrente (`preferCurrentTab`), avvia in automatico il video dall'inizio appena parte la registrazione, mette in pausa allo stop e termina automaticamente al termine del brano. Supporta anche registrazione da ingresso audio/loopback, endpoint estrattore opzionale o server Node locale (`npm run dev`).
+  - **Link YouTube con cattura PCM Stereo lossless**: il player YouTube integrato preseleziona automaticamente la scheda corrente (`preferCurrentTab`), avvia il video da 0:00 e registra in **PCM Stereo non compresso** via Web Audio `AudioWorklet` (evitando il downmix mono di Opus su Chrome), fermandosi automaticamente a fine brano. Supporta anche ingresso audio/loopback, endpoint estrattore opzionale o server Node locale (`npm run dev`).
   - **File locali**: drag & drop di MP3, WAV, FLAC, M4A e OGG.
 - **Forme d'onda interattive HiDPI**: scrubbing preciso con clic e trascinamento, timeline master, **Loop A–B**, controllo velocità (`0.75×` – `1.25×`) e trasposizione rapida in semitoni dalla barra transport.
 - **Mixer multitraccia**: Volume in dB, **Mute (M)**, **Solo (S)**, Panoramica Stereo, Mandata Riverbero e misuratori RMS in tempo reale per ogni stem.

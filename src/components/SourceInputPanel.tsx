@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Cpu,
   FileAudio,
   Info,
   Link2,
@@ -10,10 +11,12 @@ import {
   Square,
   Upload,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   SEPARATION_MODE_CONFIG,
   SEPARATION_MODE_ORDER,
+  type SeparationEngine,
   type SeparationMode,
   type SeparationProgress,
   type YouTubeMetadata,
@@ -26,14 +29,19 @@ import {
   fetchYouTubeAudioFromApi,
   fetchYouTubeMetadata,
 } from '../audio/youtubeHelper';
+import { StereoPcmRecorder } from '../audio/pcmRecorder';
+import { detectWebGpuSupport, isNeuralModelCached } from '../audio/neuralSeparator';
 
 interface SourceInputPanelProps {
   separationMode: SeparationMode;
   onChangeSeparationMode: (mode: SeparationMode) => void;
+  separationEngine: SeparationEngine;
+  onChangeSeparationEngine: (engine: SeparationEngine) => void;
   separationProgress: SeparationProgress | null;
   errorMessage: string | null;
   onDismissError: () => void;
   onCancelSeparation: () => void;
+  ensureAudioContext: () => BaseAudioContext;
   onProcessAudioFile: (
     file: File,
     meta?: {
@@ -46,6 +54,16 @@ interface SourceInputPanelProps {
   ) => void;
   onProcessArrayBuffer: (
     data: ArrayBuffer,
+    meta: {
+      title: string;
+      artist: string;
+      sourceType: 'youtube' | 'file' | 'capture';
+      sourceUrl?: string;
+      thumbnailUrl?: string;
+    }
+  ) => void;
+  onProcessAudioBuffer: (
+    buffer: AudioBuffer,
     meta: {
       title: string;
       artist: string;
@@ -68,12 +86,16 @@ const ALLOWED_YT_ORIGINS = new Set([
 export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
   separationMode,
   onChangeSeparationMode,
+  separationEngine,
+  onChangeSeparationEngine,
   separationProgress,
   errorMessage,
   onDismissError,
   onCancelSeparation,
+  ensureAudioContext,
   onProcessAudioFile,
   onProcessArrayBuffer,
+  onProcessAudioBuffer,
   fileInputRef,
 }) => {
   const activeModeCfg = SEPARATION_MODE_CONFIG[separationMode];
@@ -97,18 +119,30 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
     }
   });
 
-  // Real-time browser audio capture state (Auto YouTube Tab Capture OR Loopback/Mic)
+  // Real-time lossless Stereo PCM browser audio capture state
   const [captureMode, setCaptureMode] = useState<'tab' | 'mic' | null>(null);
   const [captureSeconds, setCaptureSeconds] = useState(0);
-  const [captureLevel, setCaptureLevel] = useState(0);
+  const [captureLevelL, setCaptureLevelL] = useState(0);
+  const [captureLevelR, setCaptureLevelR] = useState(0);
+  const [captureIsStereo, setCaptureIsStereo] = useState(true);
+
+  const [modelCached, setModelCached] = useState(false);
+  const [hasWebGpu, setHasWebGpu] = useState<boolean | null>(null);
 
   const ytIframeRef = useRef<HTMLIFrameElement | null>(null);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const pcmRecorderRef = useRef<StereoPcmRecorder | null>(null);
   const captureStreamRef = useRef<MediaStream | null>(null);
-  const captureChunksRef = useRef<Blob[]>([]);
   const captureTimerRef = useRef<number | null>(null);
-  const meterCtxRef = useRef<AudioContext | null>(null);
-  const meterRafRef = useRef<number>(0);
+  const captureModeRef = useRef<'tab' | 'mic' | null>(null);
+
+  useEffect(() => {
+    void Promise.all([isNeuralModelCached(), detectWebGpuSupport()]).then(
+      ([cached, gpu]) => {
+        setModelCached(cached);
+        setHasWebGpu(gpu);
+      }
+    );
+  }, [separationProgress]);
 
   useEffect(() => {
     try {
@@ -140,30 +174,44 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
     );
   }, []);
 
-  const cleanupMeter = useCallback(() => {
-    cancelAnimationFrame(meterRafRef.current);
-    setCaptureLevel(0);
-    if (meterCtxRef.current) {
-      void meterCtxRef.current.close();
-      meterCtxRef.current = null;
-    }
-  }, []);
-
   const stopAudioCapture = useCallback(() => {
     if (captureTimerRef.current) {
       window.clearInterval(captureTimerRef.current);
       captureTimerRef.current = null;
     }
-    cleanupMeter();
     sendYouTubeCommand('pauseVideo');
-    const rec = mediaRecorderRef.current;
-    if (rec && rec.state !== 'inactive') {
-      rec.stop();
-    }
+
+    const activeMode = captureModeRef.current;
+    captureModeRef.current = null;
+    setCaptureMode(null);
+    setCaptureLevelL(0);
+    setCaptureLevelR(0);
+
     captureStreamRef.current?.getTracks().forEach((t) => t.stop());
     captureStreamRef.current = null;
-    setCaptureMode(null);
-  }, [cleanupMeter, sendYouTubeCommand]);
+
+    const recorder = pcmRecorderRef.current;
+    pcmRecorderRef.current = null;
+    if (recorder) {
+      const ctx = ensureAudioContext();
+      const recordedBuffer = recorder.stopAndBuildBuffer(ctx);
+      if (!recordedBuffer) {
+        setLocalError(
+          'Registrazione troppo breve. Lascia scorrere almeno qualche secondo di audio prima di fermare.'
+        );
+        return;
+      }
+      onProcessAudioBuffer(recordedBuffer, {
+        title: ytMeta ? ytMeta.title : 'Audio Catturato dal Browser',
+        artist: ytMeta
+          ? `${ytMeta.author} · ${activeMode === 'tab' ? 'YouTube Stereo PCM' : 'Ingresso Audio'}`
+          : 'Cattura Stereo PCM',
+        sourceType: ytMeta ? 'youtube' : 'capture',
+        sourceUrl: ytMeta?.url,
+        thumbnailUrl: ytMeta?.thumbnailUrl,
+      });
+    }
+  }, [ensureAudioContext, onProcessAudioBuffer, sendYouTubeCommand, ytMeta]);
 
   // Listen for YouTube player "ENDED" (state === 0) so capture auto-stops & separates cleanly
   useEffect(() => {
@@ -186,7 +234,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
               : null;
 
         // playerState === 0 means YouTube video playback ended
-        if (state === 0 && mediaRecorderRef.current?.state === 'recording') {
+        if (state === 0 && captureModeRef.current !== null) {
           stopAudioCapture();
         }
       } catch {
@@ -201,10 +249,10 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
   useEffect(() => {
     return () => {
       if (captureTimerRef.current) window.clearInterval(captureTimerRef.current);
-      cleanupMeter();
+      pcmRecorderRef.current?.dispose();
       captureStreamRef.current?.getTracks().forEach((t) => t.stop());
     };
-  }, [cleanupMeter]);
+  }, []);
 
   const handleAnalyzeYouTube = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -294,85 +342,32 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
     }
   };
 
-  const beginRecordingStream = (
+  const beginRecordingStream = async (
     fullStream: MediaStream,
     audioOnlyStream: MediaStream,
     mode: 'tab' | 'mic',
     autoPlayYouTube: boolean
   ) => {
     captureStreamRef.current = fullStream;
-    captureChunksRef.current = [];
+    captureModeRef.current = mode;
 
-    // Live input RMS level meter
-    try {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const meterCtx = new AudioCtx();
-      meterCtxRef.current = meterCtx;
-      const src = meterCtx.createMediaStreamSource(audioOnlyStream);
-      const analyser = meterCtx.createAnalyser();
-      analyser.fftSize = 256;
-      src.connect(analyser);
-      const data = new Float32Array(analyser.fftSize);
-      const tickMeter = () => {
-        analyser.getFloatTimeDomainData(data);
-        let sum = 0;
-        for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
-        setCaptureLevel(Math.min(1, Math.sqrt(sum / data.length) * 3.2));
-        meterRafRef.current = requestAnimationFrame(tickMeter);
-      };
-      meterRafRef.current = requestAnimationFrame(tickMeter);
-    } catch {
-      // Meter optional
-    }
+    const recorder = new StereoPcmRecorder();
+    pcmRecorderRef.current = recorder;
 
-    const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-      ? 'audio/webm;codecs=opus'
-      : MediaRecorder.isTypeSupported('audio/webm')
-        ? 'audio/webm'
-        : '';
-
-    const recorder = mimeType
-      ? new MediaRecorder(audioOnlyStream, { mimeType })
-      : new MediaRecorder(audioOnlyStream);
-
-    recorder.ondataavailable = (ev) => {
-      if (ev.data.size > 0) captureChunksRef.current.push(ev.data);
-    };
-
-    recorder.onstop = async () => {
-      const blob = new Blob(captureChunksRef.current, {
-        type: mimeType || 'audio/webm',
-      });
-      if (blob.size < 1000) {
-        setLocalError(
-          'Registrazione troppo breve. Lascia scorrere almeno qualche secondo di audio prima di fermare.'
-        );
-        return;
-      }
-      const buf = await blob.arrayBuffer();
-      onProcessArrayBuffer(buf, {
-        title: ytMeta ? ytMeta.title : 'Audio Catturato dal Browser',
-        artist: ytMeta
-          ? `${ytMeta.author} · ${mode === 'tab' ? 'YouTube Live Capture' : 'Ingresso Audio'}`
-          : 'Cattura Audio Web',
-        sourceType: ytMeta ? 'youtube' : 'capture',
-        sourceUrl: ytMeta?.url,
-        thumbnailUrl: ytMeta?.thumbnailUrl,
-      });
-    };
+    await recorder.start(audioOnlyStream, ({ left, right, isStereo }) => {
+      setCaptureLevelL(left);
+      setCaptureLevelR(right);
+      setCaptureIsStereo(isStereo);
+    });
 
     fullStream.getTracks().forEach((track) => {
       track.onended = () => {
-        if (mediaRecorderRef.current?.state === 'recording') {
+        if (captureModeRef.current !== null) {
           stopAudioCapture();
         }
       };
     });
 
-    mediaRecorderRef.current = recorder;
-    recorder.start(250);
     setCaptureMode(mode);
     setCaptureSeconds(0);
     captureTimerRef.current = window.setInterval(() => {
@@ -387,7 +382,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
       sendYouTubeCommand('playVideo');
       // Repeat play trigger slightly later in case iframe just finished initializing
       window.setTimeout(() => {
-        if (mediaRecorderRef.current?.state === 'recording') {
+        if (captureModeRef.current !== null) {
           registerYouTubeIframeListener();
           sendYouTubeCommand('playVideo');
         }
@@ -407,11 +402,13 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
     }
 
     const audioConstraints: MediaTrackConstraints = {
+      channelCount: { ideal: 2 },
+      sampleRate: { ideal: 48000 },
       echoCancellation: false,
       noiseSuppression: false,
       autoGainControl: false,
-      // Chrome-specific: keep audio audible locally while capturing tab cleanly
-      ...( { suppressLocalAudioPlayback: false } as Record<string, unknown> ),
+      // Chrome-specific: keep audio audible locally while capturing tab cleanly in Stereo
+      ...({ suppressLocalAudioPlayback: false } as Record<string, unknown>),
     };
 
     let stream: MediaStream;
@@ -457,7 +454,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
         return;
       }
 
-      beginRecordingStream(
+      await beginRecordingStream(
         stream,
         new MediaStream(audioTracks),
         'tab',
@@ -490,12 +487,14 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
+          channelCount: { ideal: 2 },
+          sampleRate: { ideal: 48000 },
           echoCancellation: false,
           noiseSuppression: false,
           autoGainControl: false,
         },
       });
-      beginRecordingStream(stream, stream, 'mic', Boolean(ytMeta));
+      await beginRecordingStream(stream, stream, 'mic', Boolean(ytMeta));
     } catch {
       setLocalError(
         'Permesso microfono/ingresso audio negato. Consenti l’accesso oppure carica un file MP3/WAV.'
@@ -595,41 +594,97 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
         </div>
       </div>
 
-      {/* Stem Count Mode Selector (4 / 6 / 8 Stem Pro with Drum Kit Split) */}
-      <div className="mt-4 flex flex-col gap-2 rounded-lg border border-white/[0.07] bg-[#101318] px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs font-medium text-[#CBD5E1] whitespace-nowrap shrink-0">
-            Tracce da estrarre:
-          </span>
-          <div
-            role="radiogroup"
-            aria-label="Modalità numero di stem"
-            className="flex items-center gap-1 rounded-md bg-[#0B0D10] p-0.5"
-          >
-            {SEPARATION_MODE_ORDER.map((modeId) => {
-              const cfg = SEPARATION_MODE_CONFIG[modeId];
-              const active = separationMode === modeId;
-              return (
-                <button
-                  key={modeId}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  disabled={isBusy}
-                  onClick={() => onChangeSeparationMode(modeId)}
-                  className={`rounded px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
-                    active
-                      ? 'bg-[#E85D2A] text-white'
-                      : 'text-[#94A3B8] hover:text-white'
-                  }`}
-                >
-                  {cfg.label}
-                </button>
-              );
-            })}
+      {/* Stem Count Mode + AI Neural Engine Selector */}
+      <div className="mt-4 flex flex-col gap-2.5 rounded-lg border border-white/[0.07] bg-[#101318] px-3.5 py-2.5">
+        <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-medium text-[#CBD5E1] whitespace-nowrap shrink-0">
+              Tracce da estrarre:
+            </span>
+            <div
+              role="radiogroup"
+              aria-label="Modalità numero di stem"
+              className="flex items-center gap-1 rounded-md bg-[#0B0D10] p-0.5"
+            >
+              {SEPARATION_MODE_ORDER.map((modeId) => {
+                const cfg = SEPARATION_MODE_CONFIG[modeId];
+                const active = separationMode === modeId;
+                return (
+                  <button
+                    key={modeId}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    disabled={isBusy}
+                    onClick={() => onChangeSeparationMode(modeId)}
+                    className={`rounded px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
+                      active
+                        ? 'bg-[#E85D2A] text-white'
+                        : 'text-[#94A3B8] hover:text-white'
+                    }`}
+                  >
+                    {cfg.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-medium text-[#CBD5E1] whitespace-nowrap shrink-0">
+              Motore:
+            </span>
+            <div
+              role="radiogroup"
+              aria-label="Motore di separazione audio"
+              className="flex items-center gap-1 rounded-md bg-[#0B0D10] p-0.5"
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={separationEngine === 'neural'}
+                disabled={isBusy}
+                onClick={() => onChangeSeparationEngine('neural')}
+                title="Rete neurale Meta HTDemucs 6-Stem nel browser (massima separazione voce/chitarra/batteria)"
+                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                  separationEngine === 'neural'
+                    ? 'bg-[#10B981]/25 text-[#6EE7B7] ring-1 ring-[#10B981]/50'
+                    : 'text-[#94A3B8] hover:text-white'
+                }`}
+              >
+                <Cpu className="h-3.5 w-3.5" />
+                AI Neurale (HTDemucs)
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={separationEngine === 'fast'}
+                disabled={isBusy}
+                onClick={() => onChangeSeparationEngine('fast')}
+                title="Separazione spettrale istantanea (2 sec, zero download)"
+                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                  separationEngine === 'fast'
+                    ? 'bg-[#22262E] text-white'
+                    : 'text-[#94A3B8] hover:text-white'
+                }`}
+              >
+                <Zap className="h-3.5 w-3.5" />
+                Veloce (DSP)
+              </button>
+            </div>
           </div>
         </div>
-        <span className="text-xs text-[#8A94A3]">{activeModeCfg.description}</span>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.05] pt-2 text-[11px] text-[#8A94A3]">
+          <span>{activeModeCfg.description}</span>
+          <span>
+            {separationEngine === 'neural'
+              ? modelCached
+                ? `HTDemucs 6-Stem pronto in cache locale (${hasWebGpu ? 'WebGPU' : 'WASM'})`
+                : `Rete neurale HTDemucs 6-Stem nel browser · ${hasWebGpu ? 'WebGPU veloce (~272 MB, salvato in cache al 1° avvio)' : 'WASM (~136 MB, salvato in cache al 1° avvio)'}`
+              : 'Filtro spettrale immediato (~2s, nessun download)'}
+          </span>
+        </div>
       </div>
 
       {/* Tab 1: YouTube Link Direct Extraction + Auto-Sync Tab Capture */}
@@ -744,23 +799,37 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                   </div>
                 </div>
 
-                {/* Live Capture Signal Meter */}
+                {/* Live Stereo PCM Capture Signal Meter (L & R channels) */}
                 {isCapturing && (
                   <div className="flex flex-col gap-1.5 rounded-md border border-[#DC2626]/35 bg-[#16191F] px-3 py-2.5">
                     <div className="flex items-center justify-between text-xs">
                       <span className="font-medium text-[#FCA5A5]">
-                        Registrazione sincronizzata ({captureMode === 'tab' ? 'Player YouTube' : 'Ingresso audio'})
+                        Registrazione PCM {captureIsStereo ? 'Stereo' : 'Mono'} ({captureMode === 'tab' ? 'Player YouTube' : 'Ingresso audio'})
                       </span>
                       <span className="font-mono tabular-nums text-[#F8FAFC]">
                         {String(Math.floor(captureSeconds / 60)).padStart(2, '0')}:
                         {String(captureSeconds % 60).padStart(2, '0')}
                       </span>
                     </div>
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
-                      <div
-                        className="h-full origin-left rounded-full bg-[#34D399] transition-transform duration-75"
-                        style={{ transform: `scaleX(${Math.max(0.03, captureLevel)})` }}
-                      />
+                    <div className="flex flex-col gap-1">
+                      <div className="flex items-center gap-2">
+                        <span className="w-3 font-mono text-[10px] text-[#8A94A3]">L</span>
+                        <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-white/[0.08]">
+                          <div
+                            className="h-full origin-left rounded-full bg-[#34D399] transition-transform duration-75"
+                            style={{ transform: `scaleX(${Math.max(0.03, captureLevelL)})` }}
+                          />
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="w-3 font-mono text-[10px] text-[#8A94A3]">R</span>
+                        <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-white/[0.08]">
+                          <div
+                            className="h-full origin-left rounded-full bg-[#34D399] transition-transform duration-75"
+                            style={{ transform: `scaleX(${Math.max(0.03, captureLevelR)})` }}
+                          />
+                        </div>
+                      </div>
                     </div>
                   </div>
                 )}

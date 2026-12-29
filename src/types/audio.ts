@@ -13,6 +13,7 @@ export type StemId =
   | 'other';
 
 export type SeparationMode = '4-stems' | '6-stems' | '8-stems' | '10-stems';
+export type SeparationEngine = 'neural' | 'fast';
 
 export const ALL_STEM_IDS: StemId[] = [
   'vocals',
@@ -369,6 +370,8 @@ export interface SeparatedTrack {
   bpm: number;
   beatOffset: number;
   mode: SeparationMode;
+  engineUsed: SeparationEngine;
+  engineBackend?: 'webgpu' | 'wasm' | 'dsp';
   activeStems: StemId[];
   stems: Partial<Record<StemId, AudioBuffer>>;
   peaks: Partial<Record<StemId, Float32Array>>;
@@ -378,7 +381,7 @@ export interface SeparatedTrack {
 }
 
 export interface SeparationProgress {
-  stage: 'decoding' | 'analyzing' | 'separating' | 'finalizing';
+  stage: 'decoding' | 'downloading' | 'analyzing' | 'separating' | 'finalizing';
   label: string;
   percent: number;
 }
