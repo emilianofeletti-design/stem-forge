@@ -1,8 +1,8 @@
 # StemForge — Separazione Audio AI & Mixer Web
 
-Applicazione web leggera, responsive e pronta per **GitHub Pages** per separare tracce audio in 4 stem (**Voce**, **Batteria**, **Basso**, **Strumenti**), mixarle in tempo reale con forme d'onda interattive, applicare effetti **EQ** e **Riverbero** ed esportare le singole tracce o il mix completo in **WAV stereo 16-bit**.
+Applicazione web leggera, responsive e pronta per **GitHub Pages** per separare tracce audio in 4 stem (**Voce**, **Batteria**, **Basso**, **Strumenti**), mixarle in tempo reale con forme d'onda interattive, applicare **EQ Parametrico a 6 bande**, **Pitch/Tonalità** e **Riverbero**, ed esportare le singole tracce o il mix completo in **WAV stereo 16-bit**.
 
-Tutta l'elaborazione audio gira direttamente nel browser tramite **Web Audio API** (`AudioContext`, `OfflineAudioContext`, `BiquadFilterNode`, `ConvolverNode`, `AnalyserNode`).
+Tutta l'elaborazione audio gira direttamente nel browser tramite **Web Audio API** (`AudioContext`, `AudioWorkletNode`, `OfflineAudioContext`, `BiquadFilterNode`, `ConvolverNode`, `AnalyserNode`).
 
 ---
 
@@ -10,15 +10,16 @@ Tutta l'elaborazione audio gira direttamente nel browser tramite **Web Audio API
 
 - **Separazione spettrale nel browser (STFT 2048)**: combina filtraggio armonico-percussivo (HPSS), decomposizione stereo Mid/Side e maschere morbide Wiener con ricostruzione overlap-add fedele al mix originale.
 - **Sorgenti audio flessibili**:
-  - **Link YouTube**: player integrato con cattura audio diretta dalla scheda del browser (`getDisplayMedia`), registrazione da ingresso/loopback, supporto a un endpoint estrattore personale opzionale, oppure estrazione diretta quando avviata con il server Node incluso (`npm run dev`).
+  - **Link YouTube con cattura automatica**: il player YouTube integrato preseleziona automaticamente la scheda corrente (`preferCurrentTab`), avvia in automatico il video dall'inizio appena parte la registrazione, mette in pausa allo stop e termina automaticamente al termine del brano. Supporta anche registrazione da ingresso audio/loopback, endpoint estrattore opzionale o server Node locale (`npm run dev`).
   - **File locali**: drag & drop di MP3, WAV, FLAC, M4A e OGG.
-- **Forme d'onda interattive HiDPI**: scrubbing preciso con clic e trascinamento, timeline master, **Loop A–B** e controllo velocità (`0.75×` – `1.25×`).
+- **Forme d'onda interattive HiDPI**: scrubbing preciso con clic e trascinamento, timeline master, **Loop A–B**, controllo velocità (`0.75×` – `1.25×`) e trasposizione rapida in semitoni dalla barra transport.
 - **Mixer multitraccia**: Volume in dB, **Mute (M)**, **Solo (S)**, Panoramica Stereo, Mandata Riverbero e misuratori RMS in tempo reale per ogni stem.
-- **Processore Effetti (EQ & Riverbero)**:
-  - Equalizzatore a 3 bande (`120 Hz`, `1.2 kHz`, `7.5 kHz`) per singolo stem e sul bus Master, con curva di risposta in frequenza calcolata dai filtri Web Audio e analizzatore di spettro FFT live.
-  - Riverbero Convolver stereo con 4 spazi acustici procedurali (*Studio Intimo*, *Sala Concerti*, *Plate Vintage*, *Spazio Ambient*), Mix Wet, Decadimento e Damping.
+- **Processore Effetti (EQ Parametrico, Pitch & Riverbero)**:
+  - **EQ Parametrico professionale a 6 bande** (per singolo stem e bus Master) con grafico interattivo a nodi trascinabili, analizzatore di spettro FFT live, 7 tipi di filtro per banda (*Bell*, *Low Shelf*, *High Shelf*, *High-Pass*, *Low-Pass*, *Band-Pass*, *Notch*), controllo frequenza (`20 Hz – 20 kHz`), Gain (`±18 dB`), Q (`0.3 – 18`), bypass globale/per banda e preset dedicati.
+  - **Tonalità & Pitch Shifter in tempo reale**: spostamento da `-12` a `+12` semitoni, accordatura fine `±50 cent` con preset **432 Hz (`-32 ct`)**, modalità **Preserva Tempo** (AudioWorklet granulare a tempo indipendente) e modalità **Vinile** (varispeed).
+  - **Riverbero Convolver stereo**: 4 spazi acustici procedurali (*Studio Intimo*, *Sala Concerti*, *Plate Vintage*, *Spazio Ambient*), Mix Wet, Decadimento e Damping.
   - Preset rapidi (*Mix Originale*, *Strumentale*, *Solo Voce*, *Sezione Ritmica*, *Spazio Ambient*).
-- **Esportazione WAV offline**: scarica ogni singola traccia separata (dry o con FX attivi) oppure il mix completo in PCM Stereo 16-bit.
+- **Esportazione WAV offline**: scarica ogni singola traccia separata (dry o con EQ, Pitch, Pan, Riverbero e velocità attivi) oppure il mix completo in PCM Stereo 16-bit.
 
 ---
 

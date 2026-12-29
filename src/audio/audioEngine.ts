@@ -1,23 +1,73 @@
 import {
   STEM_ORDER,
+  type EQBand,
   type MasterEffectsState,
+  type ParametricEQ,
   type ReverbPresetId,
   type SeparatedTrack,
   type StemControlState,
   type StemId,
 } from '../types/audio';
+import {
+  getPitchWorkletBlobUrl,
+  semitonesAndCentsToRatio,
+} from './pitchWorklet';
 import { buildReverbImpulse } from './reverbIR';
+
+const NUM_EQ_BANDS = 6;
 
 interface StemChain {
   inputGain: GainNode;
-  eqLow: BiquadFilterNode;
-  eqMid: BiquadFilterNode;
-  eqHigh: BiquadFilterNode;
+  eqNodes: BiquadFilterNode[];
   panner: StereoPannerNode;
   faderGain: GainNode;
   reverbSend: GainNode;
   analyser: AnalyserNode;
   meterData: Float32Array<ArrayBuffer>;
+  freqData: Uint8Array<ArrayBuffer>;
+}
+
+/**
+ * Applies a ParametricEQ band configuration to a live BiquadFilterNode.
+ * When disabled (or EQ bypassed), converts the node cleanly to a neutral 0 dB peaking filter.
+ */
+export function applyBandToNode(
+  node: BiquadFilterNode,
+  band: EQBand,
+  eqEnabled: boolean,
+  now?: number
+): void {
+  const safeFreq = Math.max(20, Math.min(20000, band.frequency));
+  const safeQ = Math.max(0.2, Math.min(12, band.q));
+  const safeGain = Math.max(-18, Math.min(18, band.gain));
+
+  if (!eqEnabled || !band.enabled) {
+    if (node.type !== 'peaking') node.type = 'peaking';
+    if (typeof now === 'number') {
+      node.gain.setTargetAtTime(0, now, 0.015);
+      node.frequency.setTargetAtTime(safeFreq, now, 0.015);
+      node.Q.setTargetAtTime(1, now, 0.015);
+    } else {
+      node.gain.value = 0;
+      node.frequency.value = safeFreq;
+      node.Q.value = 1;
+    }
+    return;
+  }
+
+  if (node.type !== band.type) {
+    node.type = band.type;
+  }
+
+  if (typeof now === 'number') {
+    node.frequency.setTargetAtTime(safeFreq, now, 0.015);
+    node.Q.setTargetAtTime(safeQ, now, 0.015);
+    node.gain.setTargetAtTime(safeGain, now, 0.015);
+  } else {
+    node.frequency.value = safeFreq;
+    node.Q.value = safeQ;
+    node.gain.value = safeGain;
+  }
 }
 
 export class StemAudioEngine {
@@ -31,20 +81,24 @@ export class StemAudioEngine {
   private convolver: ConvolverNode | null = null;
   private reverbWet: GainNode | null = null;
 
-  private masterEqLow: BiquadFilterNode | null = null;
-  private masterEqMid: BiquadFilterNode | null = null;
-  private masterEqHigh: BiquadFilterNode | null = null;
+  private masterEqNodes: BiquadFilterNode[] = [];
+  private pitchWorkletNode: AudioWorkletNode | null = null;
+  private pitchWorkletReady = false;
+  private pitchWorkletLoading = false;
   private compressor: DynamicsCompressorNode | null = null;
   private masterGain: GainNode | null = null;
   private masterAnalyser: AnalyserNode | null = null;
-  private masterFreqData: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(256));
-  private masterTimeData: Float32Array<ArrayBuffer> = new Float32Array(new ArrayBuffer(256 * 4));
+  private masterFreqData: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(512));
+  private masterTimeData: Float32Array<ArrayBuffer> = new Float32Array(new ArrayBuffer(1024 * 4));
 
   private track: SeparatedTrack | null = null;
   private isPlaying = false;
   private startCtxTime = 0;
   private offsetSeconds = 0;
   private playbackRate = 1;
+  private pitchSemitones = 0;
+  private pitchCents = 0;
+  private pitchPreserveTempo = true;
 
   private lastReverbPreset: ReverbPresetId | null = null;
   private lastReverbDecay = -1;
@@ -56,11 +110,57 @@ export class StemAudioEngine {
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx();
       this.setupGraph(this.ctx);
+      void this.initPitchWorklet(this.ctx);
     }
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume();
     }
     return this.ctx;
+  }
+
+  private async initPitchWorklet(ctx: AudioContext): Promise<void> {
+    if (this.pitchWorkletLoading || this.pitchWorkletReady || !ctx.audioWorklet) return;
+    this.pitchWorkletLoading = true;
+    try {
+      await ctx.audioWorklet.addModule(getPitchWorkletBlobUrl());
+      if (this.ctx !== ctx || !this.compressor || this.masterEqNodes.length === 0) return;
+
+      const node = new AudioWorkletNode(ctx, 'stemforge-pitch-processor', {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+      });
+
+      const lastEq = this.masterEqNodes[this.masterEqNodes.length - 1];
+      lastEq.disconnect(this.compressor);
+      lastEq.connect(node);
+      node.connect(this.compressor);
+
+      this.pitchWorkletNode = node;
+      this.pitchWorkletReady = true;
+      this.syncPitchParameters(ctx.currentTime);
+    } catch {
+      // Fallback gracefully to varispeed detune if AudioWorklet is unsupported
+      this.pitchWorkletReady = false;
+    } finally {
+      this.pitchWorkletLoading = false;
+    }
+  }
+
+  private createEqChain(ctx: AudioContext): BiquadFilterNode[] {
+    const nodes: BiquadFilterNode[] = [];
+    for (let i = 0; i < NUM_EQ_BANDS; i++) {
+      const f = ctx.createBiquadFilter();
+      f.type = 'peaking';
+      f.frequency.value = 1000;
+      f.gain.value = 0;
+      f.Q.value = 1;
+      nodes.push(f);
+    }
+    for (let i = 0; i < nodes.length - 1; i++) {
+      nodes[i].connect(nodes[i + 1]);
+    }
+    return nodes;
   }
 
   private setupGraph(ctx: AudioContext): void {
@@ -74,18 +174,7 @@ export class StemAudioEngine {
     this.reverbWet = ctx.createGain();
     this.reverbWet.gain.value = 0.22;
 
-    this.masterEqLow = ctx.createBiquadFilter();
-    this.masterEqLow.type = 'lowshelf';
-    this.masterEqLow.frequency.value = 120;
-
-    this.masterEqMid = ctx.createBiquadFilter();
-    this.masterEqMid.type = 'peaking';
-    this.masterEqMid.frequency.value = 1200;
-    this.masterEqMid.Q.value = 1.05;
-
-    this.masterEqHigh = ctx.createBiquadFilter();
-    this.masterEqHigh.type = 'highshelf';
-    this.masterEqHigh.frequency.value = 7500;
+    this.masterEqNodes = this.createEqChain(ctx);
 
     this.compressor = ctx.createDynamicsCompressor();
     this.compressor.threshold.value = -3;
@@ -98,7 +187,7 @@ export class StemAudioEngine {
     this.masterGain.gain.value = 0.92;
 
     this.masterAnalyser = ctx.createAnalyser();
-    this.masterAnalyser.fftSize = 512;
+    this.masterAnalyser.fftSize = 1024;
     this.masterAnalyser.smoothingTimeConstant = 0.82;
     this.masterFreqData = new Uint8Array(
       new ArrayBuffer(this.masterAnalyser.frequencyBinCount)
@@ -107,16 +196,14 @@ export class StemAudioEngine {
       new ArrayBuffer(this.masterAnalyser.fftSize * 4)
     );
 
-    // Master routing
-    this.dryBus.connect(this.masterEqLow);
+    // Master routing (pitchWorkletNode inserts seamlessly between lastEq and compressor once loaded)
+    this.dryBus.connect(this.masterEqNodes[0]);
     this.reverbInput.connect(this.reverbDamping);
     this.reverbDamping.connect(this.convolver);
     this.convolver.connect(this.reverbWet);
-    this.reverbWet.connect(this.masterEqLow);
+    this.reverbWet.connect(this.masterEqNodes[0]);
 
-    this.masterEqLow.connect(this.masterEqMid);
-    this.masterEqMid.connect(this.masterEqHigh);
-    this.masterEqHigh.connect(this.compressor);
+    this.masterEqNodes[this.masterEqNodes.length - 1].connect(this.compressor);
     this.compressor.connect(this.masterGain);
     this.masterGain.connect(this.masterAnalyser);
     this.masterAnalyser.connect(ctx.destination);
@@ -130,33 +217,19 @@ export class StemAudioEngine {
     const chains = {} as Record<StemId, StemChain>;
     for (const id of STEM_ORDER) {
       const inputGain = ctx.createGain();
-
-      const eqLow = ctx.createBiquadFilter();
-      eqLow.type = 'lowshelf';
-      eqLow.frequency.value = 120;
-
-      const eqMid = ctx.createBiquadFilter();
-      eqMid.type = 'peaking';
-      eqMid.frequency.value = 1200;
-      eqMid.Q.value = 1.1;
-
-      const eqHigh = ctx.createBiquadFilter();
-      eqHigh.type = 'highshelf';
-      eqHigh.frequency.value = 7500;
-
+      const eqNodes = this.createEqChain(ctx);
       const panner = ctx.createStereoPanner();
       const faderGain = ctx.createGain();
       const reverbSend = ctx.createGain();
 
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
-      analyser.smoothingTimeConstant = 0.78;
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.8;
       const meterData = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
+      const freqData = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
 
-      inputGain.connect(eqLow);
-      eqLow.connect(eqMid);
-      eqMid.connect(eqHigh);
-      eqHigh.connect(panner);
+      inputGain.connect(eqNodes[0]);
+      eqNodes[eqNodes.length - 1].connect(panner);
       panner.connect(faderGain);
 
       faderGain.connect(this.dryBus);
@@ -166,18 +239,58 @@ export class StemAudioEngine {
 
       chains[id] = {
         inputGain,
-        eqLow,
-        eqMid,
-        eqHigh,
+        eqNodes,
         panner,
         faderGain,
         reverbSend,
         analyser,
         meterData,
+        freqData,
       };
     }
 
     this.chains = chains;
+  }
+
+  private getEffectivePlaybackSpeed(): number {
+    const useVarispeed = !this.pitchPreserveTempo || !this.pitchWorkletReady;
+    if (useVarispeed) {
+      return (
+        this.playbackRate *
+        semitonesAndCentsToRatio(this.pitchSemitones, this.pitchCents)
+      );
+    }
+    return this.playbackRate;
+  }
+
+  private syncPitchParameters(now: number): void {
+    const totalCents = this.pitchSemitones * 100 + this.pitchCents;
+    const ratio = semitonesAndCentsToRatio(this.pitchSemitones, this.pitchCents);
+    const useWorklet = this.pitchPreserveTempo && this.pitchWorkletReady && this.pitchWorkletNode;
+
+    if (useWorklet && this.pitchWorkletNode) {
+      const param = this.pitchWorkletNode.parameters.get('pitchRatio');
+      if (param) {
+        param.setValueAtTime(ratio, now);
+      }
+      for (const id of STEM_ORDER) {
+        const src = this.sources[id];
+        if (src) {
+          src.detune.setTargetAtTime(0, now, 0.015);
+        }
+      }
+    } else {
+      if (this.pitchWorkletNode) {
+        const param = this.pitchWorkletNode.parameters.get('pitchRatio');
+        if (param) param.setValueAtTime(1.0, now);
+      }
+      for (const id of STEM_ORDER) {
+        const src = this.sources[id];
+        if (src) {
+          src.detune.setTargetAtTime(totalCents, now, 0.015);
+        }
+      }
+    }
   }
 
   public loadTrack(track: SeparatedTrack): void {
@@ -185,6 +298,15 @@ export class StemAudioEngine {
     this.track = track;
     this.isPlaying = false;
     this.offsetSeconds = 0;
+  }
+
+  private applyParametricEq(nodes: BiquadFilterNode[], eq: ParametricEQ, now: number): void {
+    for (let i = 0; i < nodes.length; i++) {
+      const band = eq.bands[i];
+      if (band) {
+        applyBandToNode(nodes[i], band, eq.enabled, now);
+      }
+    }
   }
 
   public applyStemControls(controls: Record<StemId, StemControlState>): void {
@@ -202,22 +324,22 @@ export class StemAudioEngine {
       chain.panner.pan.setTargetAtTime(ctrl.pan, now, 0.015);
       chain.reverbSend.gain.setTargetAtTime(ctrl.reverbSend, now, 0.02);
 
-      chain.eqLow.gain.setTargetAtTime(ctrl.eq.low, now, 0.02);
-      chain.eqMid.gain.setTargetAtTime(ctrl.eq.mid, now, 0.02);
-      chain.eqHigh.gain.setTargetAtTime(ctrl.eq.high, now, 0.02);
+      this.applyParametricEq(chain.eqNodes, ctrl.eq, now);
     }
   }
 
   public applyMasterFx(master: MasterEffectsState): void {
-    if (!this.ctx || !this.masterGain || !this.masterEqLow || !this.masterEqMid || !this.masterEqHigh) {
+    if (!this.ctx || !this.masterGain || this.masterEqNodes.length === 0) {
+      this.playbackRate = master.playbackRate;
+      this.pitchSemitones = master.pitchSemitones;
+      this.pitchCents = master.pitchCents;
+      this.pitchPreserveTempo = master.pitchPreserveTempo;
       return;
     }
     const now = this.ctx.currentTime;
 
     this.masterGain.gain.setTargetAtTime(master.volume, now, 0.015);
-    this.masterEqLow.gain.setTargetAtTime(master.eq.low, now, 0.02);
-    this.masterEqMid.gain.setTargetAtTime(master.eq.mid, now, 0.02);
-    this.masterEqHigh.gain.setTargetAtTime(master.eq.high, now, 0.02);
+    this.applyParametricEq(this.masterEqNodes, master.eq, now);
 
     if (this.reverbWet && this.reverbDamping && this.convolver) {
       const wetVal = master.reverb.enabled ? master.reverb.wet : 0;
@@ -236,18 +358,31 @@ export class StemAudioEngine {
       }
     }
 
-    if (Math.abs(master.playbackRate - this.playbackRate) > 0.001) {
+    const rateChanged = Math.abs(master.playbackRate - this.playbackRate) > 0.001;
+    const pitchChanged =
+      master.pitchSemitones !== this.pitchSemitones ||
+      master.pitchCents !== this.pitchCents ||
+      master.pitchPreserveTempo !== this.pitchPreserveTempo;
+
+    if (rateChanged || pitchChanged) {
       if (this.isPlaying) {
         this.offsetSeconds = this.getCurrentTime();
         this.startCtxTime = now;
+      }
+      this.playbackRate = master.playbackRate;
+      this.pitchSemitones = master.pitchSemitones;
+      this.pitchCents = master.pitchCents;
+      this.pitchPreserveTempo = master.pitchPreserveTempo;
+
+      if (this.isPlaying) {
         for (const id of STEM_ORDER) {
           const src = this.sources[id];
           if (src) {
-            src.playbackRate.setTargetAtTime(master.playbackRate, now, 0.01);
+            src.playbackRate.setTargetAtTime(this.playbackRate, now, 0.01);
           }
         }
       }
-      this.playbackRate = master.playbackRate;
+      this.syncPitchParameters(now);
     }
   }
 
@@ -269,14 +404,20 @@ export class StemAudioEngine {
     this.startCtxTime = startAt;
     this.isPlaying = true;
 
+    const useVarispeed = !this.pitchPreserveTempo || !this.pitchWorkletReady;
+    const detuneCents = useVarispeed ? this.pitchSemitones * 100 + this.pitchCents : 0;
+
     for (const id of STEM_ORDER) {
       const src = ctx.createBufferSource();
       src.buffer = this.track.stems[id];
       src.playbackRate.value = this.playbackRate;
+      src.detune.value = detuneCents;
       src.connect(this.chains[id].inputGain);
       src.start(startAt, this.offsetSeconds);
       this.sources[id] = src;
     }
+
+    this.syncPitchParameters(startAt);
   }
 
   public pause(): void {
@@ -299,12 +440,18 @@ export class StemAudioEngine {
   public getCurrentTime(): number {
     if (!this.track) return 0;
     if (!this.isPlaying || !this.ctx) return this.offsetSeconds;
-    const elapsed = Math.max(0, this.ctx.currentTime - this.startCtxTime) * this.playbackRate;
+    const elapsed =
+      Math.max(0, this.ctx.currentTime - this.startCtxTime) *
+      this.getEffectivePlaybackSpeed();
     return Math.min(this.track.duration, this.offsetSeconds + elapsed);
   }
 
   public getIsPlaying(): boolean {
     return this.isPlaying;
+  }
+
+  public getSampleRate(): number {
+    return this.ctx?.sampleRate || 48000;
   }
 
   public getStemLevels(): Record<StemId, number> {
@@ -324,13 +471,20 @@ export class StemAudioEngine {
     return out;
   }
 
-  public getMasterSpectrum(): Uint8Array {
-    if (!this.masterAnalyser || !this.isPlaying) {
+  public getChannelSpectrum(target: 'master' | StemId): Uint8Array {
+    if (!this.isPlaying) {
       this.masterFreqData.fill(0);
       return this.masterFreqData;
     }
-    this.masterAnalyser.getByteFrequencyData(this.masterFreqData);
-    return this.masterFreqData;
+    if (target === 'master') {
+      if (!this.masterAnalyser) return this.masterFreqData;
+      this.masterAnalyser.getByteFrequencyData(this.masterFreqData);
+      return this.masterFreqData;
+    }
+    const chain = this.chains?.[target];
+    if (!chain) return this.masterFreqData;
+    chain.analyser.getByteFrequencyData(chain.freqData);
+    return chain.freqData;
   }
 
   public getMasterLevel(): number {
@@ -343,47 +497,41 @@ export class StemAudioEngine {
     return Math.min(1, Math.sqrt(sum / this.masterTimeData.length) * 2.6);
   }
 
-  /**
-   * Computes exact combined dB response curve across logarithmic frequencies
-   * using native Web Audio BiquadFilterNode.getFrequencyResponse().
-   */
-  public computeEqResponseDb(
-    target: 'master' | StemId,
+  public computeParametricCurves(
+    eq: ParametricEQ,
     frequencies: Float32Array<ArrayBuffer>
-  ): Float32Array {
-    const outDb = new Float32Array(frequencies.length);
-    if (!this.ctx) return outDb;
+  ): { totalDb: Float32Array; bandCurvesDb: Float32Array[] } {
+    const n = frequencies.length;
+    const totalMag = new Float32Array(n).fill(1);
+    const bandCurvesDb: Float32Array[] = [];
 
-    let f1: BiquadFilterNode | null = null;
-    let f2: BiquadFilterNode | null = null;
-    let f3: BiquadFilterNode | null = null;
+    const ctx: BaseAudioContext =
+      this.ctx ?? new OfflineAudioContext(1, 1, 48000);
 
-    if (target === 'master') {
-      f1 = this.masterEqLow;
-      f2 = this.masterEqMid;
-      f3 = this.masterEqHigh;
-    } else if (this.chains) {
-      f1 = this.chains[target].eqLow;
-      f2 = this.chains[target].eqMid;
-      f3 = this.chains[target].eqHigh;
+    const mag = new Float32Array(new ArrayBuffer(n * 4));
+    const phase = new Float32Array(new ArrayBuffer(n * 4));
+
+    for (const band of eq.bands) {
+      const dbArr = new Float32Array(n);
+      if (eq.enabled && band.enabled) {
+        const node = ctx.createBiquadFilter();
+        applyBandToNode(node, band, true);
+        node.getFrequencyResponse(frequencies, mag, phase);
+        for (let i = 0; i < n; i++) {
+          const m = Math.max(1e-5, mag[i]);
+          dbArr[i] = 20 * Math.log10(m);
+          totalMag[i] *= m;
+        }
+      }
+      bandCurvesDb.push(dbArr);
     }
 
-    if (!f1 || !f2 || !f3) return outDb;
-
-    const m1 = new Float32Array(new ArrayBuffer(frequencies.length * 4));
-    const m2 = new Float32Array(new ArrayBuffer(frequencies.length * 4));
-    const m3 = new Float32Array(new ArrayBuffer(frequencies.length * 4));
-    const ph = new Float32Array(new ArrayBuffer(frequencies.length * 4));
-
-    f1.getFrequencyResponse(frequencies, m1, ph);
-    f2.getFrequencyResponse(frequencies, m2, ph);
-    f3.getFrequencyResponse(frequencies, m3, ph);
-
-    for (let i = 0; i < frequencies.length; i++) {
-      const mag = Math.max(1e-5, m1[i] * m2[i] * m3[i]);
-      outDb[i] = 20 * Math.log10(mag);
+    const totalDb = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      totalDb[i] = 20 * Math.log10(Math.max(1e-5, totalMag[i]));
     }
-    return outDb;
+
+    return { totalDb, bandCurvesDb };
   }
 
   private stopSources(): void {

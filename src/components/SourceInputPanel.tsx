@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   FileAudio,
   Info,
@@ -52,6 +52,10 @@ interface SourceInputPanelProps {
 type InputTab = 'youtube' | 'file';
 
 const ENDPOINT_STORAGE_KEY = 'stemforge_custom_extractor_url';
+const ALLOWED_YT_ORIGINS = new Set([
+  'https://www.youtube.com',
+  'https://www.youtube-nocookie.com',
+]);
 
 export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
   separationProgress,
@@ -81,10 +85,12 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
     }
   });
 
-  // Real-time browser audio capture state (Tab Capture OR Loopback/Mic)
+  // Real-time browser audio capture state (Auto YouTube Tab Capture OR Loopback/Mic)
   const [captureMode, setCaptureMode] = useState<'tab' | 'mic' | null>(null);
   const [captureSeconds, setCaptureSeconds] = useState(0);
   const [captureLevel, setCaptureLevel] = useState(0);
+
+  const ytIframeRef = useRef<HTMLIFrameElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const captureStreamRef = useRef<MediaStream | null>(null);
   const captureChunksRef = useRef<Blob[]>([]);
@@ -100,14 +106,85 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
     }
   }, [customEndpoint]);
 
-  const cleanupMeter = () => {
+  const sendYouTubeCommand = useCallback(
+    (func: 'playVideo' | 'pauseVideo' | 'seekTo' | 'unMute', args: unknown[] = []) => {
+      const win = ytIframeRef.current?.contentWindow;
+      if (!win) return;
+      win.postMessage(
+        JSON.stringify({ event: 'command', func, args }),
+        'https://www.youtube-nocookie.com'
+      );
+    },
+    []
+  );
+
+  const registerYouTubeIframeListener = useCallback(() => {
+    const win = ytIframeRef.current?.contentWindow;
+    if (!win) return;
+    // Handshake required by YouTube IFrame postMessage API to receive state change events
+    win.postMessage(
+      JSON.stringify({ event: 'listening', id: 1, channel: 'widget' }),
+      'https://www.youtube-nocookie.com'
+    );
+  }, []);
+
+  const cleanupMeter = useCallback(() => {
     cancelAnimationFrame(meterRafRef.current);
     setCaptureLevel(0);
     if (meterCtxRef.current) {
       void meterCtxRef.current.close();
       meterCtxRef.current = null;
     }
-  };
+  }, []);
+
+  const stopAudioCapture = useCallback(() => {
+    if (captureTimerRef.current) {
+      window.clearInterval(captureTimerRef.current);
+      captureTimerRef.current = null;
+    }
+    cleanupMeter();
+    sendYouTubeCommand('pauseVideo');
+    const rec = mediaRecorderRef.current;
+    if (rec && rec.state !== 'inactive') {
+      rec.stop();
+    }
+    captureStreamRef.current?.getTracks().forEach((t) => t.stop());
+    captureStreamRef.current = null;
+    setCaptureMode(null);
+  }, [cleanupMeter, sendYouTubeCommand]);
+
+  // Listen for YouTube player "ENDED" (state === 0) so capture auto-stops & separates cleanly
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      if (!ALLOWED_YT_ORIGINS.has(event.origin)) return;
+      if (typeof event.data !== 'string' || !event.data.startsWith('{')) return;
+      try {
+        const msg = JSON.parse(event.data) as {
+          event?: string;
+          info?: { playerState?: number } | number;
+        };
+        const state =
+          msg.event === 'onStateChange' && typeof msg.info === 'number'
+            ? msg.info
+            : msg.event === 'infoDelivery' &&
+                typeof msg.info === 'object' &&
+                msg.info !== null &&
+                typeof msg.info.playerState === 'number'
+              ? msg.info.playerState
+              : null;
+
+        // playerState === 0 means YouTube video playback ended
+        if (state === 0 && mediaRecorderRef.current?.state === 'recording') {
+          stopAudioCapture();
+        }
+      } catch {
+        // Ignore malformed non-JSON messages
+      }
+    };
+
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [stopAudioCapture]);
 
   useEffect(() => {
     return () => {
@@ -115,7 +192,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
       cleanupMeter();
       captureStreamRef.current?.getTracks().forEach((t) => t.stop());
     };
-  }, []);
+  }, [cleanupMeter]);
 
   const handleAnalyzeYouTube = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -181,17 +258,17 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
 
         if (err instanceof YouTubeBotCheckError) {
           setFallbackNotice(
-            'YouTube ha attivato la protezione anti-bot sul server per questo video. Riproducilo dal player qui a fianco (dal tuo browser non è bloccato) e usa Cattura audio dalla scheda, oppure importa il file audio.'
+            'Player YouTube pronto: premi "Cattura automatica YouTube" e conferma la scheda già pre-selezionata. Il video partirà da solo da 0:00 e al termine verrà separato automaticamente nei 4 stem.'
           );
         } else if (err instanceof StaticHostingFallbackError) {
           setFallbackNotice(
-            'In modalità statica (GitHub Pages) YouTube blocca lo scaricamento diretto via CORS. Avvia il player qui a fianco e premi Cattura audio dalla scheda, oppure allega il file audio.'
+            'Modalità GitHub Pages pronta: premi "Cattura automatica YouTube" e conferma la scheda già pre-selezionata. Il player si avvierà automaticamente in registrazione e si fermerà a fine brano.'
           );
         } else {
           setFallbackNotice(
             err instanceof Error
-              ? `${err.message} Puoi comunque riprodurre il video nel player qui sotto e catturarne l’audio dal browser.`
-              : 'Impossibile scaricare direttamente questo video. Usa la cattura audio dal player qui sotto.'
+              ? `${err.message} Premi "Cattura automatica YouTube" per registrare direttamente il player qui a fianco.`
+              : 'Premi "Cattura automatica YouTube" per avviare la registrazione sincronizzata del player.'
           );
         }
       }
@@ -205,30 +282,16 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
     }
   };
 
-  const stopAudioCapture = () => {
-    if (captureTimerRef.current) {
-      window.clearInterval(captureTimerRef.current);
-      captureTimerRef.current = null;
-    }
-    cleanupMeter();
-    const rec = mediaRecorderRef.current;
-    if (rec && rec.state !== 'inactive') {
-      rec.stop();
-    }
-    captureStreamRef.current?.getTracks().forEach((t) => t.stop());
-    captureStreamRef.current = null;
-    setCaptureMode(null);
-  };
-
   const beginRecordingStream = (
     fullStream: MediaStream,
     audioOnlyStream: MediaStream,
-    mode: 'tab' | 'mic'
+    mode: 'tab' | 'mic',
+    autoPlayYouTube: boolean
   ) => {
     captureStreamRef.current = fullStream;
     captureChunksRef.current = [];
 
-    // Live input RMS level meter so user gets immediate visual feedback
+    // Live input RMS level meter
     try {
       const AudioCtx =
         window.AudioContext ||
@@ -272,7 +335,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
       });
       if (blob.size < 1000) {
         setLocalError(
-          'Registrazione troppo breve. Cattura almeno qualche secondo di audio prima di fermare.'
+          'Registrazione troppo breve. Lascia scorrere almeno qualche secondo di audio prima di fermare.'
         );
         return;
       }
@@ -280,7 +343,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
       onProcessArrayBuffer(buf, {
         title: ytMeta ? ytMeta.title : 'Audio Catturato dal Browser',
         artist: ytMeta
-          ? `${ytMeta.author} · ${mode === 'tab' ? 'Cattura Scheda' : 'Ingresso Audio'}`
+          ? `${ytMeta.author} · ${mode === 'tab' ? 'YouTube Live Capture' : 'Ingresso Audio'}`
           : 'Cattura Audio Web',
         sourceType: ytMeta ? 'youtube' : 'capture',
         sourceUrl: ytMeta?.url,
@@ -303,47 +366,99 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
     captureTimerRef.current = window.setInterval(() => {
       setCaptureSeconds((s) => s + 1);
     }, 1000);
+
+    // Automatically jump to 0:00 and start playing the embedded YouTube player!
+    if (autoPlayYouTube && ytIframeRef.current) {
+      registerYouTubeIframeListener();
+      sendYouTubeCommand('unMute');
+      sendYouTubeCommand('seekTo', [0, true]);
+      sendYouTubeCommand('playVideo');
+      // Repeat play trigger slightly later in case iframe just finished initializing
+      window.setTimeout(() => {
+        if (mediaRecorderRef.current?.state === 'recording') {
+          registerYouTubeIframeListener();
+          sendYouTubeCommand('playVideo');
+        }
+      }, 350);
+    }
   };
 
-  const startTabCapture = async () => {
+  const startTabCapture = async (autoSelectCurrentTab = true) => {
     setLocalError(null);
     onDismissError();
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
       setLocalError(
-        'La cattura audio da scheda richiede Chrome/Edge in una scheda autonoma (non dentro un iframe). Usa "Registra da ingresso audio" oppure carica un file MP3/WAV.'
+        'La cattura audio da scheda richiede Chrome/Edge in una scheda autonoma (o su GitHub Pages). Usa "Registra ingresso / loopback" oppure carica un file MP3/WAV.'
       );
       return;
     }
 
+    const audioConstraints: MediaTrackConstraints = {
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+      // Chrome-specific: keep audio audible locally while capturing tab cleanly
+      ...( { suppressLocalAudioPlayback: false } as Record<string, unknown> ),
+    };
+
+    let stream: MediaStream;
     try {
-      const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: true,
-        audio: {
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
-        } as MediaTrackConstraints,
-      });
+      if (autoSelectCurrentTab && ytMeta) {
+        // Pre-selects THIS exact browser tab (hosting our embedded YouTube player)
+        // in Chromium's picker so the user only confirms once!
+        const currentTabOptions = {
+          video: true,
+          audio: audioConstraints,
+          preferCurrentTab: true,
+          selfBrowserSurface: 'include',
+          surfaceSwitching: 'exclude',
+          systemAudio: 'exclude',
+        } as DisplayMediaStreamOptions;
+
+        try {
+          stream = await navigator.mediaDevices.getDisplayMedia(currentTabOptions);
+        } catch (firstErr) {
+          // Non-Chromium browsers may reject preferCurrentTab with TypeError -> fallback cleanly
+          if (firstErr instanceof TypeError) {
+            stream = await navigator.mediaDevices.getDisplayMedia({
+              video: true,
+              audio: audioConstraints,
+            });
+          } else {
+            throw firstErr;
+          }
+        }
+      } else {
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: audioConstraints,
+        });
+      }
 
       const audioTracks = stream.getAudioTracks();
       if (audioTracks.length === 0) {
         stream.getTracks().forEach((t) => t.stop());
         setLocalError(
-          'Nessuna traccia audio rilevata. Seleziona una scheda del browser e spunta "Condividi anche l’audio della scheda".'
+          'Nessuna traccia audio rilevata. Nella finestra del browser attiva l’opzione "Condividi anche l’audio della scheda".'
         );
         return;
       }
 
-      beginRecordingStream(stream, new MediaStream(audioTracks), 'tab');
+      beginRecordingStream(
+        stream,
+        new MediaStream(audioTracks),
+        'tab',
+        Boolean(autoSelectCurrentTab && ytMeta)
+      );
     } catch (err) {
       if (err instanceof DOMException && err.name === 'NotAllowedError') {
         setLocalError(
-          'Cattura scheda bloccata o annullata. Se stai usando l’anteprima incorporata, apri l’app in una nuova scheda del browser (o su GitHub Pages), oppure usa "Registra da ingresso audio" o un file locale.'
+          'Condivisione scheda annullata o bloccata dall’anteprima incorporata. Apri l’app pubblicata su GitHub Pages (o in una scheda separata) per usare la cattura automatica.'
         );
       } else {
         setLocalError(
-          'Impossibile avviare la cattura da scheda. Puoi usare "Registra da ingresso audio" o caricare un file MP3/WAV.'
+          'Impossibile avviare la cattura da scheda. Puoi usare "Registra ingresso / loopback" o caricare un file MP3/WAV.'
         );
       }
     }
@@ -368,7 +483,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
           autoGainControl: false,
         },
       });
-      beginRecordingStream(stream, stream, 'mic');
+      beginRecordingStream(stream, stream, 'mic', Boolean(ytMeta));
     } catch {
       setLocalError(
         'Permesso microfono/ingresso audio negato. Consenti l’accesso oppure carica un file MP3/WAV.'
@@ -399,6 +514,10 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
   const combinedError = errorMessage || localError;
   const isCapturing = captureMode !== null;
   const isBusy = Boolean(separationProgress) || ytLoading;
+  const originParam =
+    typeof window !== 'undefined' && window.location.origin.startsWith('http')
+      ? `&origin=${encodeURIComponent(window.location.origin)}`
+      : '';
 
   return (
     <section
@@ -424,7 +543,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
             Separa voce, batteria, basso e strumenti nel browser
           </h1>
           <p className="mt-1 text-sm text-[#8A94A3]">
-            Incolla un link YouTube o carica un brano · Separazione spettrale Web Audio API · Pronto per GitHub Pages
+            Incolla un link YouTube o carica un brano · Separazione spettrale Web Audio API · EQ Parametrico 6 bande
           </p>
         </div>
 
@@ -464,7 +583,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
         </div>
       </div>
 
-      {/* Tab 1: YouTube Link Direct Extraction + Seamless Browser Capture */}
+      {/* Tab 1: YouTube Link Direct Extraction + Auto-Sync Tab Capture */}
       {activeTab === 'youtube' && (
         <div className="mt-5 flex flex-col gap-4">
           <form
@@ -512,7 +631,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
             </button>
           </form>
 
-          {/* Optional Self-Hosted Extractor Endpoint for Static GitHub Pages */}
+          {/* Optional Self-Hosted Extractor Endpoint */}
           {showExtractorConfig && (
             <div className="rounded-lg border border-white/[0.08] bg-[#0F1216] p-3.5 text-xs text-[#94A3B8]">
               <label htmlFor="custom-extractor" className="block font-medium text-[#E2E8F0]">
@@ -532,13 +651,15 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
             </div>
           )}
 
-          {/* Embedded YouTube Player + Live Browser Audio Capture Card */}
+          {/* Embedded YouTube Player + Auto-Sync Browser Tab Capture */}
           {ytMeta && fallbackNotice && (
             <div className="grid grid-cols-1 gap-4 rounded-lg border border-white/[0.09] bg-[#0F1216] p-4 lg:grid-cols-[336px_1fr]">
               <div className="overflow-hidden rounded-md border border-white/[0.08] bg-black">
                 <iframe
+                  ref={ytIframeRef}
                   title={ytMeta.title}
-                  src={`https://www.youtube-nocookie.com/embed/${ytMeta.videoId}?rel=0`}
+                  onLoad={registerYouTubeIframeListener}
+                  src={`https://www.youtube-nocookie.com/embed/${ytMeta.videoId}?enablejsapi=1&rel=0${originParam}`}
                   allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
                   className="aspect-video w-full"
                 />
@@ -557,7 +678,10 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                     </div>
                     <button
                       type="button"
-                      onClick={() => setFallbackNotice(null)}
+                      onClick={() => {
+                        if (isCapturing) stopAudioCapture();
+                        setFallbackNotice(null);
+                      }}
                       aria-label="Chiudi pannello cattura YouTube"
                       className="text-[#64748B] hover:text-white"
                     >
@@ -565,8 +689,8 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                     </button>
                   </div>
 
-                  <div className="mt-2.5 flex items-start gap-2 rounded-md border border-[#D97706]/30 bg-[#D97706]/10 px-3 py-2 text-xs leading-relaxed text-[#FDE68A]">
-                    <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#F59E0B]" />
+                  <div className="mt-2.5 flex items-start gap-2 rounded-md border border-[#E85D2A]/30 bg-[#E85D2A]/10 px-3 py-2 text-xs leading-relaxed text-[#FBD3C2]">
+                    <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#E85D2A]" />
                     <span>{fallbackNotice}</span>
                   </div>
                 </div>
@@ -576,7 +700,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                   <div className="flex flex-col gap-1.5 rounded-md border border-[#DC2626]/35 bg-[#16191F] px-3 py-2.5">
                     <div className="flex items-center justify-between text-xs">
                       <span className="font-medium text-[#FCA5A5]">
-                        Registrazione in corso ({captureMode === 'tab' ? 'Scheda browser' : 'Ingresso audio'})
+                        Registrazione sincronizzata ({captureMode === 'tab' ? 'Player YouTube' : 'Ingresso audio'})
                       </span>
                       <span className="font-mono tabular-nums text-[#F8FAFC]">
                         {String(Math.floor(captureSeconds / 60)).padStart(2, '0')}:
@@ -597,22 +721,22 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                     <>
                       <button
                         type="button"
-                        onClick={startTabCapture}
+                        onClick={() => void startTabCapture(true)}
                         disabled={isBusy}
                         className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#E85D2A] px-4 text-xs font-semibold text-white transition-colors hover:bg-[#D45121] disabled:opacity-50 whitespace-nowrap shrink-0"
                       >
                         <Radio className="h-4 w-4" />
-                        Cattura audio dalla scheda
+                        Cattura automatica YouTube
                       </button>
 
                       <button
                         type="button"
-                        onClick={startMicOrLoopbackCapture}
+                        onClick={() => void startMicOrLoopbackCapture()}
                         disabled={isBusy}
                         className="inline-flex h-10 items-center gap-2 rounded-lg border border-white/[0.1] bg-[#181C22] px-3.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-white/20 hover:text-white disabled:opacity-50 whitespace-nowrap shrink-0"
                       >
                         <Mic className="h-3.5 w-3.5" />
-                        Registra ingresso / loopback
+                        Ingresso / loopback
                       </button>
 
                       <button
@@ -622,7 +746,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                         className="inline-flex h-10 items-center gap-2 rounded-lg border border-white/[0.1] bg-[#181C22] px-3.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-white/20 hover:text-white disabled:opacity-50 whitespace-nowrap shrink-0"
                       >
                         <Upload className="h-3.5 w-3.5" />
-                        Allega file MP3 / WAV
+                        Allega MP3 / WAV
                       </button>
                     </>
                   ) : (
@@ -644,23 +768,23 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
           {!fallbackNotice && (
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] pt-3.5 text-xs text-[#8A94A3]">
               <span>
-                Supporta youtube.com, youtu.be, YouTube Music e Shorts · In caso di blocco anti-bot YouTube puoi catturare l’audio direttamente dal browser.
+                Supporta youtube.com, youtu.be, YouTube Music e Shorts · Cattura sincronizzata con avvio automatico del player su Chrome/Edge.
               </span>
               <div className="flex items-center gap-3">
                 {!isCapturing ? (
                   <>
                     <button
                       type="button"
-                      onClick={startTabCapture}
+                      onClick={() => void startTabCapture(false)}
                       disabled={isBusy}
                       className="inline-flex items-center gap-1.5 font-medium text-[#E2E8F0] transition-colors hover:text-[#E85D2A] whitespace-nowrap shrink-0"
                     >
                       <Radio className="h-3.5 w-3.5" />
-                      Cattura scheda
+                      Cattura altra scheda
                     </button>
                     <button
                       type="button"
-                      onClick={startMicOrLoopbackCapture}
+                      onClick={() => void startMicOrLoopbackCapture()}
                       disabled={isBusy}
                       className="inline-flex items-center gap-1.5 font-medium text-[#CBD5E1] transition-colors hover:text-white whitespace-nowrap shrink-0"
                     >

@@ -1,10 +1,16 @@
 import {
   STEM_ORDER,
   type MasterEffectsState,
+  type ParametricEQ,
   type SeparatedTrack,
   type StemControlState,
   type StemId,
 } from '../types/audio';
+import { applyBandToNode } from './audioEngine';
+import {
+  pitchShiftAudioBufferFallback,
+  semitonesAndCentsToRatio,
+} from './pitchWorklet';
 import { buildReverbImpulse } from './reverbIR';
 
 function writeString(view: DataView, offset: number, str: string): void {
@@ -30,13 +36,13 @@ export function encodeAudioBufferToWav(buffer: AudioBuffer): Blob {
   view.setUint32(4, 36 + dataSize, true);
   writeString(view, 8, 'WAVE');
   writeString(view, 12, 'fmt ');
-  view.setUint32(16, 16, true); // PCM chunk size
-  view.setUint16(20, 1, true); // Audio format = PCM
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
   view.setUint16(22, numChannels, true);
   view.setUint32(24, sampleRate, true);
   view.setUint32(28, sampleRate * blockAlign, true);
   view.setUint16(32, blockAlign, true);
-  view.setUint16(34, 16, true); // 16-bit
+  view.setUint16(34, 16, true);
   writeString(view, 36, 'data');
   view.setUint32(40, dataSize, true);
 
@@ -71,15 +77,34 @@ export function triggerBlobDownload(blob: Blob, filename: string): void {
 }
 
 function slugify(name: string): string {
-  return name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '')
-    .slice(0, 48) || 'traccia';
+  return (
+    name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 48) || 'traccia'
+  );
+}
+
+function buildOfflineEqChain(
+  off: OfflineAudioContext,
+  eq: ParametricEQ,
+  applyFx: boolean
+): { input: AudioNode; output: AudioNode } {
+  const nodes: BiquadFilterNode[] = eq.bands.map((band) => {
+    const node = off.createBiquadFilter();
+    applyBandToNode(node, band, applyFx && eq.enabled);
+    return node;
+  });
+
+  for (let i = 0; i < nodes.length - 1; i++) {
+    nodes[i].connect(nodes[i + 1]);
+  }
+  return { input: nodes[0], output: nodes[nodes.length - 1] };
 }
 
 /**
- * Renders either a single stem (with optional active FX) or the full custom mix
+ * Renders either a single stem (with optional active FX & pitch shift) or the full custom mix
  * using OfflineAudioContext for bit-accurate, faster-than-realtime WAV export.
  */
 export async function renderAndDownloadWav(params: {
@@ -92,7 +117,6 @@ export async function renderAndDownloadWav(params: {
   const { track, stemControls, masterFx, mode, includeFx } = params;
   const baseSlug = slugify(track.title);
 
-  // Instant dry stem export
   if (mode !== 'mix' && !includeFx) {
     const blob = encodeAudioBufferToWav(track.stems[mode]);
     triggerBlobDownload(blob, `${baseSlug}_${mode}_dry.wav`);
@@ -100,9 +124,17 @@ export async function renderAndDownloadWav(params: {
   }
 
   const sampleRate = track.sampleRate;
-  const tailSeconds = includeFx && masterFx.reverb.enabled ? Math.min(2.5, masterFx.reverb.decay * 0.6) : 0;
+  const tailSeconds =
+    includeFx && masterFx.reverb.enabled ? Math.min(2.5, masterFx.reverb.decay * 0.6) : 0;
+  const pitchRatio = includeFx
+    ? semitonesAndCentsToRatio(masterFx.pitchSemitones, masterFx.pitchCents)
+    : 1;
+  const hasPitchShift = Math.abs(pitchRatio - 1) > 0.0005;
+  const useVarispeed = hasPitchShift && !masterFx.pitchPreserveTempo;
+
   const rate = includeFx ? masterFx.playbackRate : 1;
-  const outDuration = track.duration / rate + tailSeconds;
+  const effectiveSpeed = useVarispeed ? rate * pitchRatio : rate;
+  const outDuration = track.duration / effectiveSpeed + tailSeconds;
   const totalSamples = Math.ceil(outDuration * sampleRate);
 
   const off = new OfflineAudioContext(2, totalSamples, sampleRate);
@@ -119,21 +151,7 @@ export async function renderAndDownloadWav(params: {
   const revWet = off.createGain();
   revWet.gain.value = includeFx && masterFx.reverb.enabled ? masterFx.reverb.wet : 0;
 
-  const masterEqLow = off.createBiquadFilter();
-  masterEqLow.type = 'lowshelf';
-  masterEqLow.frequency.value = 120;
-  masterEqLow.gain.value = includeFx ? masterFx.eq.low : 0;
-
-  const masterEqMid = off.createBiquadFilter();
-  masterEqMid.type = 'peaking';
-  masterEqMid.frequency.value = 1200;
-  masterEqMid.Q.value = 1.05;
-  masterEqMid.gain.value = includeFx ? masterFx.eq.mid : 0;
-
-  const masterEqHigh = off.createBiquadFilter();
-  masterEqHigh.type = 'highshelf';
-  masterEqHigh.frequency.value = 7500;
-  masterEqHigh.gain.value = includeFx ? masterFx.eq.high : 0;
+  const masterEqChain = buildOfflineEqChain(off, masterFx.eq, includeFx);
 
   const limiter = off.createDynamicsCompressor();
   limiter.threshold.value = -2;
@@ -142,45 +160,34 @@ export async function renderAndDownloadWav(params: {
   const masterGain = off.createGain();
   masterGain.gain.value = mode === 'mix' ? masterFx.volume : 1;
 
-  dryBus.connect(masterEqLow);
+  dryBus.connect(masterEqChain.input);
   revInput.connect(revDamping);
   revDamping.connect(convolver);
   convolver.connect(revWet);
-  revWet.connect(masterEqLow);
+  revWet.connect(masterEqChain.input);
 
-  masterEqLow.connect(masterEqMid);
-  masterEqMid.connect(masterEqHigh);
-  masterEqHigh.connect(limiter);
+  masterEqChain.output.connect(limiter);
   limiter.connect(masterGain);
   masterGain.connect(off.destination);
 
   const stemsToRender: StemId[] = mode === 'mix' ? STEM_ORDER : [mode];
   const anySolo = STEM_ORDER.some((id) => stemControls[id].solo);
+  const detuneCents = useVarispeed
+    ? masterFx.pitchSemitones * 100 + masterFx.pitchCents
+    : 0;
 
   for (const id of stemsToRender) {
     const ctrl = stemControls[id];
-    const audible = mode !== 'mix' ? true : anySolo ? ctrl.solo && !ctrl.muted : !ctrl.muted;
+    const audible =
+      mode !== 'mix' ? true : anySolo ? ctrl.solo && !ctrl.muted : !ctrl.muted;
     if (!audible || ctrl.volume <= 0.001) continue;
 
     const src = off.createBufferSource();
     src.buffer = track.stems[id];
     src.playbackRate.value = rate;
+    src.detune.value = detuneCents;
 
-    const eqL = off.createBiquadFilter();
-    eqL.type = 'lowshelf';
-    eqL.frequency.value = 120;
-    eqL.gain.value = includeFx ? ctrl.eq.low : 0;
-
-    const eqM = off.createBiquadFilter();
-    eqM.type = 'peaking';
-    eqM.frequency.value = 1200;
-    eqM.Q.value = 1.1;
-    eqM.gain.value = includeFx ? ctrl.eq.mid : 0;
-
-    const eqH = off.createBiquadFilter();
-    eqH.type = 'highshelf';
-    eqH.frequency.value = 7500;
-    eqH.gain.value = includeFx ? ctrl.eq.high : 0;
+    const stemEqChain = buildOfflineEqChain(off, ctrl.eq, includeFx);
 
     const pan = off.createStereoPanner();
     pan.pan.value = includeFx ? ctrl.pan : 0;
@@ -191,10 +198,8 @@ export async function renderAndDownloadWav(params: {
     const revSend = off.createGain();
     revSend.gain.value = includeFx ? ctrl.reverbSend : 0;
 
-    src.connect(eqL);
-    eqL.connect(eqM);
-    eqM.connect(eqH);
-    eqH.connect(pan);
+    src.connect(stemEqChain.input);
+    stemEqChain.output.connect(pan);
     pan.connect(gain);
 
     gain.connect(dryBus);
@@ -204,7 +209,11 @@ export async function renderAndDownloadWav(params: {
     src.start(0);
   }
 
-  const rendered = await off.startRendering();
+  let rendered = await off.startRendering();
+  if (hasPitchShift && masterFx.pitchPreserveTempo) {
+    rendered = pitchShiftAudioBufferFallback(rendered, pitchRatio);
+  }
+
   const blob = encodeAudioBufferToWav(rendered);
   const suffix = mode === 'mix' ? 'mix_completo' : `${mode}_fx`;
   triggerBlobDownload(blob, `${baseSlug}_${suffix}.wav`);

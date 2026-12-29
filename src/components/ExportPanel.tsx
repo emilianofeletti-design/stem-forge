@@ -43,7 +43,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
             onChange={(e) => onToggleIncludeFx(e.target.checked)}
             className="h-4 w-4 rounded border-white/20 bg-[#0D0F12] accent-[#E85D2A]"
           />
-          Includi EQ, Pan, Riverbero e velocità attivi
+          Includi EQ, Pitch, Pan, Riverbero e velocità attivi
         </label>
       </div>
 

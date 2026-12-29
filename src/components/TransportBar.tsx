@@ -16,6 +16,7 @@ interface TransportBarProps {
   masterVolume: number;
   masterLevel: number;
   playbackRate: number;
+  pitchSemitones: number;
   loopEnabled: boolean;
   activePresetId: string | null;
   onTogglePlay: () => void;
@@ -24,6 +25,7 @@ interface TransportBarProps {
   onToggleLoop: () => void;
   onMasterVolumeChange: (val: number) => void;
   onPlaybackRateChange: (rate: number) => void;
+  onPitchSemitonesChange: (semitones: number) => void;
   onApplyPreset: (preset: MixPreset) => void;
 }
 
@@ -44,6 +46,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   masterVolume,
   masterLevel,
   playbackRate,
+  pitchSemitones,
   loopEnabled,
   activePresetId,
   onTogglePlay,
@@ -52,6 +55,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   onToggleLoop,
   onMasterVolumeChange,
   onPlaybackRateChange,
+  onPitchSemitonesChange,
   onApplyPreset,
 }) => {
   return (
@@ -119,8 +123,45 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           </div>
         </div>
 
-        {/* Speed + Master Volume + Meter */}
-        <div className="flex flex-wrap items-center gap-4">
+        {/* Speed + Quick Pitch Transpose + Master Volume */}
+        <div className="flex flex-wrap items-center gap-3.5">
+          {/* Quick Key / Pitch Stepper */}
+          <div
+            className="flex items-center gap-1 rounded-lg bg-[#0D0F12] p-1"
+            aria-label="Spostamento tonalità in semitoni"
+          >
+            <button
+              type="button"
+              onClick={() => onPitchSemitonesChange(Math.max(-12, pitchSemitones - 1))}
+              disabled={pitchSemitones <= -12}
+              title="Abbassa di 1 semitono"
+              className="flex h-7 w-7 items-center justify-center rounded-md font-mono text-xs text-[#CBD5E1] transition-colors hover:bg-[#232832] hover:text-white disabled:opacity-35"
+            >
+              −
+            </button>
+            <button
+              type="button"
+              onClick={() => onPitchSemitonesChange(0)}
+              title="Tonalità (clicca per azzerare a 0 semitoni)"
+              className={`min-w-[54px] rounded-md px-1.5 py-1 text-center font-mono text-[11px] tabular-nums transition-colors whitespace-nowrap shrink-0 ${
+                pitchSemitones !== 0
+                  ? 'bg-[#E85D2A]/20 text-[#F6A586]'
+                  : 'text-[#94A3B8] hover:text-white'
+              }`}
+            >
+              {pitchSemitones > 0 ? `+${pitchSemitones}` : pitchSemitones} st
+            </button>
+            <button
+              type="button"
+              onClick={() => onPitchSemitonesChange(Math.min(12, pitchSemitones + 1))}
+              disabled={pitchSemitones >= 12}
+              title="Alza di 1 semitono"
+              className="flex h-7 w-7 items-center justify-center rounded-md font-mono text-xs text-[#CBD5E1] transition-colors hover:bg-[#232832] hover:text-white disabled:opacity-35"
+            >
+              +
+            </button>
+          </div>
+
           <div className="flex items-center gap-1 rounded-lg bg-[#0D0F12] p-1">
             {SPEED_OPTIONS.map((spd) => (
               <button

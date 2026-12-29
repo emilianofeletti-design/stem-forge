@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  INITIAL_MASTER_FX,
-  INITIAL_STEM_CONTROLS,
+  EQ_PRESETS,
   STEM_ORDER,
+  createDefaultEq,
+  createInitialMasterFx,
+  createInitialStemControls,
+  type EQBand,
   type MasterEffectsState,
   type MixPreset,
   type SeparatedTrack,
   type SeparationProgress,
   type StemControlState,
-  type StemEQ,
   type StemId,
 } from './types/audio';
 import { StemAudioEngine } from './audio/audioEngine';
@@ -40,9 +42,11 @@ export default function App() {
 
   const [track, setTrack] = useState<SeparatedTrack | null>(null);
   const [stemControls, setStemControls] = useState<Record<StemId, StemControlState>>(
-    INITIAL_STEM_CONTROLS
+    () => createInitialStemControls()
   );
-  const [masterFx, setMasterFx] = useState<MasterEffectsState>(INITIAL_MASTER_FX);
+  const [masterFx, setMasterFx] = useState<MasterEffectsState>(() =>
+    createInitialMasterFx()
+  );
   const [selectedFxTarget, setSelectedFxTarget] = useState<'master' | StemId>('master');
   const [activePresetId, setActivePresetId] = useState<string | null>('original');
 
@@ -175,13 +179,15 @@ export default function App() {
           signal: controller.signal,
         });
 
+        const freshStems = createInitialStemControls();
+        const freshMaster = createInitialMasterFx();
         engine.loadTrack(separated);
-        engine.applyStemControls(INITIAL_STEM_CONTROLS);
-        engine.applyMasterFx(INITIAL_MASTER_FX);
+        engine.applyStemControls(freshStems);
+        engine.applyMasterFx(freshMaster);
 
         setTrack(separated);
-        setStemControls(INITIAL_STEM_CONTROLS);
-        setMasterFx(INITIAL_MASTER_FX);
+        setStemControls(freshStems);
+        setMasterFx(freshMaster);
         setActivePresetId('original');
         setCurrentTime(0);
         setLoopEnabled(false);
@@ -299,12 +305,59 @@ export default function App() {
     }));
   };
 
-  const handleUpdateStemEq = (id: StemId, eqPatch: Partial<StemEQ>) => {
+  const handleUpdateEqBand = (
+    target: 'master' | StemId,
+    bandId: number,
+    patch: Partial<EQBand>
+  ) => {
     setActivePresetId(null);
-    setStemControls((prev) => ({
-      ...prev,
-      [id]: { ...prev[id], eq: { ...prev[id].eq, ...eqPatch } },
-    }));
+    if (target === 'master') {
+      setMasterFx((prev) => ({
+        ...prev,
+        eq: {
+          ...prev.eq,
+          bands: prev.eq.bands.map((b) => (b.id === bandId ? { ...b, ...patch } : b)),
+        },
+      }));
+    } else {
+      setStemControls((prev) => ({
+        ...prev,
+        [target]: {
+          ...prev[target],
+          eq: {
+            ...prev[target].eq,
+            bands: prev[target].eq.bands.map((b) =>
+              b.id === bandId ? { ...b, ...patch } : b
+            ),
+          },
+        },
+      }));
+    }
+  };
+
+  const handleToggleGlobalEq = (target: 'master' | StemId, enabled: boolean) => {
+    setActivePresetId(null);
+    if (target === 'master') {
+      setMasterFx((prev) => ({ ...prev, eq: { ...prev.eq, enabled } }));
+    } else {
+      setStemControls((prev) => ({
+        ...prev,
+        [target]: { ...prev[target], eq: { ...prev[target].eq, enabled } },
+      }));
+    }
+  };
+
+  const handleApplyEqPreset = (target: 'master' | StemId, bands: EQBand[]) => {
+    setActivePresetId(null);
+    const cloned = bands.map((b) => ({ ...b }));
+    if (target === 'master') {
+      setMasterFx((prev) => ({ ...prev, eq: { enabled: true, bands: cloned } }));
+    } else {
+      setStemControls((prev) => ({
+        ...prev,
+        [target]: { ...prev[target], eq: { enabled: true, bands: cloned } },
+      }));
+    }
   };
 
   const handleUpdateStemPan = (id: StemId, pan: number) => {
@@ -322,14 +375,6 @@ export default function App() {
     }));
   };
 
-  const handleUpdateMasterEq = (eqPatch: Partial<StemEQ>) => {
-    setActivePresetId(null);
-    setMasterFx((prev) => ({
-      ...prev,
-      eq: { ...prev.eq, ...eqPatch },
-    }));
-  };
-
   const handleUpdateReverb = (patch: Partial<MasterEffectsState['reverb']>) => {
     setActivePresetId(null);
     setMasterFx((prev) => ({
@@ -339,10 +384,14 @@ export default function App() {
   };
 
   const handleResetCurrentEq = () => {
+    const fresh = createDefaultEq();
     if (selectedFxTarget === 'master') {
-      handleUpdateMasterEq({ low: 0, mid: 0, high: 0 });
+      setMasterFx((prev) => ({ ...prev, eq: fresh }));
     } else {
-      handleUpdateStemEq(selectedFxTarget, { low: 0, mid: 0, high: 0 });
+      setStemControls((prev) => ({
+        ...prev,
+        [selectedFxTarget]: { ...prev[selectedFxTarget], eq: fresh },
+      }));
     }
   };
 
@@ -362,9 +411,16 @@ export default function App() {
       }
       return next;
     });
+
+    const eqPreset =
+      EQ_PRESETS.find((p) => p.id === preset.masterEqPresetId) ?? EQ_PRESETS[0];
+
     setMasterFx((prev) => ({
       ...prev,
-      eq: { ...preset.masterEq },
+      eq: {
+        enabled: true,
+        bands: eqPreset.bands.map((b) => ({ ...b })),
+      },
       reverb: { ...prev.reverb, ...preset.reverb },
     }));
   };
@@ -506,6 +562,7 @@ export default function App() {
               masterVolume={masterFx.volume}
               masterLevel={masterLevel}
               playbackRate={masterFx.playbackRate}
+              pitchSemitones={masterFx.pitchSemitones}
               loopEnabled={loopEnabled}
               activePresetId={activePresetId}
               onTogglePlay={handleTogglePlay}
@@ -517,6 +574,9 @@ export default function App() {
               }
               onPlaybackRateChange={(rate) =>
                 setMasterFx((prev) => ({ ...prev, playbackRate: rate }))
+              }
+              onPitchSemitonesChange={(semitones) =>
+                setMasterFx((prev) => ({ ...prev, pitchSemitones: semitones }))
               }
               onApplyPreset={handleApplyPreset}
             />
@@ -634,7 +694,7 @@ export default function App() {
           </section>
         )}
 
-        {/* Customizable Audio Effects Rack (EQ + Reverb + Spectrum) */}
+        {/* Customizable Audio Effects Rack (Pro 6-Band Parametric EQ + Pitch + Reverb) */}
         <EffectsRack
           selectedTarget={selectedFxTarget}
           onSelectTarget={setSelectedFxTarget}
@@ -642,12 +702,16 @@ export default function App() {
           masterFx={masterFx}
           engine={engine}
           isPlaying={isPlaying}
-          onUpdateStemEq={handleUpdateStemEq}
+          onUpdateBand={handleUpdateEqBand}
+          onToggleGlobalEq={handleToggleGlobalEq}
+          onApplyEqPreset={handleApplyEqPreset}
+          onResetCurrentEq={handleResetCurrentEq}
           onUpdateStemPan={handleUpdateStemPan}
           onUpdateStemReverbSend={handleUpdateStemReverbSend}
-          onUpdateMasterEq={handleUpdateMasterEq}
           onUpdateReverb={handleUpdateReverb}
-          onResetCurrentEq={handleResetCurrentEq}
+          onUpdatePitch={(patch) =>
+            setMasterFx((prev) => ({ ...prev, ...patch }))
+          }
         />
 
         {/* Single-Stem & Full Mix WAV Exporter */}

@@ -1,6 +1,6 @@
 import React from 'react';
 import { Download, Loader2, SlidersHorizontal, Volume2, VolumeX } from 'lucide-react';
-import type { StemControlState, StemId } from '../types/audio';
+import { isEqModified, type StemControlState, type StemId } from '../types/audio';
 import { WaveformCanvas } from './WaveformCanvas';
 
 interface StemTrackRowProps {
@@ -45,11 +45,7 @@ export const StemTrackRow: React.FC<StemTrackRowProps> = ({
   onSeek,
 }) => {
   const isAudible = anySolo ? stem.solo && !stem.muted : !stem.muted;
-  const hasCustomFx =
-    stem.eq.low !== 0 ||
-    stem.eq.mid !== 0 ||
-    stem.eq.high !== 0 ||
-    Math.abs(stem.pan) > 0.02;
+  const hasCustomFx = isEqModified(stem.eq) || Math.abs(stem.pan) > 0.02;
 
   return (
     <div
