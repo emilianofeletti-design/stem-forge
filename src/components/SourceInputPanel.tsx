@@ -655,34 +655,34 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
               <button
                 type="button"
                 role="radio"
-                aria-checked={separationEngine === 'cascade'}
+                aria-checked={separationEngine === 'cascade-fast'}
                 disabled={isBusy}
-                onClick={() => onChangeSeparationEngine('cascade')}
-                title="Pipeline a 2 stadi MVSEP/UVR: Stadio 1 separa Voce e Strumentale con UVR MDX-Net, Stadio 2 separa gli strumenti con BS-RoFormer-SW sullo strumentale senza voce"
+                onClick={() => onChangeSeparationEngine('cascade-fast')}
+                title="Consigliato: Stadio 1 UVR MDX-Net (59 MB) → Stadio 2 HTDemucs sulla base senza voce (4-8× più veloce di RoFormer)"
                 className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
-                  separationEngine === 'cascade'
+                  separationEngine === 'cascade-fast'
                     ? 'bg-[#E85D2A]/25 text-[#FBD3C2] ring-1 ring-[#E85D2A]/60'
                     : 'text-[#94A3B8] hover:text-white'
                 }`}
               >
                 <Layers className="h-3.5 w-3.5" />
-                Cascata Pro
+                Cascata Veloce
               </button>
               <button
                 type="button"
                 role="radio"
-                aria-checked={separationEngine === 'roformer'}
+                aria-checked={separationEngine === 'cascade'}
                 disabled={isBusy}
-                onClick={() => onChangeSeparationEngine('roformer')}
-                title="Passata singola BS-RoFormer-SW 6-Stem"
+                onClick={() => onChangeSeparationEngine('cascade')}
+                title="Massima qualità per GPU dedicate: Stadio 1 UVR → Stadio 2 BS-RoFormer-SW (336 MB, più lento)"
                 className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
-                  separationEngine === 'roformer'
+                  separationEngine === 'cascade'
                     ? 'bg-[#10B981]/25 text-[#6EE7B7] ring-1 ring-[#10B981]/50'
                     : 'text-[#94A3B8] hover:text-white'
                 }`}
               >
                 <Sparkles className="h-3.5 w-3.5" />
-                BS-RoFormer
+                Cascata Max
               </button>
               <button
                 type="button"
@@ -690,7 +690,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                 aria-checked={separationEngine === 'htdemucs'}
                 disabled={isBusy}
                 onClick={() => onChangeSeparationEngine('htdemucs')}
-                title="Meta HTDemucs 6-Stem (rete neurale alternativa più leggera)"
+                title="Passata singola Meta HTDemucs 6-Stem (solo 1 modello, veloce)"
                 className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
                   separationEngine === 'htdemucs'
                     ? 'bg-[#38BDF8]/20 text-[#7DD3FC] ring-1 ring-[#38BDF8]/45'
@@ -714,18 +714,18 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                 }`}
               >
                 <Zap className="h-3.5 w-3.5" />
-                DSP
+                DSP (~2s)
               </button>
             </div>
           </div>
         </div>
 
-        {/* Stage 1 UVR MDX-Net profile selector when Cascata Pro is active */}
-        {separationEngine === 'cascade' && (
+        {/* Stage 1 UVR MDX-Net profile selector when either cascade engine is active */}
+        {(separationEngine === 'cascade-fast' || separationEngine === 'cascade') && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.05] pt-2">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[11px] font-medium text-[#CBD5E1] whitespace-nowrap shrink-0">
-                Stadio 1 (Voce/Strumentale):
+                Stadio 1 (Voce):
               </span>
               <div
                 role="radiogroup"
@@ -735,32 +735,17 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                 <button
                   type="button"
                   role="radio"
-                  aria-checked={stage1Profile === 'ensemble'}
+                  aria-checked={stage1Profile === 'metal'}
                   disabled={isBusy}
-                  onClick={() => onChangeStage1Profile('ensemble')}
-                  title="Media coerente in fase di UVR Voc_FT + Metal HQ5 (massima pulizia voce vs chitarre distorte)"
+                  onClick={() => onChangeStage1Profile('metal')}
+                  title="Veloce (59 MB): UVR MDX-Net Inst HQ5 FT Metal, ottimizzato per chitarre distorte rock/metal"
                   className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
-                    stage1Profile === 'ensemble'
+                    stage1Profile === 'metal'
                       ? 'bg-[#22262E] text-white ring-1 ring-[#E85D2A]/45'
                       : 'text-[#94A3B8] hover:text-white'
                   }`}
                 >
-                  Ensemble (Voc_FT + Metal)
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={stage1Profile === 'metal'}
-                  disabled={isBusy}
-                  onClick={() => onChangeStage1Profile('metal')}
-                  title="UVR MDX-Net Inst HQ5 FT Metal (59 MB, addestrato per chitarre distorte rock/metal)"
-                  className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
-                    stage1Profile === 'metal'
-                      ? 'bg-[#22262E] text-white ring-1 ring-white/25'
-                      : 'text-[#94A3B8] hover:text-white'
-                  }`}
-                >
-                  Rock / Metal (HQ5)
+                  Rock / Metal (59 MB)
                 </button>
                 <button
                   type="button"
@@ -768,19 +753,34 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                   aria-checked={stage1Profile === 'balanced'}
                   disabled={isBusy}
                   onClick={() => onChangeStage1Profile('balanced')}
-                  title="UVR MDX-Net Voc_FT (66 MB, isolamento voce classico MIT)"
+                  title="Veloce (66 MB): UVR MDX-Net Voc_FT classico MIT"
                   className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
                     stage1Profile === 'balanced'
                       ? 'bg-[#22262E] text-white ring-1 ring-white/25'
                       : 'text-[#94A3B8] hover:text-white'
                   }`}
                 >
-                  Standard (Voc_FT)
+                  Voce (66 MB)
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={stage1Profile === 'ensemble'}
+                  disabled={isBusy}
+                  onClick={() => onChangeStage1Profile('ensemble')}
+                  title="2× più lento: esegue sia Voc_FT che Metal HQ5 e li media"
+                  className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                    stage1Profile === 'ensemble'
+                      ? 'bg-[#22262E] text-white ring-1 ring-white/25'
+                      : 'text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  Ensemble (2× lento)
                 </button>
               </div>
             </div>
             <span className="text-[11px] text-[#7E8898]">
-              1° Voce isolata · 2° Strumenti estratti dalla base senza voce
+              1° Voce isolata · 2° {separationEngine === 'cascade-fast' ? 'HTDemucs veloce' : 'BS-RoFormer'} (scaricato in background)
             </span>
           </div>
         )}
@@ -788,10 +788,10 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.05] pt-2 text-[11px] text-[#8A94A3]">
           <span>
             {activeModeCfg.description}
-            {separationMode === '4-stems' && ' · predefinito (puoi riseparare in 6/8/10 stem dopo)'}
+            {separationMode === '4-stems' && ' · predefinito (risepara in 6/8/10 stem dopo)'}
           </span>
           <span>
-            {separationEngine === 'cascade'
+            {separationEngine === 'cascade-fast' || separationEngine === 'cascade'
               ? (() => {
                   const s1Ready =
                     stage1Profile === 'ensemble'
@@ -799,27 +799,33 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                       : stage1Profile === 'metal'
                         ? metalHq5Cached
                         : vocFtCached;
-                  const backendLbl = hasWebGpu ? 'WebGPU · Denoise attivo' : 'WASM';
-                  if (s1Ready && roformerCached) {
-                    return `Cascata Pro pronta in cache OPFS (${backendLbl})`;
+                  const s2Ready =
+                    separationEngine === 'cascade-fast' ? htdemucsCached : roformerCached;
+                  const backendLbl = hasWebGpu ? 'WebGPU' : 'WASM 1-thread';
+                  const name =
+                    separationEngine === 'cascade-fast' ? 'Cascata Veloce' : 'Cascata Max';
+                  if (s1Ready && s2Ready) {
+                    return `${name} pronto in cache OPFS (${backendLbl})`;
                   }
-                  const dlSize =
+                  const s1Mb =
                     stage1Profile === 'ensemble'
-                      ? '~120 MB Stadio 1 + ~336 MB Stadio 2'
+                      ? '120 MB'
                       : stage1Profile === 'metal'
-                        ? '~59 MB Stadio 1 + ~336 MB Stadio 2'
-                        : '~66 MB Stadio 1 + ~336 MB Stadio 2';
-                  return `Cascata Pro · ${dlSize} in cache OPFS (${backendLbl})`;
+                        ? '59 MB'
+                        : '66 MB';
+                  const s2Mb =
+                    separationEngine === 'cascade-fast'
+                      ? hasWebGpu
+                        ? '272 MB'
+                        : '136 MB'
+                      : '336 MB';
+                  return `${name} · ${s1Ready ? 'Stadio 1 già in cache' : s1Mb} + ${s2Ready ? 'Stadio 2 già in cache' : s2Mb} (${backendLbl})`;
                 })()
-              : separationEngine === 'roformer'
-                ? roformerCached
-                  ? `BS-RoFormer-SW 6-Stem pronto in cache OPFS locale (${hasWebGpu ? 'WebGPU' : 'WASM'})`
-                  : `BS-RoFormer-SW 6-Stem · ~336 MB in cache OPFS al 1° avvio (${hasWebGpu ? 'WebGPU' : 'WASM'})`
-                : separationEngine === 'htdemucs'
-                  ? htdemucsCached
-                    ? `HTDemucs 6-Stem pronto in cache OPFS locale (${hasWebGpu ? 'WebGPU' : 'WASM'})`
-                    : `HTDemucs 6-Stem · ${hasWebGpu ? 'WebGPU (~272 MB, salvato in cache OPFS al 1° avvio)' : 'WASM (~136 MB, salvato in cache OPFS al 1° avvio)'}`
-                  : 'Filtro spettrale immediato (~2s, nessun download)'}
+              : separationEngine === 'htdemucs'
+                ? htdemucsCached
+                  ? `HTDemucs pronto in cache OPFS (${hasWebGpu ? 'WebGPU' : 'WASM'})`
+                  : `HTDemucs · ${hasWebGpu ? '272 MB WebGPU' : '136 MB WASM'} in cache OPFS`
+                : 'Istantaneo (~2s, zero download, zero modelli AI)'}
           </span>
         </div>
       </div>

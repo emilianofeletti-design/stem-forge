@@ -117,10 +117,11 @@ async function getOrCreateMdxSession(
       } else if (p.phase === 'fetching') {
         const mbDone = (p.loadedBytes / (1024 * 1024)).toFixed(0);
         const mbTot = (p.totalBytes / (1024 * 1024)).toFixed(0);
+        const spd = p.speedMbps ? ` · ${p.speedMbps.toFixed(1)} MB/s` : '';
         const frac = Math.min(1, p.loadedBytes / Math.max(1, p.totalBytes));
         onProgress?.({
           stage: 'downloading',
-          label: `Stadio 1 · download ${cfg.title} (${mbDone}/${mbTot} MB${formatEta(p.etaSec)})...`,
+          label: `Stadio 1 · download ${cfg.title} (${mbDone}/${mbTot} MB${spd}${formatEta(p.etaSec)})...`,
           percent: Math.round(pStart + frac * (pEnd - pStart)),
         });
       }
@@ -176,7 +177,9 @@ async function runSingleMdxModel(
   progressRange: [number, number],
   stageLabelPrefix: string,
   onProgress?: (p: SeparationProgress) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  enableDenoise = false,
+  onModelDownloaded?: () => void
 ): Promise<{ outL: Float32Array; outR: Float32Array; backend: 'webgpu' | 'wasm' }> {
   const [dlStart, runEnd] = progressRange;
   const dlEnd = dlStart + (runEnd - dlStart) * 0.25;
@@ -189,6 +192,9 @@ async function runSingleMdxModel(
     onProgress,
     signal
   );
+
+  // Trigger Stage 2 background download while Stage 1 computes on GPU/CPU
+  onModelDownloaded?.();
 
   const stft = new MdxStftProcessor(cfg);
   const totalLen = mixL.length;
@@ -203,7 +209,8 @@ async function runSingleMdxModel(
   padMixL.set(mixL, trim);
   padMixR.set(mixR, trim);
 
-  const overlap = 0.25;
+  // 12% overlap cuts chunk count ~15% vs 25% while keeping smooth Hann transitions
+  const overlap = 0.12;
   const step = Math.floor((1 - overlap) * chunkSize);
   const numChunks = Math.max(1, Math.ceil(paddedLen / step));
 
@@ -226,9 +233,8 @@ async function runSingleMdxModel(
     hannFull[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / Math.max(1, chunkSize - 1)));
   }
 
-  // UVR denoise trick: (f(+x) - f(-x)) * 0.5 greatly reduces hiss & distortion bleed.
-  // Enabled automatically on WebGPU where inference is very fast.
-  const useDenoise = backend === 'webgpu';
+  // UVR denoise ((f(+x)-f(-x))/2) doubles runtime; opt-in only for max quality.
+  const useDenoise = enableDenoise;
   const inputName = session.inputNames[0] || 'input';
   const outputName = session.outputNames[0] || 'output';
   const yieldToUI = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -345,7 +351,8 @@ export async function runStage1VocalSeparation(
   webgpuAvailable: boolean,
   progressRange: [number, number],
   onProgress?: (p: SeparationProgress) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onModelDownloaded?: () => void
 ): Promise<Stage1SeparationResult> {
   const cachedByProfile = stage1TrackCache.get(stereo44);
   if (cachedByProfile?.[profile]) {
@@ -378,7 +385,9 @@ export async function runStage1VocalSeparation(
       progressRange,
       'Stadio 1 (UVR Voc_FT)',
       onProgress,
-      signal
+      signal,
+      false,
+      onModelDownloaded
     );
     backend = res.backend;
     vocL.set(res.outL);
@@ -397,7 +406,9 @@ export async function runStage1VocalSeparation(
       progressRange,
       'Stadio 1 (UVR Metal HQ5)',
       onProgress,
-      signal
+      signal,
+      false,
+      onModelDownloaded
     );
     backend = res.backend;
     instL.set(res.outL);
@@ -418,7 +429,8 @@ export async function runStage1VocalSeparation(
       [progressRange[0], mid],
       'Stadio 1A Ensemble (UVR Voc_FT)',
       onProgress,
-      signal
+      signal,
+      false
     );
     const resMetal = await runSingleMdxModel(
       ort,
@@ -429,7 +441,9 @@ export async function runStage1VocalSeparation(
       [mid, progressRange[1]],
       'Stadio 1B Ensemble (UVR Metal HQ5)',
       onProgress,
-      signal
+      signal,
+      false,
+      onModelDownloaded
     );
     backend = resVoc.backend === 'webgpu' && resMetal.backend === 'webgpu' ? 'webgpu' : 'wasm';
 

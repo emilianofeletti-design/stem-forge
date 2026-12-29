@@ -24,7 +24,7 @@ import {
   type SeparateOptions,
 } from './stemSeparator';
 
-export type NeuralModelId = 'cascade' | 'roformer' | 'htdemucs';
+export type NeuralModelId = 'cascade-fast' | 'cascade' | 'htdemucs';
 
 // Open-source MIT browser-ready ONNX models on Hugging Face (CORS-enabled)
 const ROFORMER_URL =
@@ -71,8 +71,10 @@ const roformerTrackCache = new WeakMap<AudioBuffer, NeuralSixStems>();
 const htdemucsTrackCache = new WeakMap<AudioBuffer, NeuralSixStems>();
 const cascadeTrackCache = new WeakMap<
   AudioBuffer,
-  Partial<Record<Stage1Profile, NeuralSixStems>>
+  Map<string, NeuralSixStems>
 >();
+// In-flight model byte fetches so Stage 2 downloads while Stage 1 runs inference
+const inflightModelPrefetch = new Map<string, Promise<Uint8Array>>();
 
 async function loadOrt(): Promise<OrtModule> {
   if (!ortModulePromise) {
@@ -144,7 +146,7 @@ function formatEta(etaSec?: number): string {
 }
 
 async function getOrCreateModelSession(
-  modelId: NeuralModelId,
+  modelId: 'roformer' | 'htdemucs',
   onProgress?: (p: SeparationProgress) => void,
   signal?: AbortSignal
 ): Promise<{
@@ -185,30 +187,44 @@ async function getOrCreateModelSession(
     return { ort, session: hit.session, backend: hit.backend };
   }
 
-  const bytes = await loadOrFetchModelBytes({
-    url: spec.url,
-    cacheKey: spec.cacheKey,
-    expectedBytes: spec.expectedBytes,
-    signal,
-    onProgress: (p) => {
-      if (p.phase === 'cache-hit') {
-        onProgress?.({
-          stage: 'downloading',
-          label: `Caricamento ${spec.title} dalla cache OPFS locale...`,
-          percent: 16,
-        });
-      } else if (p.phase === 'fetching') {
-        const mbDone = (p.loadedBytes / (1024 * 1024)).toFixed(0);
-        const mbTot = (p.totalBytes / (1024 * 1024)).toFixed(0);
-        const frac = Math.min(1, p.loadedBytes / Math.max(1, p.totalBytes));
-        onProgress?.({
-          stage: 'downloading',
-          label: `Download ${spec.title} (${mbDone} / ${mbTot} MB${formatEta(p.etaSec)} · salvato in cache)...`,
-          percent: Math.round(4 + frac * 18),
-        });
-      }
-    },
-  });
+  // Reuse background prefetched download if Stage 1 already triggered it
+  let bytes: Uint8Array;
+  const prefetched = inflightModelPrefetch.get(spec.cacheKey);
+  if (prefetched) {
+    onProgress?.({
+      stage: 'downloading',
+      label: `Finalizzazione download ${spec.title} (già avviato in background)...`,
+      percent: 45,
+    });
+    bytes = await prefetched;
+    inflightModelPrefetch.delete(spec.cacheKey);
+  } else {
+    bytes = await loadOrFetchModelBytes({
+      url: spec.url,
+      cacheKey: spec.cacheKey,
+      expectedBytes: spec.expectedBytes,
+      signal,
+      onProgress: (p) => {
+        if (p.phase === 'cache-hit') {
+          onProgress?.({
+            stage: 'downloading',
+            label: `Caricamento ${spec.title} dalla cache OPFS locale...`,
+            percent: 16,
+          });
+        } else if (p.phase === 'fetching') {
+          const mbDone = (p.loadedBytes / (1024 * 1024)).toFixed(0);
+          const mbTot = (p.totalBytes / (1024 * 1024)).toFixed(0);
+          const spd = p.speedMbps ? ` · ${p.speedMbps.toFixed(1)} MB/s` : '';
+          const frac = Math.min(1, p.loadedBytes / Math.max(1, p.totalBytes));
+          onProgress?.({
+            stage: 'downloading',
+            label: `Download ${spec.title} (${mbDone}/${mbTot} MB${spd}${formatEta(p.etaSec)} · in cache OPFS)...`,
+            percent: Math.round(4 + frac * 18),
+          });
+        }
+      },
+    });
+  }
 
   if (signal?.aborted) {
     throw new DOMException('Separazione annullata', 'AbortError');
@@ -464,6 +480,27 @@ async function runRoformerInference(
   return result;
 }
 
+function startStage2Prefetch(stage2Model: 'htdemucs' | 'roformer', webgpuAvailable: boolean): void {
+  const spec =
+    stage2Model === 'roformer'
+      ? { url: ROFORMER_URL, cacheKey: ROFORMER_CACHE_KEY, expectedBytes: ROFORMER_BYTES }
+      : webgpuAvailable
+        ? { url: HTDEMUCS_WEBGPU_URL, cacheKey: HTDEMUCS_WEBGPU_KEY, expectedBytes: HTDEMUCS_WEBGPU_BYTES }
+        : { url: HTDEMUCS_WASM_URL, cacheKey: HTDEMUCS_WASM_KEY, expectedBytes: HTDEMUCS_WASM_BYTES };
+
+  if (sessionPool.has(spec.cacheKey) || inflightModelPrefetch.has(spec.cacheKey)) return;
+
+  const p = loadOrFetchModelBytes({
+    url: spec.url,
+    cacheKey: spec.cacheKey,
+    expectedBytes: spec.expectedBytes,
+  }).catch((err) => {
+    inflightModelPrefetch.delete(spec.cacheKey);
+    throw err;
+  });
+  inflightModelPrefetch.set(spec.cacheKey, p);
+}
+
 /**
  * Meta HTDemucs 6-Stem inference (7.8s segments, 25% trapezoid overlap-add,
  * stems: drums, bass, other, vocals, guitar, piano).
@@ -472,7 +509,9 @@ async function runHtdemucsInference(
   sourceBuffer: AudioBuffer,
   audioCtx: BaseAudioContext,
   onProgress?: (p: SeparationProgress) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  progressRange: [number, number] = [28, 86],
+  labelPrefix = 'HTDemucs 6-Stem'
 ): Promise<NeuralSixStems> {
   const cached = htdemucsTrackCache.get(sourceBuffer);
   if (cached) {
@@ -540,10 +579,12 @@ async function runHtdemucsInference(
     chunkInput.set(inL.subarray(start, end), 0);
     chunkInput.set(inR.subarray(start, end), SEGMENT_SAMPLES);
 
-    const pct = Math.round(28 + (i / nChunks) * 58);
+    const pct = Math.round(
+      progressRange[0] + (i / nChunks) * (progressRange[1] - progressRange[0])
+    );
     onProgress?.({
       stage: 'separating',
-      label: `HTDemucs 6-Stem · blocco ${i + 1}/${nChunks} (${backend === 'webgpu' ? 'WebGPU' : 'WASM'})...`,
+      label: `${labelPrefix} · blocco ${i + 1}/${nChunks} (${backend === 'webgpu' ? 'WebGPU' : 'WASM'})...`,
       percent: pct,
     });
     await yieldToUI();
@@ -675,27 +716,30 @@ function reabsorbResidualVocals(
 
 /**
  * MVSEP/UVR5-style Two-Stage Cascaded Pipeline:
- *   Stage 1: Dedicated UVR MDX-Net Vocal/Instrumental isolation (Voc_FT, Metal HQ5, or Ensemble)
+ *   Stage 1: Dedicated UVR MDX-Net Vocal/Instrumental isolation (Metal HQ5, Voc_FT, or Ensemble)
  *            producing exact phase-coherent `instrumental = mix - vocals`.
- *   Stage 2: BS-RoFormer-SW 6-Stem runs EXCLUSIVELY on the vocal-free `instrumental`,
- *            so vocals can never bleed into guitar, piano, drums, bass, or other.
+ *            While Stage 1 runs inference, Stage 2 weights are downloaded in the background.
+ *   Stage 2: HTDemucs 6-Stem ('cascade-fast', 5-8x faster) OR BS-RoFormer-SW 6-Stem ('cascade', max purity)
+ *            runs EXCLUSIVELY on the vocal-free `instrumental`.
  *            Residual "vocal" energy detected on Stage 2 is cleanly reabsorbed into guitar/other.
  */
 async function runCascadeInference(
   sourceBuffer: AudioBuffer,
   audioCtx: BaseAudioContext,
   stage1Profile: Stage1Profile,
+  stage2Model: 'htdemucs' | 'roformer',
   onProgress?: (p: SeparationProgress) => void,
   signal?: AbortSignal
 ): Promise<NeuralSixStems> {
-  const cachedByProfile = cascadeTrackCache.get(sourceBuffer);
-  if (cachedByProfile?.[stage1Profile]) {
+  const cacheKey = `${stage2Model}:${stage1Profile}`;
+  const cachedMap = cascadeTrackCache.get(sourceBuffer);
+  if (cachedMap?.has(cacheKey)) {
     onProgress?.({
       stage: 'separating',
-      label: 'Riutilizzo stem Cascata Pro dalla memoria...',
+      label: 'Riutilizzo stem dalla memoria...',
       percent: 86,
     });
-    return cachedByProfile[stage1Profile]!;
+    return cachedMap.get(cacheKey)!;
   }
 
   const [ort, webgpuAvailable, stereo44] = await Promise.all([
@@ -708,7 +752,7 @@ async function runCascadeInference(
     throw new DOMException('Separazione annullata', 'AbortError');
   }
 
-  // Stage 1: Dedicated vocal/instrumental isolation
+  // Stage 1: Dedicated vocal/instrumental isolation + background prefetch of Stage 2
   const stage1 = await runStage1VocalSeparation(
     ort,
     stereo44,
@@ -717,24 +761,37 @@ async function runCascadeInference(
     webgpuAvailable,
     [4, 42],
     onProgress,
-    signal
+    signal,
+    () => startStage2Prefetch(stage2Model, webgpuAvailable)
   );
 
-  // Stage 2: BS-RoFormer-SW 6-Stem on the vocal-free instrumental!
+  // Stage 2: Separate instruments on the vocal-free instrumental!
+  const stage2Title =
+    stage2Model === 'roformer' ? 'BS-RoFormer-SW 6-Stem' : 'HTDemucs 6-Stem';
   onProgress?.({
     stage: 'analyzing',
-    label: 'Stadio 2 · avvio BS-RoFormer-SW 6-Stem sullo strumentale senza voce...',
+    label: `Stadio 2 · avvio ${stage2Title} sullo strumentale senza voce...`,
     percent: 44,
   });
 
-  const stage2 = await runRoformerInference(
-    stage1.instrumental,
-    audioCtx,
-    onProgress,
-    signal,
-    [46, 87],
-    'Stadio 2 (BS-RoFormer su strumentale)'
-  );
+  const stage2 =
+    stage2Model === 'roformer'
+      ? await runRoformerInference(
+          stage1.instrumental,
+          audioCtx,
+          onProgress,
+          signal,
+          [46, 87],
+          'Stadio 2 (BS-RoFormer su strumentale)'
+        )
+      : await runHtdemucsInference(
+          stage1.instrumental,
+          audioCtx,
+          onProgress,
+          signal,
+          [46, 87],
+          'Stadio 2 (HTDemucs su strumentale)'
+        );
 
   // Energy-conserving reabsorption of Stage 2 false-positive vocal harmonics into guitar/other
   const { guitar, other } = reabsorbResidualVocals(
@@ -757,16 +814,19 @@ async function runCascadeInference(
     },
   };
 
-  const entry = cascadeTrackCache.get(sourceBuffer) ?? {};
-  entry[stage1Profile] = result;
-  cascadeTrackCache.set(sourceBuffer, entry);
+  let map = cascadeTrackCache.get(sourceBuffer);
+  if (!map) {
+    map = new Map();
+    cascadeTrackCache.set(sourceBuffer, map);
+  }
+  map.set(cacheKey, result);
   return result;
 }
 
 /**
  * Unified Neural Stem Separator supporting:
- *   - 'cascade' (default): Stage 1 UVR MDX-Net Vocals/Inst -> Stage 2 BS-RoFormer-SW on Instrumental
- *   - 'roformer': Single-pass BS-RoFormer-SW 6-Stem
+ *   - 'cascade-fast' (default): Stage 1 UVR MDX-Net -> Stage 2 HTDemucs 6-Stem (4-8x faster)
+ *   - 'cascade': Stage 1 UVR MDX-Net -> Stage 2 BS-RoFormer-SW 6-Stem (max studio quality)
  *   - 'htdemucs': Single-pass Meta HTDemucs 6-Stem
  * With hybrid 8-stem Drum Kit and 10-stem 3-Guitar spatial sub-splitters on the isolated stems.
  */
@@ -776,14 +836,28 @@ export async function separateAudioBufferNeural(
   modelId: NeuralModelId,
   options: SeparateOptions & { stage1Profile?: Stage1Profile }
 ): Promise<SeparatedTrack> {
-  const { onProgress, signal, mode, stage1Profile = 'ensemble' } = options;
+  const { onProgress, signal, mode, stage1Profile = 'metal' } = options;
   const activeStems = SEPARATION_MODE_CONFIG[mode].stems;
 
   const neural =
-    modelId === 'cascade'
-      ? await runCascadeInference(sourceBuffer, audioCtx, stage1Profile, onProgress, signal)
-      : modelId === 'roformer'
-        ? await runRoformerInference(sourceBuffer, audioCtx, onProgress, signal)
+    modelId === 'cascade-fast'
+      ? await runCascadeInference(
+          sourceBuffer,
+          audioCtx,
+          stage1Profile,
+          'htdemucs',
+          onProgress,
+          signal
+        )
+      : modelId === 'cascade'
+        ? await runCascadeInference(
+            sourceBuffer,
+            audioCtx,
+            stage1Profile,
+            'roformer',
+            onProgress,
+            signal
+          )
         : await runHtdemucsInference(sourceBuffer, audioCtx, onProgress, signal);
 
   const outBuffers: Partial<Record<StemId, AudioBuffer>> = {};

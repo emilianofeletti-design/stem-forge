@@ -6,11 +6,13 @@
  */
 
 const OPFS_DIR_NAME = 'stemforge-onnx-models-v1';
+const OPFS_FLUSH_BYTES = 4 * 1024 * 1024; // 4 MB coalesced writes prevent OPFS IPC throttling
 
 export interface ModelDownloadProgress {
   phase: 'cache-hit' | 'fetching' | 'ready';
   loadedBytes: number;
   totalBytes: number;
+  speedMbps?: number;
   etaSec?: number;
 }
 
@@ -128,6 +130,26 @@ export async function loadOrFetchModelBytes(options: {
       let loaded = 0;
       const t0 = performance.now();
       let lastReport = 0;
+      // Coalesce small network chunks into 4 MB batches before writing to OPFS disk
+      let pending: Uint8Array[] = [];
+      let pendingBytes = 0;
+
+      const flushPending = async () => {
+        if (pendingBytes === 0) return;
+        if (pending.length === 1) {
+          await writable!.write(pending[0] as unknown as BufferSource);
+        } else {
+          const merged = new Uint8Array(pendingBytes);
+          let off = 0;
+          for (const part of pending) {
+            merged.set(part, off);
+            off += part.byteLength;
+          }
+          await writable!.write(merged as unknown as BufferSource);
+        }
+        pending = [];
+        pendingBytes = 0;
+      };
 
       try {
         while (true) {
@@ -138,12 +160,17 @@ export async function loadOrFetchModelBytes(options: {
             throw new DOMException('Separazione annullata', 'AbortError');
           }
           if (value) {
-            await writable.write(value);
+            pending.push(value);
+            pendingBytes += value.byteLength;
             loaded += value.byteLength;
+            if (pendingBytes >= OPFS_FLUSH_BYTES) {
+              await flushPending();
+            }
             const now = performance.now();
-            if (now - lastReport > 160) {
+            if (now - lastReport > 140) {
               lastReport = now;
-              const elapsed = (now - t0) / 1000;
+              const elapsed = Math.max(0.05, (now - t0) / 1000);
+              const speedMbps = loaded / (1024 * 1024) / elapsed;
               const etaSec =
                 totalBytes > loaded && loaded > 0
                   ? (elapsed * (totalBytes - loaded)) / loaded
@@ -152,11 +179,13 @@ export async function loadOrFetchModelBytes(options: {
                 phase: 'fetching',
                 loadedBytes: loaded,
                 totalBytes,
+                speedMbps,
                 etaSec,
               });
             }
           }
         }
+        await flushPending();
         await writable.close();
         writable = null;
       } catch (err) {
@@ -231,9 +260,10 @@ export async function loadOrFetchModelBytes(options: {
         chunks.push(value);
         loaded += value.byteLength;
         const now = performance.now();
-        if (now - lastReport > 160) {
+        if (now - lastReport > 140) {
           lastReport = now;
-          const elapsed = (now - t0) / 1000;
+          const elapsed = Math.max(0.05, (now - t0) / 1000);
+          const speedMbps = loaded / (1024 * 1024) / elapsed;
           const etaSec =
             totalBytes > loaded && loaded > 0
               ? (elapsed * (totalBytes - loaded)) / loaded
@@ -242,6 +272,7 @@ export async function loadOrFetchModelBytes(options: {
             phase: 'fetching',
             loadedBytes: loaded,
             totalBytes,
+            speedMbps,
             etaSec,
           });
         }

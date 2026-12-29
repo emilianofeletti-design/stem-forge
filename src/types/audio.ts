@@ -13,8 +13,8 @@ export type StemId =
   | 'other';
 
 export type SeparationMode = '4-stems' | '6-stems' | '8-stems' | '10-stems';
-export type SeparationEngine = 'cascade' | 'roformer' | 'htdemucs' | 'fast';
-export type Stage1Profile = 'balanced' | 'metal' | 'ensemble';
+export type SeparationEngine = 'cascade-fast' | 'cascade' | 'htdemucs' | 'fast';
+export type Stage1Profile = 'metal' | 'balanced' | 'ensemble';
 
 export const ALL_STEM_IDS: StemId[] = [
   'vocals',

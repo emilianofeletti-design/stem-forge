@@ -57,8 +57,8 @@ export default function App() {
   const cachedSourceRef = useRef<CachedAudioSource | null>(null);
 
   const [separationMode, setSeparationMode] = useState<SeparationMode>('4-stems');
-  const [separationEngine, setSeparationEngine] = useState<SeparationEngine>('cascade');
-  const [stage1Profile, setStage1Profile] = useState<Stage1Profile>('ensemble');
+  const [separationEngine, setSeparationEngine] = useState<SeparationEngine>('cascade-fast');
+  const [stage1Profile, setStage1Profile] = useState<Stage1Profile>('metal');
   const [track, setTrack] = useState<SeparatedTrack | null>(null);
   const [stemControls, setStemControls] = useState<Record<StemId, StemControlState>>(
     () => createInitialStemControls()
@@ -276,10 +276,15 @@ export default function App() {
       if (
         cachedSourceRef.current &&
         track &&
-        separationEngine === 'cascade' &&
+        (separationEngine === 'cascade-fast' || separationEngine === 'cascade') &&
         nextProfile !== stage1Profile
       ) {
-        void runSeparation(cachedSourceRef.current, separationMode, 'cascade', nextProfile);
+        void runSeparation(
+          cachedSourceRef.current,
+          separationMode,
+          separationEngine,
+          nextProfile
+        );
       }
     },
     [track, separationEngine, separationMode, stage1Profile, runSeparation]
@@ -744,19 +749,19 @@ export default function App() {
                   <span aria-hidden="true">·</span>
                   <span
                     className={`font-mono ${
-                      track.engineUsed === 'cascade'
+                      track.engineUsed === 'cascade-fast'
                         ? 'text-[#FBD3C2]'
-                        : track.engineUsed === 'roformer'
+                        : track.engineUsed === 'cascade'
                           ? 'text-[#6EE7B7]'
                           : track.engineUsed === 'htdemucs'
                             ? 'text-[#7DD3FC]'
                             : 'text-[#94A3B8]'
                     }`}
                   >
-                    {track.engineUsed === 'cascade'
-                      ? `Cascata Pro (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
-                      : track.engineUsed === 'roformer'
-                        ? `BS-RoFormer (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
+                    {track.engineUsed === 'cascade-fast'
+                      ? `Cascata Veloce (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
+                      : track.engineUsed === 'cascade'
+                        ? `Cascata Max (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
                         : track.engineUsed === 'htdemucs'
                           ? `HTDemucs (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
                           : 'DSP Veloce'}
@@ -781,30 +786,30 @@ export default function App() {
                   <button
                     type="button"
                     role="radio"
+                    aria-checked={track.engineUsed === 'cascade-fast'}
+                    disabled={Boolean(separationProgress)}
+                    onClick={() => handleChangeSeparationEngine('cascade-fast')}
+                    className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                      track.engineUsed === 'cascade-fast'
+                        ? 'bg-[#E85D2A]/25 text-[#FBD3C2]'
+                        : 'text-[#8A94A3] hover:text-white'
+                    }`}
+                  >
+                    Cascata Veloce
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
                     aria-checked={track.engineUsed === 'cascade'}
                     disabled={Boolean(separationProgress)}
                     onClick={() => handleChangeSeparationEngine('cascade')}
                     className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
                       track.engineUsed === 'cascade'
-                        ? 'bg-[#E85D2A]/25 text-[#FBD3C2]'
-                        : 'text-[#8A94A3] hover:text-white'
-                    }`}
-                  >
-                    Cascata Pro
-                  </button>
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={track.engineUsed === 'roformer'}
-                    disabled={Boolean(separationProgress)}
-                    onClick={() => handleChangeSeparationEngine('roformer')}
-                    className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
-                      track.engineUsed === 'roformer'
                         ? 'bg-[#10B981]/25 text-[#6EE7B7]'
                         : 'text-[#8A94A3] hover:text-white'
                     }`}
                   >
-                    BS-RoFormer
+                    Cascata Max
                   </button>
                   <button
                     type="button"
