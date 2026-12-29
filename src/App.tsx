@@ -53,7 +53,7 @@ export default function App() {
   const abortRef = useRef<AbortController | null>(null);
   const cachedSourceRef = useRef<CachedAudioSource | null>(null);
 
-  const [separationMode, setSeparationMode] = useState<SeparationMode>('8-stems');
+  const [separationMode, setSeparationMode] = useState<SeparationMode>('10-stems');
   const [track, setTrack] = useState<SeparatedTrack | null>(null);
   const [stemControls, setStemControls] = useState<Record<StemId, StemControlState>>(
     () => createInitialStemControls()
@@ -341,8 +341,9 @@ export default function App() {
       } else if (e.code === 'ArrowLeft' && track) {
         e.preventDefault();
         handleSeek(currentTime - 5);
-      } else if (/^[1-8]$/.test(e.key)) {
-        const stemId = activeStems[Number(e.key) - 1];
+      } else if (/^[0-9]$/.test(e.key)) {
+        const idx = e.key === '0' ? 9 : Number(e.key) - 1;
+        const stemId = activeStems[idx];
         if (!stemId) return;
         setActivePresetId(null);
         if (e.shiftKey) {
@@ -709,7 +710,7 @@ export default function App() {
                 </div>
 
                 <div className="hidden text-xs text-[#7E8898] xl:block">
-                  Spazio: Play · C: Click · 1–{track.activeStems.length}: Mute · Shift+1–{track.activeStems.length}: Solo
+                  Spazio: Play · C: Click · 1–{track.activeStems.length === 10 ? '0' : track.activeStems.length}: Mute · Shift: Solo
                 </div>
               </div>
             </div>
@@ -867,8 +868,8 @@ export default function App() {
             <h2 className="text-base font-semibold text-[#F3F5F7]">
               Nessun brano caricato nel mixer
             </h2>
-            <p className="mt-1.5 max-w-lg text-sm text-[#8A94A3]">
-              Incolla un link YouTube qui sopra oppure carica un file audio dal dispositivo per separare fino a 8 stem (Voce, Cassa, Rullante/Tom, Piatti, Basso, Chitarra, Piano e Altri Strumenti) con traccia Click automatica.
+            <p className="mt-1.5 max-w-xl text-sm text-[#8A94A3]">
+              Incolla un link YouTube qui sopra oppure carica un file audio dal dispositivo per separare fino a 10 stem (Voce, Cassa, Rullante/Tom, Piatti, Basso, Chitarra Ritmica L, Chitarra Ritmica R, Chitarra Solista, Piano e Altri Strumenti) con traccia Click automatica.
             </p>
             <button
               type="button"
@@ -923,10 +924,10 @@ export default function App() {
         >
           <div>
             <h3 className="text-sm font-semibold text-[#F3F5F7]">
-              Separazione spettrale 4 / 6 / 8 Stem
+              Separazione spettrale 4 / 6 / 8 / 10 Stem
             </h3>
             <p className="mt-1.5 text-xs leading-relaxed text-[#8A94A3]">
-              Ogni brano viene scomposto con STFT 2048, filtraggio armonico-percussivo (HPSS), analisi Mid/Side e maschere morbide Wiener in 4, 6 o 8 canali (inclusi Cassa, Rullante/Tom, Piatti, Chitarra e Piano) conservando intatta la somma del mix originale.
+              Ogni brano viene scomposto con STFT 2048, filtraggio armonico-percussivo (HPSS), azimuth stereo L/R e maschere morbide Wiener fino a 10 canali (inclusi Cassa, Rullante/Tom, Piatti, 3 Chitarre L/R/Solista e Piano) conservando intatta la somma del mix originale.
             </p>
           </div>
           <div>

@@ -552,7 +552,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-[#F8FAFC] sm:text-2xl">
-            Separa fino a 8 stem professionali nel browser
+            Separa fino a 10 stem professionali nel browser
           </h1>
           <p className="mt-1 text-sm text-[#8A94A3]">
             Incolla un link YouTube o carica un brano · EQ Parametrico 6 bande · Pitch &amp; Tonalità in tempo reale

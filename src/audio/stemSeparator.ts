@@ -160,8 +160,10 @@ export async function separateAudioBuffer(
 ): Promise<SeparatedTrack> {
   const { onProgress, signal, mode } = options;
   const activeStems = SEPARATION_MODE_CONFIG[mode].stems;
-  const splitInstruments = mode === '6-stems' || mode === '8-stems';
-  const splitDrums = mode === '8-stems';
+  const splitInstruments =
+    mode === '6-stems' || mode === '8-stems' || mode === '10-stems';
+  const splitDrums = mode === '8-stems' || mode === '10-stems';
+  const splitGuitars = mode === '10-stems';
 
   const sampleRate = sourceBuffer.sampleRate;
   const length = sourceBuffer.length;
@@ -205,8 +207,10 @@ export async function separateAudioBuffer(
   const snareCrackPrior = new Float32Array(HALF_BINS);
   const hihatPrior = new Float32Array(HALF_BINS);
 
-  // Instrument sub-priors (6-stem & 8-stem modes)
+  // Instrument sub-priors (6, 8, and 10-stem modes)
   const guitarPrior = new Float32Array(HALF_BINS);
+  const guitarRhythmPrior = new Float32Array(HALF_BINS);
+  const guitarLeadPrior = new Float32Array(HALF_BINS);
   const pianoPrior = new Float32Array(HALF_BINS);
   const synthOtherPrior = new Float32Array(HALF_BINS);
 
@@ -227,23 +231,30 @@ export async function separateAudioBuffer(
     drumHiPrior[k] = sigmoid((f - 4200) / 700);
 
     // Drum sub-kit priors
-    // Kick: strong 30-155 Hz fundamental + punch + subtle 2.4-4.2 kHz beater click
     kickSubPrior[k] = sigmoid((f - 28) / 9) * sigmoid((165 - f) / 22);
     kickClickPrior[k] = Math.exp(-Math.pow((f - 3100) / 950, 2));
 
-    // Snare & Toms: fundamental body 145-420 Hz + snare wire snap 900-4400 Hz
     snareBodyPrior[k] = sigmoid((f - 135) / 20) * sigmoid((480 - f) / 75);
     snareCrackPrior[k] = sigmoid((f - 650) / 150) * sigmoid((4800 - f) / 650);
 
-    // Hi-Hat & Cymbals: metallic brilliance > 3.6 kHz, peaks strongly > 5.5 kHz
     hihatPrior[k] = sigmoid((f - 3600) / 520);
 
     // Instrument sub-priors
-    // Guitar: 180 Hz - 5.2 kHz with strong presence around 700 Hz - 3.2 kHz
     guitarPrior[k] =
       sigmoid((f - 165) / 35) *
       sigmoid((5400 - f) / 750) *
       (0.75 + 0.5 * Math.exp(-Math.pow((f - 1850) / 1250, 2)));
+
+    // Rhythm guitar body (140 Hz - 4.0 kHz chords & crunch) vs Lead/Solo presence (550 Hz - 5.6 kHz)
+    guitarRhythmPrior[k] =
+      0.55 +
+      0.55 * sigmoid((3800 - f) / 650) * sigmoid((f - 140) / 30);
+    guitarLeadPrior[k] =
+      0.35 +
+      0.9 *
+        sigmoid((f - 520) / 140) *
+        sigmoid((5600 - f) / 700) *
+        (0.75 + 0.45 * Math.exp(-Math.pow((f - 2100) / 1150, 2)));
 
     // Piano & Keys: wide harmonic core 105 Hz - 4.2 kHz with warm lower-mid body (220-1200 Hz)
     pianoPrior[k] =
@@ -251,7 +262,7 @@ export async function separateAudioBuffer(
       sigmoid((4400 - f) / 680) *
       (0.8 + 0.45 * Math.exp(-Math.pow((f - 580) / 620, 2)));
 
-    // Synth / Strings / Pads / Air: upper air (> 4.2 kHz) + lush pad body + deep stereo warmth
+    // Synth / Strings / Pads / Air
     synthOtherPrior[k] =
       0.38 +
       0.75 * sigmoid((f - 4200) / 800) +
@@ -270,7 +281,8 @@ export async function separateAudioBuffer(
   const ringRRe = Array.from({ length: H_WIN }, () => new Float32Array(HALF_BINS));
   const ringRIm = Array.from({ length: H_WIN }, () => new Float32Array(HALF_BINS));
   const ringCenter = Array.from({ length: H_WIN }, () => new Float32Array(HALF_BINS));
-  const ringPanAsym = Array.from({ length: H_WIN }, () => new Float32Array(HALF_BINS));
+  // Signed L/R Inter-Channel Level Difference in [-1 (Right), +1 (Left)]
+  const ringPanSigned = Array.from({ length: H_WIN }, () => new Float32Array(HALF_BINS));
 
   const reL = new Float32Array(FFT_SIZE);
   const imL = new Float32Array(FFT_SIZE);
@@ -281,7 +293,7 @@ export async function separateAudioBuffer(
   const medScratch = new Float32Array(16);
 
   const totalSteps = numFrames + H_HALF;
-  const CHUNK_FRAMES = splitDrums ? 40 : splitInstruments ? 55 : 75;
+  const CHUNK_FRAMES = splitGuitars ? 30 : splitDrums ? 40 : splitInstruments ? 55 : 75;
 
   const yieldToUI = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
@@ -318,7 +330,7 @@ export async function separateAudioBuffer(
       const rReArr = ringRRe[writeSlot];
       const rImArr = ringRIm[writeSlot];
       const cArr = ringCenter[writeSlot];
-      const pAsymArr = ringPanAsym[writeSlot];
+      const pSignedArr = ringPanSigned[writeSlot];
 
       for (let k = 0; k < HALF_BINS; k++) {
         const lr = reL[k];
@@ -346,9 +358,9 @@ export async function separateAudioBuffer(
         if (numChannels > 1) {
           const powL = lr * lr + li * li;
           const powR = rr * rr + ri * ri;
-          pAsymArr[k] = Math.abs(powL - powR) / (powL + powR + 1e-10);
+          pSignedArr[k] = (powL - powR) / (powL + powR + 1e-10);
         } else {
-          pAsymArr[k] = 0;
+          pSignedArr[k] = 0;
         }
       }
     } else {
@@ -358,7 +370,7 @@ export async function separateAudioBuffer(
       ringRRe[writeSlot].fill(0);
       ringRIm[writeSlot].fill(0);
       ringCenter[writeSlot].fill(0.5);
-      ringPanAsym[writeSlot].fill(0);
+      ringPanSigned[writeSlot].fill(0);
     }
 
     // 2. Synthesize center frame (frameIdx - H_HALF)
@@ -369,13 +381,13 @@ export async function separateAudioBuffer(
       const curMag = ringMag[centerSlot];
       const prevMag = ringMag[prevSlot];
       const curCenter = ringCenter[centerSlot];
-      const curPanAsym = ringPanAsym[centerSlot];
+      const curPanSigned = ringPanSigned[centerSlot];
       const curLRe = ringLRe[centerSlot];
       const curLIm = ringLIm[centerSlot];
       const curRRe = ringRRe[centerSlot];
       const curRIm = ringRIm[centerSlot];
 
-      // Frame-level kick transient activity (used in 8-stem mode to assign beater click cleanly)
+      // Frame-level kick transient activity (used in 8/10-stem mode to assign beater click cleanly)
       let kickSubActivity = 0;
       if (splitDrums) {
         let curKickE = 0;
@@ -395,6 +407,9 @@ export async function separateAudioBuffer(
       const mSnare = maskMap.snare;
       const mHihat = maskMap.hihat;
       const mGuitar = maskMap.guitar;
+      const mGuitarL = maskMap.guitarL;
+      const mGuitarR = maskMap.guitarR;
+      const mGuitarLead = maskMap.guitarLead;
       const mPiano = maskMap.piano;
       const mOther = maskMap.other!;
 
@@ -473,33 +488,31 @@ export async function separateAudioBuffer(
           mDrums[k] = baseD;
         }
 
-        // Harmonic instruments routing: either unified Other or Guitar / Piano & Keys / Other & Synth
-        if (splitInstruments && mGuitar && mPiano) {
+        // Harmonic instruments routing: unified Other, 3-way (Guitar/Piano/Other), or 5-way (Guitar L/R/Lead + Piano + Other)
+        if (splitInstruments && mPiano) {
           const mCur = curMag[k];
           const mPrev = prevMag[k];
-          // Short-term attack flux (0 = steady pad, 1 = plucked/struck transient)
           const flux = Math.abs(mCur - mPrev) / (mCur + mPrev + 1e-6);
           const sustain = 1 - flux;
 
-          // Local tonal peak prominence (discrete piano/guitar partials vs diffuse synth/pad wash)
           const kL = k > 1 ? k - 2 : 0;
           const kR = k < HALF_BINS - 2 ? k + 2 : HALF_BINS - 1;
           const localAvg =
-            0.25 * (curMag[kL] + curMag[Math.max(0, k - 1)] + curMag[Math.min(HALF_BINS - 1, k + 1)] + curMag[kR]);
+            0.25 *
+            (curMag[kL] +
+              curMag[Math.max(0, k - 1)] +
+              curMag[Math.min(HALF_BINS - 1, k + 1)] +
+              curMag[kR]);
           const tonality = Math.min(1, mCur / (localAvg * 1.45 + 1e-6));
-          const panAsym = curPanAsym[k];
+          const signedPan = curPanSigned[k];
+          const panAsym = Math.abs(signedPan);
 
-          // Guitar: mid-high string harmonics, plucked attack flux, often panned L/R or stereo double-tracked
           const sGuitar =
             guitarPrior[k] *
             (0.45 + 0.65 * flux + 0.55 * panAsym + 0.25 * sideFocus);
-
-          // Piano / Keys: rich discrete harmonic partials, balanced L/R stereo width, crisp resonant chords
           const sPiano =
             pianoPrior[k] *
             (0.42 + 0.72 * tonality + 0.35 * (1 - panAsym) + 0.22 * sustain);
-
-          // Other / Synth / Pads: sustained diffuse beds, high air/strings, reverb washes
           const sOtherSub =
             synthOtherPrior[k] *
             (0.4 + 0.65 * sustain + 0.45 * (1 - tonality) + 0.35 * sideFocus);
@@ -509,9 +522,36 @@ export async function separateAudioBuffer(
           const wo = sOtherSub * sOtherSub;
           const iNorm = wg + wp + wo + 1e-12;
 
-          mGuitar[k] = baseO * (wg / iNorm);
+          const baseG = baseO * (wg / iNorm);
           mPiano[k] = baseO * (wp / iNorm);
           mOther[k] = baseO * (wo / iNorm);
+
+          if (splitGuitars && mGuitarL && mGuitarR && mGuitarLead) {
+            // 3-way stereo azimuth + lead tonality guitar decomposition
+            const leftWeight = Math.max(0, signedPan);
+            const rightWeight = Math.max(0, -signedPan);
+            const centerPan = Math.max(0, 1 - panAsym * 1.35);
+
+            const sGtrL =
+              (0.06 + 1.35 * Math.pow(leftWeight, 0.85)) * guitarRhythmPrior[k];
+            const sGtrR =
+              (0.06 + 1.35 * Math.pow(rightWeight, 0.85)) * guitarRhythmPrior[k];
+            const sGtrLead =
+              (0.12 + 0.95 * centerPan) *
+              (0.45 + 0.75 * tonality) *
+              guitarLeadPrior[k];
+
+            const wGL = sGtrL * sGtrL;
+            const wGR = sGtrR * sGtrR;
+            const wGLead = sGtrLead * sGtrLead;
+            const gNorm = wGL + wGR + wGLead + 1e-12;
+
+            mGuitarL[k] = baseG * (wGL / gNorm);
+            mGuitarR[k] = baseG * (wGR / gNorm);
+            mGuitarLead[k] = baseG * (wGLead / gNorm);
+          } else if (mGuitar) {
+            mGuitar[k] = baseG;
+          }
         } else {
           mOther[k] = baseO;
         }
@@ -570,11 +610,13 @@ export async function separateAudioBuffer(
           pct < 42
             ? 'Separazione armonica e percussiva (HPSS)...'
             : pct < 74
-              ? splitDrums
-                ? 'Estrazione 8 stem: Voce, Cassa, Rullante, Piatti, Basso, Chitarra, Piano...'
-                : splitInstruments
-                  ? 'Estrazione 6 stem: Voce, Batteria, Basso, Chitarra, Piano, Synth...'
-                  : 'Estrazione maschere spettrali voce, batteria, basso e strumenti...'
+              ? splitGuitars
+                ? 'Estrazione 10 stem: Batteria divisa + 3 Chitarre (Ritmica L/R, Solista)...'
+                : splitDrums
+                  ? 'Estrazione 8 stem: Voce, Cassa, Rullante, Piatti, Basso, Chitarra, Piano...'
+                  : splitInstruments
+                    ? 'Estrazione 6 stem: Voce, Batteria, Basso, Chitarra, Piano, Synth...'
+                    : 'Estrazione maschere spettrali voce, batteria, basso e strumenti...'
               : `Ricostruzione ${activeStems.length} tracce stereo ad alta precisione...`,
         percent: pct,
       });
