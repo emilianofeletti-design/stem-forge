@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Power, RotateCcw } from 'lucide-react';
+import { Headphones, Power, RotateCcw } from 'lucide-react';
 import {
   BAND_COLORS,
   EQ_FILTER_TYPES,
@@ -94,6 +94,8 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
 }) => {
   const [selectedBandId, setSelectedBandId] = useState<number>(4);
   const [draggingBandId, setDraggingBandId] = useState<number | null>(null);
+  const [soloBandId, setSoloBandId] = useState<number | null>(null);
+  const altSoloRef = useRef<boolean>(false);
   const graphWrapRef = useRef<HTMLDivElement | null>(null);
   const spectrumCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [graphSize, setGraphSize] = useState({ width: 640, height: 224 });
@@ -105,6 +107,33 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
     eq.bands.findIndex((b) => b.id === selectedBand.id)
   );
   const selectedColor = BAND_COLORS[selectedIndex % BAND_COLORS.length];
+
+  const soloBand =
+    soloBandId !== null
+      ? eq.bands.find((b) => b.id === soloBandId) ?? null
+      : null;
+
+  // Reset band solo when switching target channel so audio never stays stuck in audition mode
+  useEffect(() => {
+    setSoloBandId(null);
+    altSoloRef.current = false;
+  }, [target]);
+
+  // Live-sync EQ Frequency Band Solo to Web Audio engine
+  useEffect(() => {
+    if (soloBand) {
+      engine.setEqBandSolo({ target, band: soloBand });
+    } else {
+      engine.setEqBandSolo(null);
+    }
+  }, [engine, target, soloBand]);
+
+  // Ensure solo audition is cleanly turned off on unmount
+  useEffect(() => {
+    return () => {
+      engine.setEqBandSolo(null);
+    };
+  }, [engine]);
 
   // Observe graph dimensions for crisp responsive rendering
   useEffect(() => {
@@ -127,12 +156,18 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
     return engine.computeParametricCurves(eq, GRAPH_FREQS);
   }, [engine, eq]);
 
-  // Build SVG paths for total response and active band response
+  // Compute exact 24 dB/oct audition passband curve when Frequency Solo is active
+  const soloCurveDb = useMemo(() => {
+    if (!soloBand) return null;
+    return engine.computeSoloCurve(soloBand, GRAPH_FREQS);
+  }, [engine, soloBand]);
+
+  // Build SVG paths for total response, active band response, and optional solo audition passband
   const svgPaths = useMemo(() => {
     const { width, height } = graphSize;
     const midY = dbToY(0, height);
 
-    const buildPath = (dbArr: Float32Array) => {
+    const buildPath = (dbArr: Float32Array, baseY = midY) => {
       const pts: string[] = [];
       for (let i = 0; i < GRAPH_SAMPLES; i++) {
         const x = (i / (GRAPH_SAMPLES - 1)) * width;
@@ -140,7 +175,7 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
         pts.push(`${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`);
       }
       const line = pts.join(' ');
-      const area = `${line} L${width},${midY.toFixed(1)} L0,${midY.toFixed(1)} Z`;
+      const area = `${line} L${width},${baseY.toFixed(1)} L0,${baseY.toFixed(1)} Z`;
       return { line, area };
     };
 
@@ -148,9 +183,10 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
     const activeBandCurve = curves.bandCurvesDb[selectedIndex]
       ? buildPath(curves.bandCurvesDb[selectedIndex])
       : null;
+    const soloCurve = soloCurveDb ? buildPath(soloCurveDb, height) : null;
 
-    return { total, activeBandCurve };
-  }, [curves, graphSize, selectedIndex]);
+    return { total, activeBandCurve, soloCurve };
+  }, [curves, soloCurveDb, graphSize, selectedIndex]);
 
   // Live FFT spectrum analyzer behind the EQ curve (logarithmic 20 Hz - 20 kHz)
   useEffect(() => {
@@ -251,6 +287,10 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
     e.stopPropagation();
     setSelectedBandId(band.id);
     setDraggingBandId(band.id);
+    if (e.altKey) {
+      altSoloRef.current = true;
+      setSoloBandId(band.id);
+    }
     e.currentTarget.setPointerCapture(e.pointerId);
     updateBandFromPointer(band, e.clientX, e.clientY);
   };
@@ -269,6 +309,10 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
   ) => {
     if (draggingBandId === band.id) {
       setDraggingBandId(null);
+      if (altSoloRef.current) {
+        altSoloRef.current = false;
+        setSoloBandId(null);
+      }
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
   };
@@ -291,7 +335,7 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
     <div className="flex flex-col gap-4">
       {/* Top Controls Row: Title + Presets + Global Bypass + Reset */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
             role="switch"
@@ -306,6 +350,25 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
           >
             <Power className="h-3.5 w-3.5" />
             {eq.enabled ? 'EQ Attivo' : 'Bypass'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setSoloBandId((prev) =>
+                prev === selectedBand.id ? null : selectedBand.id
+              )
+            }
+            aria-pressed={soloBandId !== null}
+            title={`Ascolta solo le frequenze della Banda ${selectedBand.id} (24 dB/ottava)`}
+            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              soloBandId !== null
+                ? 'border-[#FBBF24] bg-[#FBBF24]/25 text-[#FEF08A]'
+                : 'border-[#FBBF24]/35 bg-[#1B1914] text-[#FDE68A] hover:border-[#FBBF24]/70 hover:bg-[#FBBF24]/15'
+            }`}
+          >
+            <Headphones className="h-3.5 w-3.5 text-[#FBBF24]" />
+            {soloBandId !== null ? `Solo B${soloBandId} Attivo` : `Solo Freq B${selectedBand.id}`}
           </button>
 
           <span className="text-sm font-medium text-[#E2E8F0]">
@@ -423,6 +486,24 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
             );
           })}
 
+          {/* Active Frequency Solo Audition Passband Spotlight */}
+          {svgPaths.soloCurve && (
+            <>
+              <path
+                d={svgPaths.soloCurve.area}
+                fill="#FBBF24"
+                fillOpacity="0.16"
+              />
+              <path
+                d={svgPaths.soloCurve.line}
+                fill="none"
+                stroke="#FBBF24"
+                strokeWidth="1.9"
+                strokeDasharray="5 3"
+              />
+            </>
+          )}
+
           {/* Selected Band Individual Shaded Response */}
           {svgPaths.activeBandCurve && selectedBand.enabled && eq.enabled && (
             <>
@@ -447,8 +528,8 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
           <path
             d={svgPaths.total.line}
             fill="none"
-            stroke={eq.enabled ? '#F8FAFC' : '#64748B'}
-            strokeWidth="2.2"
+            stroke={soloBand ? '#64748B' : eq.enabled ? '#F8FAFC' : '#64748B'}
+            strokeWidth={soloBand ? '1.5' : '2.2'}
             strokeLinecap="round"
             strokeLinejoin="round"
           />
@@ -523,6 +604,21 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
           })}
         </svg>
 
+        {/* Active Frequency Solo Banner (click to disable immediately) */}
+        {soloBand && (
+          <button
+            type="button"
+            onClick={() => setSoloBandId(null)}
+            title="Clicca per disattivare il Solo Frequenza"
+            className="absolute top-2 left-2.5 z-20 inline-flex items-center gap-1.5 rounded border border-[#FBBF24]/60 bg-[#0B0D10]/90 px-2.5 py-1 font-mono text-[11px] font-semibold text-[#FDE68A] transition-colors hover:bg-[#1C1917]"
+          >
+            <Headphones className="h-3.5 w-3.5 text-[#FBBF24]" />
+            <span>
+              SOLO B{soloBand.id} · {formatFreq(soloBand.frequency)} · Esci
+            </span>
+          </button>
+        )}
+
         {/* Live Dragging Readout / Hint */}
         <div className="pointer-events-none absolute top-2 right-2.5 z-20 rounded bg-[#0B0D10]/85 px-2 py-1 font-mono text-[11px] tabular-nums text-[#CBD5E1]">
           {draggingBand ? (
@@ -535,7 +631,7 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
             </span>
           ) : (
             <span className="text-[#7E8898]">
-              Trascina nodi 1–6 · Rotellina: Q · Doppio clic: reset
+              Trascina nodi · Alt+trascina: Solo freq · Rotella: Q
             </span>
           )}
         </div>
@@ -546,6 +642,7 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
         {eq.bands.map((band, idx) => {
           const color = BAND_COLORS[idx % BAND_COLORS.length];
           const isSelected = band.id === selectedBand.id;
+          const isSoloed = band.id === soloBandId;
           const filterMeta = EQ_FILTER_TYPES.find((f) => f.type === band.type);
 
           return (
@@ -561,22 +658,24 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
                 }
               }}
               className={`flex cursor-pointer flex-col gap-1 rounded-lg border px-2.5 py-2 transition-colors focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
-                isSelected
-                  ? 'border-white/30 bg-[#1B2028]'
-                  : 'border-white/[0.07] bg-[#101318] hover:border-white/[0.16]'
-              } ${!band.enabled ? 'opacity-55' : ''}`}
+                isSoloed
+                  ? 'border-[#FBBF24]/70 bg-[#1F1C14]'
+                  : isSelected
+                    ? 'border-white/30 bg-[#1B2028]'
+                    : 'border-white/[0.07] bg-[#101318] hover:border-white/[0.16]'
+              } ${!band.enabled && !isSoloed ? 'opacity-55' : ''}`}
             >
               <div className="flex items-center justify-between gap-1">
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1.5 min-w-0">
                   <span
-                    className="h-2.5 w-2.5 rounded-full"
+                    className="h-2.5 w-2.5 rounded-full shrink-0"
                     style={{ backgroundColor: band.enabled ? color : '#475569' }}
                     aria-hidden="true"
                   />
                   <span className="font-mono text-[11px] font-semibold text-[#F1F5F9]">
                     B{band.id}
                   </span>
-                  <span className="text-[10px] text-[#8A94A3]">
+                  <span className="truncate text-[10px] text-[#8A94A3]">
                     {filterMeta?.shortLabel}
                   </span>
                 </div>
@@ -588,7 +687,8 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
                     onUpdateBand(band.id, { enabled: !band.enabled });
                   }}
                   aria-label={`${band.enabled ? 'Disattiva' : 'Attiva'} Banda ${band.id}`}
-                  className={`rounded p-0.5 transition-colors ${
+                  title={`${band.enabled ? 'Disattiva' : 'Attiva'} Banda ${band.id}`}
+                  className={`rounded p-0.5 transition-colors shrink-0 ${
                     band.enabled
                       ? 'text-[#E2E8F0] hover:text-white'
                       : 'text-[#64748B] hover:text-[#CBD5E1]'
@@ -606,6 +706,26 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
                     : `Q ${band.q.toFixed(1)}`}
                 </span>
               </div>
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSelectedBandId(band.id);
+                  setSoloBandId((prev) => (prev === band.id ? null : band.id));
+                }}
+                aria-pressed={isSoloed}
+                title={`Ascolta solo le frequenze di Banda ${band.id}`}
+                aria-label={`Solo frequenza Banda ${band.id}`}
+                className={`mt-0.5 inline-flex w-full items-center justify-center gap-1 rounded border py-1 text-[10px] font-medium transition-colors ${
+                  isSoloed
+                    ? 'border-[#FBBF24] bg-[#FBBF24]/25 text-[#FEF08A]'
+                    : 'border-white/[0.1] bg-[#171B22] text-[#CBD5E1] hover:border-[#FBBF24]/50 hover:text-[#FDE68A]'
+                }`}
+              >
+                <Headphones className="h-3 w-3 text-[#FBBF24]" />
+                <span>{isSoloed ? 'In Solo' : 'Solo'}</span>
+              </button>
             </div>
           );
         })}
@@ -628,13 +748,31 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
               onClick={() =>
                 onUpdateBand(selectedBand.id, { enabled: !selectedBand.enabled })
               }
-              className={`rounded border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+              className={`rounded border px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
                 selectedBand.enabled
                   ? 'border-white/20 bg-white/[0.06] text-white'
                   : 'border-white/[0.08] text-[#8A94A3] hover:text-white'
               }`}
             >
               {selectedBand.enabled ? 'Attiva' : 'Spenta'}
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setSoloBandId((prev) =>
+                  prev === selectedBand.id ? null : selectedBand.id
+                )
+              }
+              aria-pressed={soloBandId === selectedBand.id}
+              title="Ascolta solo questa fascia di frequenze (24 dB/ottava)"
+              className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                soloBandId === selectedBand.id
+                  ? 'border-[#FBBF24] bg-[#FBBF24]/25 text-[#FEF08A]'
+                  : 'border-[#FBBF24]/35 bg-[#1B1914] text-[#FDE68A] hover:border-[#FBBF24]/70 hover:bg-[#FBBF24]/15'
+              }`}
+            >
+              <Headphones className="h-3.5 w-3.5 text-[#FBBF24]" />
+              Solo Freq
             </button>
           </div>
 

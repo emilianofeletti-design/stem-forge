@@ -3,6 +3,7 @@ import {
   createZeroStemLevels,
   type ClickSettings,
   type EQBand,
+  type EQFilterType,
   type MasterEffectsState,
   type ParametricEQ,
   type ReverbPresetId,
@@ -72,6 +73,56 @@ export function applyBandToNode(
   }
 }
 
+/**
+ * Maps an EQ band's filter type to the matching audition filter when soloing that frequency band:
+ * - Peaking / Bandpass / Notch -> Bandpass at band frequency & Q
+ * - Low Shelf / High-Pass (audible rumble being removed) -> Lowpass at cutoff
+ * - High Shelf / Low-Pass (audible highs being removed) -> Highpass at cutoff
+ */
+export function getSoloAuditionFilterType(type: EQFilterType): BiquadFilterType {
+  if (type === 'lowshelf' || type === 'highpass') return 'lowpass';
+  if (type === 'highshelf' || type === 'lowpass') return 'highpass';
+  return 'bandpass';
+}
+
+function applySoloAuditionToChain(
+  nodes: BiquadFilterNode[],
+  band: EQBand,
+  now?: number
+): void {
+  const safeFreq = Math.max(20, Math.min(20000, band.frequency));
+  const auditionType = getSoloAuditionFilterType(band.type);
+  const safeQ =
+    auditionType === 'bandpass'
+      ? Math.max(0.7, Math.min(12, band.q))
+      : 0.71;
+
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    if (i < 2) {
+      // Cascaded 2-stage (24 dB/oct) audition filter for sharp frequency isolation
+      if (node.type !== auditionType) node.type = auditionType;
+      if (typeof now === 'number') {
+        node.frequency.setTargetAtTime(safeFreq, now, 0.012);
+        node.Q.setTargetAtTime(safeQ, now, 0.012);
+        node.gain.setTargetAtTime(0, now, 0.012);
+      } else {
+        node.frequency.value = safeFreq;
+        node.Q.value = safeQ;
+        node.gain.value = 0;
+      }
+    } else {
+      // Bypass remaining stages cleanly
+      if (node.type !== 'peaking') node.type = 'peaking';
+      if (typeof now === 'number') {
+        node.gain.setTargetAtTime(0, now, 0.012);
+      } else {
+        node.gain.value = 0;
+      }
+    }
+  }
+}
+
 export class StemAudioEngine {
   private ctx: AudioContext | null = null;
   private chains: Record<StemId, StemChain> | null = null;
@@ -115,6 +166,10 @@ export class StemAudioEngine {
 
   private lastReverbPreset: ReverbPresetId | null = null;
   private lastReverbDecay = -1;
+
+  private eqSolo: { target: 'master' | StemId; band: EQBand } | null = null;
+  private lastStemControls: Record<StemId, StemControlState> | null = null;
+  private lastMasterFx: MasterEffectsState | null = null;
 
   public ensureContext(): AudioContext {
     if (!this.ctx) {
@@ -373,27 +428,57 @@ export class StemAudioEngine {
     }
   }
 
+  public setEqBandSolo(
+    solo: { target: 'master' | StemId; band: EQBand } | null
+  ): void {
+    this.eqSolo = solo;
+    if (!this.ctx) return;
+    if (this.lastStemControls) {
+      this.applyStemControls(this.lastStemControls);
+    }
+    if (this.lastMasterFx) {
+      this.applyMasterFx(this.lastMasterFx);
+    }
+  }
+
   public applyStemControls(controls: Record<StemId, StemControlState>): void {
+    this.lastStemControls = controls;
     if (!this.ctx || !this.chains) return;
     const now = this.ctx.currentTime;
     const activeIds = this.track?.activeStems ?? ALL_STEM_IDS;
     const anySolo = activeIds.some((id) => controls[id].solo);
+    const soloStemTarget =
+      this.eqSolo && this.eqSolo.target !== 'master' ? this.eqSolo.target : null;
 
     for (const id of ALL_STEM_IDS) {
       const ctrl = controls[id];
       const chain = this.chains[id];
-      const isAudible = anySolo ? ctrl.solo && !ctrl.muted : !ctrl.muted;
-      const targetVol = isAudible ? ctrl.volume : 0;
+      // When auditioning a specific stem's EQ frequency band, isolate that stem cleanly
+      const isAudible = soloStemTarget
+        ? id === soloStemTarget
+        : anySolo
+          ? ctrl.solo && !ctrl.muted
+          : !ctrl.muted;
+      const targetVol = isAudible ? Math.max(soloStemTarget ? 0.65 : 0, ctrl.volume) : 0;
 
       chain.faderGain.gain.setTargetAtTime(targetVol, now, 0.015);
       chain.panner.pan.setTargetAtTime(ctrl.pan, now, 0.015);
-      chain.reverbSend.gain.setTargetAtTime(ctrl.reverbSend, now, 0.02);
+      chain.reverbSend.gain.setTargetAtTime(
+        soloStemTarget ? 0 : ctrl.reverbSend,
+        now,
+        0.02
+      );
 
-      this.applyParametricEq(chain.eqNodes, ctrl.eq, now);
+      if (this.eqSolo && this.eqSolo.target === id) {
+        applySoloAuditionToChain(chain.eqNodes, this.eqSolo.band, now);
+      } else {
+        this.applyParametricEq(chain.eqNodes, ctrl.eq, now);
+      }
     }
   }
 
   public applyMasterFx(master: MasterEffectsState): void {
+    this.lastMasterFx = master;
     if (!this.ctx || !this.masterGain || this.masterEqNodes.length === 0) {
       this.playbackRate = master.playbackRate;
       this.pitchSemitones = master.pitchSemitones;
@@ -404,7 +489,11 @@ export class StemAudioEngine {
     const now = this.ctx.currentTime;
 
     this.masterGain.gain.setTargetAtTime(master.volume, now, 0.015);
-    this.applyParametricEq(this.masterEqNodes, master.eq, now);
+    if (this.eqSolo && this.eqSolo.target === 'master') {
+      applySoloAuditionToChain(this.masterEqNodes, this.eqSolo.band, now);
+    } else {
+      this.applyParametricEq(this.masterEqNodes, master.eq, now);
+    }
 
     if (this.reverbWet && this.reverbDamping && this.convolver) {
       const wetVal = master.reverb.enabled ? master.reverb.wet : 0;
@@ -625,6 +714,33 @@ export class StemAudioEngine {
     }
 
     return { totalDb, bandCurvesDb };
+  }
+
+  public computeSoloCurve(
+    band: EQBand,
+    frequencies: Float32Array<ArrayBuffer>
+  ): Float32Array {
+    const n = frequencies.length;
+    const ctx: BaseAudioContext =
+      this.ctx ?? new OfflineAudioContext(1, 1, 48000);
+    const node = ctx.createBiquadFilter();
+    const auditionType = getSoloAuditionFilterType(band.type);
+    node.type = auditionType;
+    node.frequency.value = Math.max(20, Math.min(20000, band.frequency));
+    node.Q.value =
+      auditionType === 'bandpass' ? Math.max(0.7, Math.min(12, band.q)) : 0.71;
+
+    const mag = new Float32Array(new ArrayBuffer(n * 4));
+    const phase = new Float32Array(new ArrayBuffer(n * 4));
+    node.getFrequencyResponse(frequencies, mag, phase);
+
+    const dbArr = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      // 2 cascaded stages -> square the magnitude (double the dB slope)
+      const m2 = Math.max(1e-5, mag[i] * mag[i]);
+      dbArr[i] = Math.max(-24, Math.min(18, 20 * Math.log10(m2)));
+    }
+    return dbArr;
   }
 
   private stopClickSource(): void {

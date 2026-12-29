@@ -12,15 +12,15 @@ Tutta l'elaborazione audio gira direttamente nel browser tramite **Web Audio API
   - **4 Stem**: Voce, Batteria, Basso, Strumenti.
   - **6 Stem**: Voce, Batteria, Basso, **Chitarra**, **Piano & Tastiere**, Altri Strumenti.
   - **8 Stem**: 6 Stem + batteria scomposta in **Cassa (Kick)**, **Rullante & Tom** e **Piatti & Hi-Hat**.
-  - **10 Stem Pro**: 8 Stem + 3 tracce chitarra separate via azimuth stereo L/R e tonalità lead (**Chitarra Ritmica L**, **Chitarra Ritmica R**, **Chitarra Solista**).
-  - Cambia modalità al volo sul brano già caricato senza ricaricarlo, con conservazione della somma del mix originale.
+  - **10 Stem Pro**: 8 Stem + 3 tracce chitarra separate tramite scomposizione spaziale complessa **Centro / Residuo L / Residuo R** e analisi di densità armonica (**Chitarra Ritmica L**, **Chitarra Ritmica R**, **Chitarra Solista**), riducendo il rientro delle chitarre in Voce e Altri Strumenti.
+  - Cambia modalità al volo sul brano già caricato senza ricaricarlo, con conservazione esatta della somma del mix originale.
 - **Sorgenti audio flessibili**:
   - **Link YouTube con cattura automatica**: il player YouTube integrato preseleziona automaticamente la scheda corrente (`preferCurrentTab`), avvia in automatico il video dall'inizio appena parte la registrazione, mette in pausa allo stop e termina automaticamente al termine del brano. Supporta anche registrazione da ingresso audio/loopback, endpoint estrattore opzionale o server Node locale (`npm run dev`).
   - **File locali**: drag & drop di MP3, WAV, FLAC, M4A e OGG.
 - **Forme d'onda interattive HiDPI**: scrubbing preciso con clic e trascinamento, timeline master, **Loop A–B**, controllo velocità (`0.75×` – `1.25×`) e trasposizione rapida in semitoni dalla barra transport.
 - **Mixer multitraccia**: Volume in dB, **Mute (M)**, **Solo (S)**, Panoramica Stereo, Mandata Riverbero e misuratori RMS in tempo reale per ogni stem.
 - **Processore Effetti (EQ Parametrico, Pitch & Riverbero)**:
-  - **EQ Parametrico professionale a 6 bande** (per singolo stem e bus Master) con grafico interattivo a nodi trascinabili, analizzatore di spettro FFT live, 7 tipi di filtro per banda (*Bell*, *Low Shelf*, *High Shelf*, *High-Pass*, *Low-Pass*, *Band-Pass*, *Notch*), controllo frequenza (`20 Hz – 20 kHz`), Gain (`±18 dB`), Q (`0.3 – 18`), bypass globale/per banda e preset dedicati (inclusi *Cassa Sub & Click* e *Chitarra Solista*).
+  - **EQ Parametrico professionale a 6 bande** (per singolo stem e bus Master) con grafico interattivo a nodi trascinabili, analizzatore di spettro FFT live, **Solo Frequenza** (ascolto isolato della banda a 24 dB/ottava tramite icona cuffie o `Alt`+trascina sul nodo), 7 tipi di filtro per banda (*Bell*, *Low Shelf*, *High Shelf*, *High-Pass*, *Low-Pass*, *Band-Pass*, *Notch*), controllo frequenza (`20 Hz – 20 kHz`), Gain (`±18 dB`), Q (`0.3 – 18`), bypass globale/per banda e preset dedicati (inclusi *Cassa Sub & Click* e *Chitarra Solista*).
   - **Tonalità & Pitch Shifter in tempo reale**: spostamento da `-12` a `+12` semitoni, accordatura fine `±50 cent` con preset **432 Hz (`-32 ct`)**, modalità **Preserva Tempo** (AudioWorklet granulare a tempo indipendente) e modalità **Vinile** (varispeed).
   - **Riverbero Convolver stereo**: 4 spazi acustici procedurali (*Studio Intimo*, *Sala Concerti*, *Plate Vintage*, *Spazio Ambient*), Mix Wet, Decadimento e Damping.
   - Preset rapidi (*Mix Originale*, *Strumentale*, *Solo Voce*, *Sezione Ritmica*, *Senza Batteria*, *Senza Chitarre*, *Solo Chitarre*, *Spazio Ambient*).
