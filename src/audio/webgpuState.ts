@@ -5,6 +5,7 @@
  */
 
 let webgpuBroken = false;
+let cachedWebGpuPromise: Promise<boolean> | null = null;
 
 export function isWebGpuBroken(): boolean {
   return webgpuBroken;
@@ -12,6 +13,7 @@ export function isWebGpuBroken(): boolean {
 
 export function markWebGpuBroken(): void {
   webgpuBroken = true;
+  cachedWebGpuPromise = Promise.resolve(false);
 }
 
 export function isWebGpuDeviceLostError(err: unknown): boolean {
@@ -27,29 +29,31 @@ export function isWebGpuDeviceLostError(err: unknown): boolean {
 }
 
 /**
- * Detects hardware WebGPU availability, skipping software fallback adapters
+ * Detects hardware WebGPU availability once per session, skipping software fallback adapters
  * (e.g. SwiftShader) and permanently avoiding WebGPU after a device-lost event.
  */
 export async function detectSafeWebGpu(): Promise<boolean> {
   if (webgpuBroken) return false;
-  try {
-    const nav = navigator as Navigator & {
-      gpu?: {
-        requestAdapter: (opts?: {
-          powerPreference?: 'high-performance' | 'low-power';
-        }) => Promise<{ isFallbackAdapter?: boolean } | null>;
+  if (cachedWebGpuPromise) return cachedWebGpuPromise;
+
+  cachedWebGpuPromise = (async () => {
+    try {
+      const nav = navigator as Navigator & {
+        gpu?: {
+          requestAdapter: () => Promise<{ isFallbackAdapter?: boolean } | null>;
+        };
       };
-    };
-    if (!nav.gpu) return false;
-    const adapter = await nav.gpu.requestAdapter({
-      powerPreference: 'high-performance',
-    });
-    if (!adapter) return false;
-    if ((adapter as { isFallbackAdapter?: boolean }).isFallbackAdapter === true) {
+      if (!nav.gpu) return false;
+      const adapter = await nav.gpu.requestAdapter();
+      if (!adapter) return false;
+      if ((adapter as { isFallbackAdapter?: boolean }).isFallbackAdapter === true) {
+        return false;
+      }
+      return true;
+    } catch {
       return false;
     }
-    return true;
-  } catch {
-    return false;
-  }
+  })();
+
+  return cachedWebGpuPromise;
 }

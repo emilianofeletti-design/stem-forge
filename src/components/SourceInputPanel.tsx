@@ -214,9 +214,12 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
     );
   }, []);
 
+  const isSeparatingNow = Boolean(separationProgress);
   useEffect(() => {
-    refreshNeuralCache();
-  }, [separationProgress, refreshNeuralCache]);
+    if (!isSeparatingNow) {
+      refreshNeuralCache();
+    }
+  }, [isSeparatingNow, refreshNeuralCache]);
 
   const handleClearBrowserCache = async () => {
     const ok = await clearOpfsModelCache();
@@ -1112,7 +1115,13 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
             )}
 
             {/* Row 2: Server URL (localhost:8000 or Cloud GPU Modal / Docker) */}
-            <div className="grid grid-cols-1 gap-2 md:grid-cols-[1fr_200px_auto]">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!serverChecking && serverUrl.trim()) onCheckServer();
+              }}
+              className="grid grid-cols-1 gap-2 md:grid-cols-[1fr_200px_auto]"
+            >
               <input
                 type="url"
                 inputMode="url"
@@ -1124,6 +1133,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
               />
               <input
                 type="password"
+                autoComplete="off"
                 value={serverApiKey}
                 onChange={(e) => onUpdateServerConfig(serverUrl, e.target.value)}
                 placeholder="API Key (opzionale)"
@@ -1131,9 +1141,8 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                 className="h-9 w-full rounded-md border border-white/[0.1] bg-[#0B0D10] px-3 font-mono text-xs text-[#F8FAFC] placeholder-[#64748B] focus:border-[#10B981] focus:outline-none"
               />
               <button
-                type="button"
+                type="submit"
                 disabled={serverChecking || !serverUrl.trim()}
-                onClick={onCheckServer}
                 className="inline-flex h-9 items-center justify-center gap-1.5 rounded-md border border-white/[0.12] bg-[#181C22] px-3.5 text-xs font-medium text-[#E2E8F0] transition-colors hover:border-[#10B981]/50 hover:text-white disabled:opacity-50 whitespace-nowrap shrink-0"
               >
                 {serverChecking ? (
@@ -1145,7 +1154,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                   'Verifica'
                 )}
               </button>
-            </div>
+            </form>
 
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
               <div className="flex flex-wrap items-center gap-2">

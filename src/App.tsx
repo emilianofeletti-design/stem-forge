@@ -94,7 +94,7 @@ export default function App() {
   const [serverConfig, setServerConfig] = useState<{ url: string; apiKey: string }>(() =>
     getSavedServerConfig()
   );
-  const [serverPipeline, setServerPipeline] = useState<RemotePipeline>('cascade');
+  const [serverPipeline, setServerPipeline] = useState<RemotePipeline>('htdemucs');
   const [serverHealth, setServerHealth] = useState<RemoteServerHealth | null>(null);
   const [serverChecking, setServerChecking] = useState(false);
   const [localLaunching, setLocalLaunching] = useState(false);
@@ -366,12 +366,14 @@ export default function App() {
     return () => window.clearInterval(hbTimer);
   }, [serverHealth?.ok, serverHealth?.localMode, serverConfig.url]);
 
-  // Auto-select fast server pipeline (UVR MDX-Net -> HTDemucs) on CPU-only / integrated-GPU PCs
+  // Default to fast 1-Pass CPU (HTDemucs 2x) on CPU-only PCs; auto-upgrade to BS-RoFormer x2 on CUDA GPU
   const serverPipelineUserTouchedRef = useRef(false);
   useEffect(() => {
     if (!serverHealth?.ok || serverPipelineUserTouchedRef.current) return;
-    if (!serverHealth.cuda && serverHealth.device === 'cpu') {
-      setServerPipeline('cascade-fast');
+    if (serverHealth.cuda) {
+      setServerPipeline('cascade');
+    } else if (serverHealth.device === 'cpu') {
+      setServerPipeline('htdemucs');
     }
   }, [serverHealth?.ok, serverHealth?.cuda, serverHealth?.device]);
 

@@ -363,28 +363,39 @@ def _verify_api_key(authorization: Optional[str] = Header(default=None)) -> None
 
 def _classify_stem_name(filename: str) -> Optional[str]:
     lower = filename.lower()
-    if (
-        "(instrumental)" in lower
-        or "(no vocals)" in lower
-        or "(no_vocals)" in lower
-        or "(inst)" in lower
-        or "(accompaniment)" in lower
-        or lower.endswith("_instrumental.wav")
-        or lower.endswith("_no_vocals.wav")
-    ):
-        return "instrumental"
-    if "(vocals)" in lower or "(vocal)" in lower or lower.endswith("_vocals.wav"):
-        return "vocals"
-    if "(drums)" in lower or lower.endswith("_drums.wav"):
+    # Inspect parenthesized tags from right to left so the newest separation stage's stem tag always wins
+    # (prevents "(Instrumental)" from Stage 1 from masking "(Drums)"/"(Bass)"/etc. in Stage 2).
+    tags = [t.strip() for t in re.findall(r"\(([^)]+)\)", lower)]
+    for tag in reversed(tags):
+        if tag in ("drums", "drum"):
+            return "drums"
+        if tag == "bass":
+            return "bass"
+        if tag in ("guitar", "guitars"):
+            return "guitar"
+        if tag in ("piano", "keys"):
+            return "piano"
+        if tag == "other":
+            return "other"
+        if tag in ("vocals", "vocal"):
+            return "vocals"
+        if tag in ("instrumental", "no vocals", "no_vocals", "inst", "accompaniment"):
+            return "instrumental"
+
+    if lower.endswith("_drums.wav"):
         return "drums"
-    if "(bass)" in lower or lower.endswith("_bass.wav"):
+    if lower.endswith("_bass.wav"):
         return "bass"
-    if "(guitar)" in lower or lower.endswith("_guitar.wav"):
+    if lower.endswith("_guitar.wav"):
         return "guitar"
-    if "(piano)" in lower or lower.endswith("_piano.wav"):
+    if lower.endswith("_piano.wav"):
         return "piano"
-    if "(other)" in lower or lower.endswith("_other.wav"):
+    if lower.endswith("_other.wav"):
         return "other"
+    if lower.endswith("_vocals.wav"):
+        return "vocals"
+    if lower.endswith("_instrumental.wav") or lower.endswith("_no_vocals.wav"):
+        return "instrumental"
     return None
 
 
@@ -476,6 +487,12 @@ def _process_job_inner(
             f"Stadio 2/2: separazione 6 strumenti ({stage2_model})...",
             56,
         )
+        # Rename Stage 1 instrumental to a clean basename so Stage 2 output names never contain "(Instrumental)"
+        clean_s2_input = stage1_dir / "stage2_input.wav"
+        if inst_path.resolve() != clean_s2_input.resolve():
+            shutil.move(str(inst_path), str(clean_s2_input))
+            inst_path = clean_s2_input
+
         # Stage 2: Split ONLY the vocal-free instrumental!
         s2_files = manager.run_separate(stage2_model, inst_path, stage2_dir)
         s2_map: Dict[str, Path] = {}
@@ -494,6 +511,16 @@ def _process_job_inner(
                 dst = final_dir / f"{key}.wav"
                 shutil.copy2(s2_map[key], dst)
                 final_paths[key] = dst
+
+        if len(final_paths) < 2:
+            found_names = [p.name for p in s2_files]
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    f"Stadio 2 non ha generato gli stem strumentali "
+                    f"(modello={stage2_model}, file trovati={found_names})."
+                ),
+            )
 
         if "vocals" in s2_map:
             if "guitar" in final_paths:

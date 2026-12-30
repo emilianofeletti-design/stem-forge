@@ -623,11 +623,14 @@ async function pollAsyncJobUntilDone(
 
       let res: Response;
       try {
-        res = await fetch(`${base}/api/jobs/${jobId}`, {
-          method: 'GET',
-          headers,
-          signal: controller.signal,
-        });
+        res = await fetch(
+          `${base}/api/jobs/${jobId}`,
+          withLoopbackFetchInit(base, {
+            method: 'GET',
+            headers,
+            signal: controller.signal,
+          })
+        );
       } finally {
         window.clearTimeout(fetchTimer);
         signal?.removeEventListener('abort', onOuterAbort);
@@ -910,29 +913,48 @@ export async function separateViaRemoteServer(
         percent: 76,
       });
 
-      // Download & decode all returned WAV stems in parallel
+      // Download & decode returned WAV stems sequentially to avoid peak RAM spikes on 7-10 min tracks
       const decodedMap: Partial<Record<SixKey, AudioBuffer>> = {};
       let completed = 0;
       const presentKeys = SIX_KEYS.filter((k) => Boolean(response.stems[k]));
+      debugLog('info', `Download ${presentKeys.length} stem dal server`, {
+        keys: presentKeys,
+      });
 
-      await Promise.all(
-        presentKeys.map(async (key) => {
-          const stemPath = response.stems[key];
-          const url = /^https?:\/\//i.test(stemPath) ? stemPath : `${base}${stemPath}`;
-          const res = await fetch(url, { signal });
-          if (!res.ok) {
-            throw new Error(`Impossibile scaricare lo stem "${key}" dal server (HTTP ${res.status}).`);
-          }
-          const bytes = await res.arrayBuffer();
-          decodedMap[key] = await audioCtx.decodeAudioData(bytes);
-          completed += 1;
-          onProgress?.({
-            stage: 'downloading',
-            label: `Decodifica stem dal server (${completed}/${presentKeys.length})...`,
-            percent: Math.round(76 + (completed / presentKeys.length) * 14),
-          });
-        })
-      );
+      for (const key of presentKeys) {
+        if (signal?.aborted) {
+          throw new DOMException('Separazione annullata', 'AbortError');
+        }
+        const stemPath = response.stems[key];
+        const url = /^https?:\/\//i.test(stemPath) ? stemPath : `${base}${stemPath}`;
+        onProgress?.({
+          stage: 'downloading',
+          label: `Download e decodifica stem "${key}" (${completed + 1}/${presentKeys.length})...`,
+          percent: Math.round(76 + (completed / presentKeys.length) * 14),
+        });
+        const res = await fetch(
+          url,
+          withLoopbackFetchInit(url, { signal })
+        );
+        if (!res.ok) {
+          throw new Error(`Impossibile scaricare lo stem "${key}" dal server (HTTP ${res.status}).`);
+        }
+        const bytes = await res.arrayBuffer();
+        debugLog('info', `Stem "${key}" scaricato, avvio decodifica Web Audio`, {
+          sizeMB: Number((bytes.byteLength / (1024 * 1024)).toFixed(2)),
+        });
+        decodedMap[key] = await audioCtx.decodeAudioData(bytes);
+        completed += 1;
+        onProgress?.({
+          stage: 'downloading',
+          label: `Decodifica stem completata (${completed}/${presentKeys.length})...`,
+          percent: Math.round(76 + (completed / presentKeys.length) * 14),
+        });
+      }
+
+      debugLog('info', 'Tutti gli stem decodificati, preparazione mixer...', {
+        decodedKeys: Object.keys(decodedMap),
+      });
 
       // Immediately free temporary WAV files on the user's server disk now that stems are in RAM
       if (response.jobId) {
@@ -940,10 +962,13 @@ export async function separateViaRemoteServer(
         if (apiKey.trim()) {
           delHeaders.Authorization = `Bearer ${apiKey.trim()}`;
         }
-        void fetch(`${base}/api/jobs/${response.jobId}`, {
-          method: 'DELETE',
-          headers: delHeaders,
-        }).catch(() => {
+        void fetch(
+          `${base}/api/jobs/${response.jobId}`,
+          withLoopbackFetchInit(base, {
+            method: 'DELETE',
+            headers: delHeaders,
+          })
+        ).catch(() => {
           // Ignore on older servers; TTL/shutdown cleanup will handle it
         });
       }
