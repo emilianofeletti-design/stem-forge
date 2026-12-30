@@ -22,33 +22,65 @@ if not exist "%SRC_BACKEND%\app.py" (
     exit /b 1
 )
 
-rem --- 1. Individua Python 3.10 - 3.12 ---
-set "PY_CMD="
-for %%P in ("py -3.11" "py -3.12" "py -3.10" "py -3" "python") do (
-    %%~P --version >nul 2>&1
+rem --- 1. Individua Python compatibile 3.10 - 3.12 (evita bug diffq-fixed su Python 3.13/3.14+) ---
+set "PY_EXE="
+set "PY_ARGS="
+for %%V in (-3.11 -3.12 -3.10) do (
+    py %%V -c "import sys; assert sys.version_info.major==3 and sys.version_info.minor in [10,11,12]" >nul 2>&1
     if !errorlevel! == 0 (
-        set "PY_CMD=%%~P"
+        set "PY_EXE=py"
+        set "PY_ARGS=%%V"
         goto :python_found
     )
 )
+for %%E in ("%LOCALAPPDATA%\Programs\Python\Python311\python.exe" "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" "%LOCALAPPDATA%\Programs\Python\Python310\python.exe" "%ProgramFiles%\Python311\python.exe" "%ProgramFiles%\Python312\python.exe" "C:\Python311\python.exe" "C:\Python312\python.exe") do (
+    if exist "%%~E" (
+        "%%~E" -c "import sys; assert sys.version_info.major==3 and sys.version_info.minor in [10,11,12]" >nul 2>&1
+        if !errorlevel! == 0 (
+            set "PY_EXE=%%~E"
+            set "PY_ARGS="
+            goto :python_found
+        )
+    )
+)
+python -c "import sys; assert sys.version_info.major==3 and sys.version_info.minor in [10,11,12]" >nul 2>&1
+if %errorlevel% == 0 (
+    set "PY_EXE=python"
+    set "PY_ARGS="
+    goto :python_found
+)
 
-echo [INFO] Python non trovato. Provo a installare Python 3.11 con winget...
+echo [INFO] Serve Python 3.11 o 3.12 ^(Python 3.13/3.14+ non ha ancora tutti i pacchetti AI precompilati^).
+echo [INFO] Installazione automatica di Python 3.11 affiancato...
 where winget >nul 2>&1
 if %errorlevel% == 0 (
-    winget install -e --id Python.Python.3.11 --accept-package-agreements --accept-source-agreements
+    winget install -e --id Python.Python.3.11 --scope user --accept-package-agreements --accept-source-agreements
+    for %%E in ("%LOCALAPPDATA%\Programs\Python\Python311\python.exe" "%ProgramFiles%\Python311\python.exe") do (
+        if exist "%%~E" (
+            set "PY_EXE=%%~E"
+            set "PY_ARGS="
+            goto :python_found
+        )
+    )
+    py -3.11 --version >nul 2>&1
+    if !errorlevel! == 0 (
+        set "PY_EXE=py"
+        set "PY_ARGS=-3.11"
+        goto :python_found
+    )
     echo.
-    echo Python installato! Chiudi questa finestra e riapri setup-windows.bat.
+    echo Python 3.11 installato! Chiudi questa finestra e riapri setup-windows.bat.
     pause
     exit /b 0
 )
 
-echo [ERRORE] Serve Python 3.11 (https://www.python.org/downloads/).
+echo [ERRORE] Scarica Python 3.11 da https://www.python.org/downloads/release/python-3119/
 echo Durante l'installazione spunta "Add python.exe to PATH", poi rilancia questo file.
 pause
 exit /b 1
 
 :python_found
-echo [OK] Trovato Python: %PY_CMD%
+echo [OK] Trovato Python compatibile: %PY_EXE% %PY_ARGS%
 
 rem --- 2. Verifica opzionale FFmpeg ---
 where ffmpeg >nul 2>&1
@@ -66,10 +98,17 @@ if not exist "%BASE%\models" mkdir "%BASE%\models"
 if not exist "%BASE%\jobs" mkdir "%BASE%\jobs"
 copy /Y "%SRC_BACKEND%\app.py" "%BASE%\app.py" >nul
 
-rem --- 4. Crea ambiente virtuale isolato ---
+rem --- 4. Verifica o ricrea ambiente virtuale isolato con Python 3.10-3.12 ---
+if exist "%BASE%\.venv\Scripts\python.exe" (
+    "%BASE%\.venv\Scripts\python.exe" -c "import sys; assert sys.version_info.major==3 and sys.version_info.minor in [10,11,12]" >nul 2>&1
+    if !errorlevel! neq 0 (
+        echo [INFO] Rimozione precedente ambiente virtuale incompatibile...
+        rmdir /s /q "%BASE%\.venv"
+    )
+)
 if not exist "%BASE%\.venv\Scripts\python.exe" (
-    echo [INFO] Creazione ambiente Python isolato...
-    %PY_CMD% -m venv "%BASE%\.venv"
+    echo [INFO] Creazione ambiente Python 3.11 isolato...
+    "%PY_EXE%" %PY_ARGS% -m venv "%BASE%\.venv"
     if !errorlevel! neq 0 (
         echo [ERRORE] Impossibile creare il virtualenv Python.
         pause
@@ -80,26 +119,29 @@ if not exist "%BASE%\.venv\Scripts\python.exe" (
 set "VENV_PY=%BASE%\.venv\Scripts\python.exe"
 set "VENV_PIP=%BASE%\.venv\Scripts\pip.exe"
 
-echo [INFO] Aggiornamento pip...
-"%VENV_PY%" -m pip install --upgrade pip >nul 2>&1
+echo [INFO] Aggiornamento pip, setuptools e wheel...
+"%VENV_PY%" -m pip install --upgrade pip setuptools wheel >nul 2>&1
 
 rem --- 5. Rilevamento GPU NVIDIA ---
 set "HAS_GPU=0"
 nvidia-smi >nul 2>&1
 if %errorlevel% == 0 set "HAS_GPU=1"
 
-echo [INFO] Installazione librerie AI (solo al primo avvio, puo richiedere 3-5 minuti)...
+echo [INFO] Installazione librerie AI precompilate ^(solo al primo avvio, puo richiedere 3-5 minuti^)...
+set "PIP_ERR=0"
 if "%HAS_GPU%"=="1" (
     echo [OK] Rilevata GPU NVIDIA: installazione supporto CUDA...
-    "%VENV_PIP%" install fastapi "uvicorn[standard]" python-multipart soundfile numpy yt-dlp "audio-separator[gpu]>=0.30.0"
+    "%VENV_PIP%" install --prefer-binary fastapi "uvicorn[standard]" python-multipart soundfile numpy yt-dlp "audio-separator[gpu]>=0.30.0"
+    set "PIP_ERR=!errorlevel!"
     set "DEFAULT_S1=model_bs_roformer_ep_317_sdr_12.9755.ckpt"
 ) else (
-    echo [INFO] Nessuna GPU NVIDIA rilevata: installazione modalita CPU...
-    "%VENV_PIP%" install fastapi "uvicorn[standard]" python-multipart soundfile numpy yt-dlp "audio-separator[cpu]>=0.30.0"
+    echo [INFO] Nessuna GPU NVIDIA rilevata: installazione modalita CPU multi-core...
+    "%VENV_PIP%" install --prefer-binary fastapi "uvicorn[standard]" python-multipart soundfile numpy yt-dlp "audio-separator[cpu]>=0.30.0"
+    set "PIP_ERR=!errorlevel!"
     set "DEFAULT_S1=UVR-MDX-NET-Voc_FT.onnx"
 )
 
-if %errorlevel% neq 0 (
+if not "!PIP_ERR!"=="0" (
     echo [ERRORE] Errore durante l'installazione dei pacchetti Python.
     pause
     exit /b 1

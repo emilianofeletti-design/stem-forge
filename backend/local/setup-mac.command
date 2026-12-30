@@ -23,29 +23,37 @@ fi
 PY_BIN=""
 for candidate in python3.11 python3.12 python3.10 python3; do
   if command -v "$candidate" >/dev/null 2>&1; then
-    PY_BIN="$(command -v "$candidate")"
-    break
+    if "$candidate" -c "import sys; raise SystemExit(0 if (3,10)<=sys.version_info[:2]<=(3,12) else 1)" >/dev/null 2>&1; then
+      PY_BIN="$(command -v "$candidate")"
+      break
+    fi
   fi
 done
 
 if [ -z "$PY_BIN" ]; then
-  echo "[ERRORE] Python 3 non trovato. Installalo da https://www.python.org/downloads/ oppure con: brew install python@3.11"
+  echo "[ERRORE] Serve Python 3.11 o 3.12. Installalo con: brew install python@3.11"
   exit 1
 fi
 
-echo "[OK] Python trovato: $PY_BIN"
+echo "[OK] Python compatibile trovato: $PY_BIN"
 
 mkdir -p "$BASE/models" "$BASE/jobs" "$HOME/Applications"
 cp "$SRC_BACKEND/app.py" "$BASE/app.py"
+
+if [ -x "$BASE/.venv/bin/python" ]; then
+  if ! "$BASE/.venv/bin/python" -c "import sys; raise SystemExit(0 if (3,10)<=sys.version_info[:2]<=(3,12) else 1)" >/dev/null 2>&1; then
+    rm -rf "$BASE/.venv"
+  fi
+fi
 
 if [ ! -x "$BASE/.venv/bin/python" ]; then
   echo "[INFO] Creazione ambiente virtuale Python..."
   "$PY_BIN" -m venv "$BASE/.venv"
 fi
 
-"$BASE/.venv/bin/pip" install --upgrade pip >/dev/null 2>&1
-echo "[INFO] Installazione librerie AI (puo richiedere 3-5 minuti al primo avvio)..."
-"$BASE/.venv/bin/pip" install fastapi "uvicorn[standard]" python-multipart soundfile numpy yt-dlp "audio-separator[cpu]>=0.30.0"
+"$BASE/.venv/bin/pip" install --upgrade pip setuptools wheel >/dev/null 2>&1
+echo "[INFO] Installazione librerie AI precompilate (puo richiedere 3-5 minuti al primo avvio)..."
+"$BASE/.venv/bin/pip" install --prefer-binary fastapi "uvicorn[standard]" python-multipart soundfile numpy yt-dlp "audio-separator[cpu]>=0.30.0"
 
 cat > "$BASE/start-server.sh" <<EOF
 #!/usr/bin/env bash

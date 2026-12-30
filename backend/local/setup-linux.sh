@@ -23,32 +23,40 @@ fi
 PY_BIN=""
 for candidate in python3.11 python3.12 python3.10 python3; do
   if command -v "$candidate" >/dev/null 2>&1; then
-    PY_BIN="$(command -v "$candidate")"
-    break
+    if "$candidate" -c "import sys; raise SystemExit(0 if (3,10)<=sys.version_info[:2]<=(3,12) else 1)" >/dev/null 2>&1; then
+      PY_BIN="$(command -v "$candidate")"
+      break
+    fi
   fi
 done
 
 if [ -z "$PY_BIN" ]; then
-  echo "[ERRORE] Python 3 non trovato. Installa python3 e python3-venv."
+  echo "[ERRORE] Serve Python 3.11 o 3.12 (es. sudo apt install python3.11 python3.11-venv)."
   exit 1
 fi
 
 mkdir -p "$BASE/models" "$BASE/jobs" "$HOME/.local/share/applications"
 cp "$SRC_BACKEND/app.py" "$BASE/app.py"
 
+if [ -x "$BASE/.venv/bin/python" ]; then
+  if ! "$BASE/.venv/bin/python" -c "import sys; raise SystemExit(0 if (3,10)<=sys.version_info[:2]<=(3,12) else 1)" >/dev/null 2>&1; then
+    rm -rf "$BASE/.venv"
+  fi
+fi
+
 if [ ! -x "$BASE/.venv/bin/python" ]; then
   "$PY_BIN" -m venv "$BASE/.venv"
 fi
 
-"$BASE/.venv/bin/pip" install --upgrade pip >/dev/null 2>&1
+"$BASE/.venv/bin/pip" install --upgrade pip setuptools wheel >/dev/null 2>&1
 
 if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
   echo "[OK] GPU NVIDIA rilevata: installazione CUDA..."
-  "$BASE/.venv/bin/pip" install fastapi "uvicorn[standard]" python-multipart soundfile numpy yt-dlp "audio-separator[gpu]>=0.30.0"
+  "$BASE/.venv/bin/pip" install --prefer-binary fastapi "uvicorn[standard]" python-multipart soundfile numpy yt-dlp "audio-separator[gpu]>=0.30.0"
   DEFAULT_S1="model_bs_roformer_ep_317_sdr_12.9755.ckpt"
 else
-  echo "[INFO] Modalita CPU..."
-  "$BASE/.venv/bin/pip" install fastapi "uvicorn[standard]" python-multipart soundfile numpy yt-dlp "audio-separator[cpu]>=0.30.0"
+  echo "[INFO] Modalita CPU multi-core..."
+  "$BASE/.venv/bin/pip" install --prefer-binary fastapi "uvicorn[standard]" python-multipart soundfile numpy yt-dlp "audio-separator[cpu]>=0.30.0"
   DEFAULT_S1="UVR-MDX-NET-Voc_FT.onnx"
 fi
 
