@@ -6,7 +6,22 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT) || 3000;
+function getCliArg(name: string): string | undefined {
+  const idx = process.argv.indexOf(name);
+  if (idx !== -1 && idx + 1 < process.argv.length) {
+    return process.argv[idx + 1];
+  }
+  const prefix = `${name}=`;
+  const eqArg = process.argv.find((a) => a.startsWith(prefix));
+  return eqArg ? eqArg.slice(prefix.length) : undefined;
+}
+
+const cliPort = Number(getCliArg('--port'));
+const PORT =
+  Number.isFinite(cliPort) && cliPort > 0
+    ? cliPort
+    : Number(process.env.PORT) || 3000;
+const HOST = getCliArg('--host') || '0.0.0.0';
 const VIDEO_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
 const API_KEY_RE = /^[a-zA-Z0-9_-]{20,80}$/;
 const MAX_DURATION_SECONDS = 720; // 12 minutes max for responsive browser STFT decoding
@@ -415,8 +430,12 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`StemForge server attivo su http://0.0.0.0:${PORT}`);
+  const server = app.listen(PORT, HOST, () => {
+    console.log(`StemForge server attivo su http://${HOST}:${PORT}`);
+  });
+  server.on('error', (err) => {
+    console.error(`Impossibile avviare il server su ${HOST}:${PORT}:`, err);
+    process.exit(1);
   });
 }
 

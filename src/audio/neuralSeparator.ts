@@ -23,6 +23,12 @@ import {
   splitGuitarStem,
   type SeparateOptions,
 } from './stemSeparator';
+import {
+  detectSafeWebGpu,
+  isWebGpuBroken,
+  isWebGpuDeviceLostError,
+  markWebGpuBroken,
+} from './webgpuState';
 
 export type NeuralModelId = 'cascade-fast' | 'cascade' | 'htdemucs';
 
@@ -95,16 +101,7 @@ async function loadOrt(): Promise<OrtModule> {
 }
 
 export async function detectWebGpuSupport(): Promise<boolean> {
-  try {
-    const nav = navigator as Navigator & {
-      gpu?: { requestAdapter: () => Promise<unknown | null> };
-    };
-    if (!nav.gpu) return false;
-    const adapter = await nav.gpu.requestAdapter();
-    return Boolean(adapter);
-  } catch {
-    return false;
-  }
+  return detectSafeWebGpu();
 }
 
 export async function getNeuralCacheStatus(): Promise<{
@@ -183,8 +180,11 @@ async function getOrCreateModelSession(
           };
 
   const hit = sessionPool.get(spec.cacheKey);
-  if (hit) {
+  if (hit && !(hit.backend === 'webgpu' && (!webgpuAvailable || isWebGpuBroken()))) {
     return { ort, session: hit.session, backend: hit.backend };
+  }
+  if (hit && hit.backend === 'webgpu') {
+    sessionPool.delete(spec.cacheKey);
   }
 
   // Reuse background prefetched download if Stage 1 already triggered it
@@ -238,15 +238,17 @@ async function getOrCreateModelSession(
     percent: 24,
   });
 
-  if (webgpuAvailable) {
+  if (webgpuAvailable && !isWebGpuBroken()) {
     try {
       const session = await ort.InferenceSession.create(bytes, {
         executionProviders: ['webgpu'],
         graphOptimizationLevel: spec.webgpuOptLevel,
+        enableMemPattern: false,
       });
       sessionPool.set(spec.cacheKey, { session, backend: 'webgpu' });
       return { ort, session, backend: 'webgpu' };
     } catch {
+      markWebGpuBroken();
       onProgress?.({
         stage: 'analyzing',
         label: `WebGPU non compatibile su questa scheda, passaggio a WASM per ${spec.title}...`,
@@ -349,117 +351,139 @@ async function runRoformerInference(
   const paddedScratch = new Float32Array((ROFORMER_T - 1) * 512 + ROFORMER_N_FFT);
   const stemChanBuf = new Float32Array(ROFORMER_CHUNK_SAMPLES);
 
-  const yieldToUI = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+  const yieldToUI = (ms = 0) =>
+    new Promise<void>((resolve) => setTimeout(resolve, ms));
   let avgSegMs = 0;
 
-  for (let seg = 0; seg < numSegments; seg++) {
-    if (signal?.aborted) {
-      throw new DOMException('Separazione annullata', 'AbortError');
-    }
-
-    const segStart = seg * STEP;
-    const segLen = Math.min(ROFORMER_CHUNK_SAMPLES, total - segStart);
-
-    chunkL.fill(0);
-    chunkR.fill(0);
-    chunkL.set(inL.subarray(segStart, segStart + segLen), 0);
-    chunkR.set(inR.subarray(segStart, segStart + segLen), 0);
-
-    const etaStr =
-      avgSegMs > 0 ? formatEta(((numSegments - seg) * avgSegMs) / 1000) : '';
-    const pct = Math.round(
-      progressRange[0] + (seg / numSegments) * (progressRange[1] - progressRange[0])
-    );
-    onProgress?.({
-      stage: 'separating',
-      label: `${labelPrefix} · segmento ${seg + 1}/${numSegments} (${backend === 'webgpu' ? 'WebGPU' : 'WASM'}${etaStr})...`,
-      percent: pct,
-    });
-    await yieldToUI();
-
-    const tSeg0 = performance.now();
-
-    // 1. Exact PyTorch-parity STFT
-    roformerStftStereo(chunkL, chunkR, specReal, specImag, scratchRe, scratchIm);
-
-    const tInReal = new ort.Tensor('float32', specReal, [1, 2, ROFORMER_F, ROFORMER_T]);
-    const tInImag = new ort.Tensor('float32', specImag, [1, 2, ROFORMER_F, ROFORMER_T]);
-
-    let outRealTensor: import('onnxruntime-web/webgpu').Tensor | null = null;
-    let outImagTensor: import('onnxruntime-web/webgpu').Tensor | null = null;
-
-    try {
-      const results = await session.run({
-        spec_real: tInReal,
-        spec_imag: tInImag,
-      });
-      outRealTensor = results.out_spec_real ?? results[session.outputNames[0]];
-      outImagTensor = results.out_spec_imag ?? results[session.outputNames[1]];
-
-      // getData() works safely whether ORT places output tensors in CPU or WebGPU memory
-      const outRealData = (await outRealTensor.getData()) as Float32Array;
-      const outImagData = (await outImagTensor.getData()) as Float32Array;
-
-      const sliceStride = ROFORMER_F * ROFORMER_T;
-      const stemStride = 2 * sliceStride;
-      const hasPrevOverlap = seg > 0;
-      const hasNextOverlap = seg < numSegments - 1;
-      const fadeOutStart = ROFORMER_CHUNK_SAMPLES - OVERLAP;
-
-      // 2. Inverse STFT & linear crossfade overlap-add for all 6 stereo stems
-      for (let s = 0; s < 6; s++) {
-        const dstL = outL[s];
-        const dstR = outR[s];
-
-        // Left channel
-        roformerIstftChannel(
-          outRealData,
-          outImagData,
-          s * stemStride,
-          stemChanBuf,
-          scratchRe,
-          scratchIm,
-          paddedScratch
-        );
-        for (let i = 0; i < segLen; i++) {
-          let w = 1;
-          if (hasPrevOverlap && i < OVERLAP) {
-            w = fadeIn[i];
-          } else if (hasNextOverlap && i >= fadeOutStart) {
-            w = fadeOut[i - fadeOutStart];
-          }
-          dstL[segStart + i] += stemChanBuf[i] * w;
-        }
-
-        // Right channel
-        roformerIstftChannel(
-          outRealData,
-          outImagData,
-          s * stemStride + sliceStride,
-          stemChanBuf,
-          scratchRe,
-          scratchIm,
-          paddedScratch
-        );
-        for (let i = 0; i < segLen; i++) {
-          let w = 1;
-          if (hasPrevOverlap && i < OVERLAP) {
-            w = fadeIn[i];
-          } else if (hasNextOverlap && i >= fadeOutStart) {
-            w = fadeOut[i - fadeOutStart];
-          }
-          dstR[segStart + i] += stemChanBuf[i] * w;
-        }
+  try {
+    for (let seg = 0; seg < numSegments; seg++) {
+      if (signal?.aborted) {
+        throw new DOMException('Separazione annullata', 'AbortError');
       }
-    } finally {
-      tInReal.dispose();
-      tInImag.dispose();
-      outRealTensor?.dispose();
-      outImagTensor?.dispose();
-    }
 
-    const segMs = performance.now() - tSeg0;
-    avgSegMs = avgSegMs === 0 ? segMs : avgSegMs * 0.75 + segMs * 0.25;
+      const segStart = seg * STEP;
+      const segLen = Math.min(ROFORMER_CHUNK_SAMPLES, total - segStart);
+
+      chunkL.fill(0);
+      chunkR.fill(0);
+      chunkL.set(inL.subarray(segStart, segStart + segLen), 0);
+      chunkR.set(inR.subarray(segStart, segStart + segLen), 0);
+
+      const etaStr =
+        avgSegMs > 0 ? formatEta(((numSegments - seg) * avgSegMs) / 1000) : '';
+      const pct = Math.round(
+        progressRange[0] + (seg / numSegments) * (progressRange[1] - progressRange[0])
+      );
+      onProgress?.({
+        stage: 'separating',
+        label: `${labelPrefix} · segmento ${seg + 1}/${numSegments} (${backend === 'webgpu' ? 'WebGPU' : 'WASM'}${etaStr})...`,
+        percent: pct,
+      });
+      await yieldToUI(backend === 'webgpu' ? 16 : 0);
+
+      const tSeg0 = performance.now();
+
+      // 1. Exact PyTorch-parity STFT
+      roformerStftStereo(chunkL, chunkR, specReal, specImag, scratchRe, scratchIm);
+
+      const tInReal = new ort.Tensor('float32', specReal, [1, 2, ROFORMER_F, ROFORMER_T]);
+      const tInImag = new ort.Tensor('float32', specImag, [1, 2, ROFORMER_F, ROFORMER_T]);
+
+      let outRealTensor: import('onnxruntime-web/webgpu').Tensor | null = null;
+      let outImagTensor: import('onnxruntime-web/webgpu').Tensor | null = null;
+
+      try {
+        const results = await session.run({
+          spec_real: tInReal,
+          spec_imag: tInImag,
+        });
+        outRealTensor = results.out_spec_real ?? results[session.outputNames[0]];
+        outImagTensor = results.out_spec_imag ?? results[session.outputNames[1]];
+
+        // getData() works safely whether ORT places output tensors in CPU or WebGPU memory
+        const outRealData = (await outRealTensor.getData()) as Float32Array;
+        const outImagData = (await outImagTensor.getData()) as Float32Array;
+
+        const sliceStride = ROFORMER_F * ROFORMER_T;
+        const stemStride = 2 * sliceStride;
+        const hasPrevOverlap = seg > 0;
+        const hasNextOverlap = seg < numSegments - 1;
+        const fadeOutStart = ROFORMER_CHUNK_SAMPLES - OVERLAP;
+
+        // 2. Inverse STFT & linear crossfade overlap-add for all 6 stereo stems
+        for (let s = 0; s < 6; s++) {
+          const dstL = outL[s];
+          const dstR = outR[s];
+
+          // Left channel
+          roformerIstftChannel(
+            outRealData,
+            outImagData,
+            s * stemStride,
+            stemChanBuf,
+            scratchRe,
+            scratchIm,
+            paddedScratch
+          );
+          for (let i = 0; i < segLen; i++) {
+            let w = 1;
+            if (hasPrevOverlap && i < OVERLAP) {
+              w = fadeIn[i];
+            } else if (hasNextOverlap && i >= fadeOutStart) {
+              w = fadeOut[i - fadeOutStart];
+            }
+            dstL[segStart + i] += stemChanBuf[i] * w;
+          }
+
+          // Right channel
+          roformerIstftChannel(
+            outRealData,
+            outImagData,
+            s * stemStride + sliceStride,
+            stemChanBuf,
+            scratchRe,
+            scratchIm,
+            paddedScratch
+          );
+          for (let i = 0; i < segLen; i++) {
+            let w = 1;
+            if (hasPrevOverlap && i < OVERLAP) {
+              w = fadeIn[i];
+            } else if (hasNextOverlap && i >= fadeOutStart) {
+              w = fadeOut[i - fadeOutStart];
+            }
+            dstR[segStart + i] += stemChanBuf[i] * w;
+          }
+        }
+      } finally {
+        tInReal.dispose();
+        tInImag.dispose();
+        outRealTensor?.dispose();
+        outImagTensor?.dispose();
+      }
+
+      const segMs = performance.now() - tSeg0;
+      avgSegMs = avgSegMs === 0 ? segMs : avgSegMs * 0.75 + segMs * 0.25;
+    }
+  } catch (err) {
+    if (backend === 'webgpu' && isWebGpuDeviceLostError(err)) {
+      markWebGpuBroken();
+      sessionPool.delete(ROFORMER_CACHE_KEY);
+      onProgress?.({
+        stage: 'analyzing',
+        label: 'WebGPU interrotta, recupero automatico di BS-RoFormer su CPU (WASM)...',
+        percent: progressRange[0],
+      });
+      return runRoformerInference(
+        sourceBuffer,
+        audioCtx,
+        onProgress,
+        signal,
+        progressRange,
+        labelPrefix
+      );
+    }
+    throw err;
   }
 
   const stems = {} as Record<NeuralSourceKey, AudioBuffer>;
@@ -564,57 +588,80 @@ async function runHtdemucsInference(
 
   const inputName = session.inputNames[0] || 'mix';
   const outputName = session.outputNames[0] || 'stems';
-  const yieldToUI = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+  const yieldToUI = (ms = 0) =>
+    new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-  for (let i = 0; i < nChunks; i++) {
-    if (signal?.aborted) {
-      throw new DOMException('Separazione annullata', 'AbortError');
-    }
+  try {
+    for (let i = 0; i < nChunks; i++) {
+      if (signal?.aborted) {
+        throw new DOMException('Separazione annullata', 'AbortError');
+      }
 
-    const start = i * STRIDE_SAMPLES;
-    const end = Math.min(start + SEGMENT_SAMPLES, total);
-    const clen = end - start;
+      const start = i * STRIDE_SAMPLES;
+      const end = Math.min(start + SEGMENT_SAMPLES, total);
+      const clen = end - start;
 
-    chunkInput.fill(0);
-    chunkInput.set(inL.subarray(start, end), 0);
-    chunkInput.set(inR.subarray(start, end), SEGMENT_SAMPLES);
+      chunkInput.fill(0);
+      chunkInput.set(inL.subarray(start, end), 0);
+      chunkInput.set(inR.subarray(start, end), SEGMENT_SAMPLES);
 
-    const pct = Math.round(
-      progressRange[0] + (i / nChunks) * (progressRange[1] - progressRange[0])
-    );
-    onProgress?.({
-      stage: 'separating',
-      label: `${labelPrefix} · blocco ${i + 1}/${nChunks} (${backend === 'webgpu' ? 'WebGPU' : 'WASM'})...`,
-      percent: pct,
-    });
-    await yieldToUI();
+      const pct = Math.round(
+        progressRange[0] + (i / nChunks) * (progressRange[1] - progressRange[0])
+      );
+      onProgress?.({
+        stage: 'separating',
+        label: `${labelPrefix} · blocco ${i + 1}/${nChunks} (${backend === 'webgpu' ? 'WebGPU' : 'WASM'})...`,
+        percent: pct,
+      });
+      await yieldToUI(backend === 'webgpu' ? 16 : 0);
 
-    const inputTensor = new ort.Tensor('float32', chunkInput, [1, 2, SEGMENT_SAMPLES]);
-    let outputTensor: import('onnxruntime-web/webgpu').Tensor | null = null;
-    try {
-      const results = await session.run({ [inputName]: inputTensor });
-      outputTensor = results[outputName];
-      const data = (await outputTensor.getData()) as Float32Array;
-      const stemStride = 2 * SEGMENT_SAMPLES;
+      const inputTensor = new ort.Tensor('float32', chunkInput, [1, 2, SEGMENT_SAMPLES]);
+      let outputTensor: import('onnxruntime-web/webgpu').Tensor | null = null;
+      try {
+        const results = await session.run({ [inputName]: inputTensor });
+        outputTensor = results[outputName];
+        const data = (await outputTensor.getData()) as Float32Array;
+        const stemStride = 2 * SEGMENT_SAMPLES;
 
-      for (let s = 0; s < 6; s++) {
-        const baseL = s * stemStride;
-        const baseR = baseL + SEGMENT_SAMPLES;
-        const dstL = outL[s];
-        const dstR = outR[s];
-        for (let t = 0; t < clen; t++) {
-          const w = window[t];
-          dstL[start + t] += data[baseL + t] * w;
-          dstR[start + t] += data[baseR + t] * w;
+        for (let s = 0; s < 6; s++) {
+          const baseL = s * stemStride;
+          const baseR = baseL + SEGMENT_SAMPLES;
+          const dstL = outL[s];
+          const dstR = outR[s];
+          for (let t = 0; t < clen; t++) {
+            const w = window[t];
+            dstL[start + t] += data[baseL + t] * w;
+            dstR[start + t] += data[baseR + t] * w;
+          }
         }
+        for (let t = 0; t < clen; t++) {
+          weight[start + t] += window[t];
+        }
+      } finally {
+        inputTensor.dispose();
+        outputTensor?.dispose();
       }
-      for (let t = 0; t < clen; t++) {
-        weight[start + t] += window[t];
-      }
-    } finally {
-      inputTensor.dispose();
-      outputTensor?.dispose();
     }
+  } catch (err) {
+    if (backend === 'webgpu' && isWebGpuDeviceLostError(err)) {
+      markWebGpuBroken();
+      sessionPool.delete(HTDEMUCS_WEBGPU_KEY);
+      sessionPool.delete(HTDEMUCS_WASM_KEY);
+      onProgress?.({
+        stage: 'analyzing',
+        label: 'WebGPU interrotta, recupero automatico di HTDemucs su CPU (WASM)...',
+        percent: progressRange[0],
+      });
+      return runHtdemucsInference(
+        sourceBuffer,
+        audioCtx,
+        onProgress,
+        signal,
+        progressRange,
+        labelPrefix
+      );
+    }
+    throw err;
   }
 
   const stems = {} as Record<NeuralSourceKey, AudioBuffer>;

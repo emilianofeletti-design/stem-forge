@@ -24,6 +24,19 @@ import {
 import { StemAudioEngine } from './audio/audioEngine';
 import { generateClickBuffer } from './audio/clickTrack';
 import { separateAudioBufferNeural } from './audio/neuralSeparator';
+import { triggerStemForgeProtocolStart } from './audio/localLauncher';
+import {
+  DEFAULT_LOCAL_SERVER_URL,
+  checkRemoteServerHealth,
+  getSavedServerConfig,
+  isLocalServerUrl,
+  saveServerConfig,
+  sendServerHeartbeat,
+  separateViaRemoteServer,
+  shutdownLocalServer,
+  type RemotePipeline,
+  type RemoteServerHealth,
+} from './audio/remoteBackend';
 import { extractPeaks, separateAudioBuffer } from './audio/stemSeparator';
 import { renderAndDownloadWav } from './audio/wavExporter';
 import { SourceInputPanel } from './components/SourceInputPanel';
@@ -57,8 +70,19 @@ export default function App() {
   const cachedSourceRef = useRef<CachedAudioSource | null>(null);
 
   const [separationMode, setSeparationMode] = useState<SeparationMode>('4-stems');
-  const [separationEngine, setSeparationEngine] = useState<SeparationEngine>('cascade-fast');
+  const [separationEngine, setSeparationEngine] = useState<SeparationEngine>(() =>
+    getSavedServerConfig().url ? 'server' : 'cascade-fast'
+  );
   const [stage1Profile, setStage1Profile] = useState<Stage1Profile>('metal');
+  const [serverConfig, setServerConfig] = useState<{ url: string; apiKey: string }>(() =>
+    getSavedServerConfig()
+  );
+  const [serverPipeline, setServerPipeline] = useState<RemotePipeline>('cascade');
+  const [serverHealth, setServerHealth] = useState<RemoteServerHealth | null>(null);
+  const [serverChecking, setServerChecking] = useState(false);
+  const [localLaunching, setLocalLaunching] = useState(false);
+  const [localLaunchHint, setLocalLaunchHint] = useState<string | null>(null);
+  const launchPollTimerRef = useRef<number | null>(null);
   const [track, setTrack] = useState<SeparatedTrack | null>(null);
   const [stemControls, setStemControls] = useState<Record<StemId, StemControlState>>(
     () => createInitialStemControls()
@@ -103,13 +127,173 @@ export default function App() {
     engine.applyClickSettings(clickSettings);
   }, [engine, clickSettings]);
 
-  // Clean up audio engine on unmount
+  // Clean up audio engine and any active local-launch polling timer on unmount
   useEffect(() => {
     return () => {
+      if (launchPollTimerRef.current !== null) {
+        window.clearInterval(launchPollTimerRef.current);
+        launchPollTimerRef.current = null;
+      }
       abortRef.current?.abort();
       engine.dispose();
     };
   }, [engine]);
+
+  const stopLaunchPolling = useCallback(() => {
+    if (launchPollTimerRef.current !== null) {
+      window.clearInterval(launchPollTimerRef.current);
+      launchPollTimerRef.current = null;
+    }
+    setLocalLaunching(false);
+  }, []);
+
+  const handleCheckServer = useCallback(
+    async (overrideUrl?: string, silent = false) => {
+      const targetUrl = overrideUrl ?? serverConfig.url;
+      if (!targetUrl.trim()) {
+        if (!silent) setServerHealth(null);
+        return null;
+      }
+      if (!silent) {
+        setServerChecking(true);
+        setLocalLaunchHint(null);
+      }
+      try {
+        const res = await checkRemoteServerHealth(targetUrl, silent ? 1500 : 8000);
+        if (!silent || res.ok) {
+          setServerHealth(res);
+        }
+        return res;
+      } finally {
+        if (!silent) setServerChecking(false);
+      }
+    },
+    [serverConfig.url]
+  );
+
+  const handleUpdateServerConfig = useCallback(
+    (url: string, apiKey: string) => {
+      stopLaunchPolling();
+      setLocalLaunchHint(null);
+      setServerConfig({ url, apiKey });
+      saveServerConfig(url, apiKey);
+      setServerHealth(null);
+    },
+    [stopLaunchPolling]
+  );
+
+  const handleLaunchLocalServer = useCallback(() => {
+    stopLaunchPolling();
+    setLocalLaunchHint(null);
+
+    const nextUrl = DEFAULT_LOCAL_SERVER_URL;
+    setServerConfig((prev) => {
+      const updated = { ...prev, url: nextUrl };
+      saveServerConfig(updated.url, updated.apiKey);
+      return updated;
+    });
+    setSeparationEngine('server');
+    setLocalLaunching(true);
+
+    // Invoke OS-registered stemforge://start handler (zero PowerShell, zero startup items)
+    triggerStemForgeProtocolStart();
+
+    let attempts = 0;
+    const maxAttempts = 24; // ~36 seconds window for cold local startup
+    const pollOnce = async () => {
+      attempts += 1;
+      const res = await checkRemoteServerHealth(nextUrl, 1400);
+      if (res.ok) {
+        stopLaunchPolling();
+        setServerHealth(res);
+        setLocalLaunchHint(null);
+        return;
+      }
+      if (attempts >= maxAttempts) {
+        stopLaunchPolling();
+        setServerHealth(res);
+        setLocalLaunchHint(
+          'Il server locale non ha risposto. Se è la prima volta su questo PC, scarica ed esegui l’installer una sola volta qui sotto.'
+        );
+      }
+    };
+
+    window.setTimeout(() => {
+      void pollOnce();
+    }, 900);
+    launchPollTimerRef.current = window.setInterval(() => {
+      void pollOnce();
+    }, 1500);
+  }, [stopLaunchPolling]);
+
+  const handleShutdownLocalServer = useCallback(async () => {
+    stopLaunchPolling();
+    const targetUrl = serverConfig.url || DEFAULT_LOCAL_SERVER_URL;
+    const ok = await shutdownLocalServer(targetUrl, serverConfig.apiKey);
+    if (ok) {
+      setServerHealth(null);
+      setLocalLaunchHint('Server locale spento correttamente (RAM/GPU liberate).');
+    }
+  }, [serverConfig.url, serverConfig.apiKey, stopLaunchPolling]);
+
+  // Auto-check saved AI server OR silently detect an already-running http://localhost:8000 on startup
+  useEffect(() => {
+    const initial = getSavedServerConfig();
+    if (initial.url) {
+      void handleCheckServer(initial.url, isLocalServerUrl(initial.url));
+    } else {
+      void checkRemoteServerHealth(DEFAULT_LOCAL_SERVER_URL, 1200).then((res) => {
+        if (res.ok) {
+          setServerConfig({ url: DEFAULT_LOCAL_SERVER_URL, apiKey: '' });
+          saveServerConfig(DEFAULT_LOCAL_SERVER_URL, '');
+          setServerHealth(res);
+          setSeparationEngine('server');
+        }
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Keep on-demand local server awake while this StemForge tab is open (auto-shuts down 10 min after closing)
+  useEffect(() => {
+    if (!serverHealth?.ok) return;
+    const targetUrl = serverConfig.url;
+    if (!targetUrl) return;
+    const isLocal = Boolean(serverHealth.localMode || isLocalServerUrl(targetUrl));
+    if (!isLocal) return;
+
+    const hbTimer = window.setInterval(() => {
+      void sendServerHeartbeat(targetUrl).then((alive) => {
+        if (!alive) {
+          setServerHealth(null);
+        }
+      });
+    }, 45_000);
+
+    return () => window.clearInterval(hbTimer);
+  }, [serverHealth?.ok, serverHealth?.localMode, serverConfig.url]);
+
+  // Auto-select fast server pipeline (UVR MDX-Net -> HTDemucs) on CPU-only / integrated-GPU PCs
+  const serverPipelineUserTouchedRef = useRef(false);
+  useEffect(() => {
+    if (!serverHealth?.ok || serverPipelineUserTouchedRef.current) return;
+    if (!serverHealth.cuda && serverHealth.device === 'cpu') {
+      setServerPipeline('cascade-fast');
+    }
+  }, [serverHealth?.ok, serverHealth?.cuda, serverHealth?.device]);
+
+  // While local server is warming up models in background, refresh /health until ready
+  useEffect(() => {
+    if (!serverHealth?.ok || !serverHealth.preloading || !serverConfig.url) return;
+    const warmTimer = window.setInterval(() => {
+      void checkRemoteServerHealth(serverConfig.url, 2000).then((res) => {
+        if (res.ok) {
+          setServerHealth(res);
+        }
+      });
+    }, 2500);
+    return () => window.clearInterval(warmTimer);
+  }, [serverHealth?.ok, serverHealth?.preloading, serverConfig.url]);
 
   // Real-time playback animation loop (playhead + meters + loop A-B enforcement)
   useEffect(() => {
@@ -205,7 +389,14 @@ export default function App() {
         const separated =
           engineType === 'fast'
             ? await separateAudioBuffer(source.buffer, ctx, sepOpts)
-            : await separateAudioBufferNeural(source.buffer, ctx, engineType, sepOpts);
+            : engineType === 'server'
+              ? await separateViaRemoteServer(source.buffer, ctx, {
+                  ...sepOpts,
+                  serverUrl: serverConfig.url,
+                  apiKey: serverConfig.apiKey,
+                  pipeline: serverPipeline,
+                })
+              : await separateAudioBufferNeural(source.buffer, ctx, engineType, sepOpts);
 
         const freshStems = createInitialStemControls();
         const freshMaster = createInitialMasterFx();
@@ -238,16 +429,18 @@ export default function App() {
               ? err.message
               : 'Errore durante la separazione delle tracce.';
           setErrorMessage(
-            engineType !== 'fast'
-              ? `${msg} Puoi riprovare, passare all'altro modello AI oppure scegliere "DSP" per una separazione immediata offline.`
-              : msg
+            engineType === 'server'
+              ? `${msg} Verifica che il server GPU sia attivo oppure passa a un motore locale ("Cascata Veloce" / "DSP").`
+              : engineType !== 'fast'
+                ? `${msg} Puoi riprovare, passare all'altro modello AI, usare "Server AI (GPU)" oppure scegliere "DSP" per una separazione immediata offline.`
+                : msg
           );
         }
       } finally {
         setSeparationProgress(null);
       }
     },
-    [engine, stage1Profile]
+    [engine, stage1Profile, serverConfig.url, serverConfig.apiKey, serverPipeline]
   );
 
   const handleChangeSeparationMode = useCallback(
@@ -288,6 +481,22 @@ export default function App() {
       }
     },
     [track, separationEngine, separationMode, stage1Profile, runSeparation]
+  );
+
+  const handleChangeServerPipeline = useCallback(
+    (nextPipeline: RemotePipeline) => {
+      serverPipelineUserTouchedRef.current = true;
+      setServerPipeline(nextPipeline);
+      if (
+        cachedSourceRef.current &&
+        track &&
+        separationEngine === 'server' &&
+        nextPipeline !== serverPipeline
+      ) {
+        void runSeparation(cachedSourceRef.current, separationMode, 'server', stage1Profile);
+      }
+    },
+    [track, separationEngine, separationMode, serverPipeline, stage1Profile, runSeparation]
   );
 
   // Process a raw lossless AudioBuffer directly (e.g. from StereoPcmRecorder)
@@ -706,6 +915,18 @@ export default function App() {
           onChangeSeparationEngine={handleChangeSeparationEngine}
           stage1Profile={stage1Profile}
           onChangeStage1Profile={handleChangeStage1Profile}
+          serverUrl={serverConfig.url}
+          serverApiKey={serverConfig.apiKey}
+          serverPipeline={serverPipeline}
+          serverHealth={serverHealth}
+          serverChecking={serverChecking}
+          localLaunching={localLaunching}
+          localLaunchHint={localLaunchHint}
+          onUpdateServerConfig={handleUpdateServerConfig}
+          onChangeServerPipeline={handleChangeServerPipeline}
+          onCheckServer={() => void handleCheckServer()}
+          onLaunchLocalServer={handleLaunchLocalServer}
+          onShutdownLocalServer={() => void handleShutdownLocalServer()}
           separationProgress={separationProgress}
           errorMessage={errorMessage}
           onDismissError={() => setErrorMessage(null)}
@@ -749,22 +970,26 @@ export default function App() {
                   <span aria-hidden="true">·</span>
                   <span
                     className={`font-mono ${
-                      track.engineUsed === 'cascade-fast'
-                        ? 'text-[#FBD3C2]'
-                        : track.engineUsed === 'cascade'
-                          ? 'text-[#6EE7B7]'
-                          : track.engineUsed === 'htdemucs'
-                            ? 'text-[#7DD3FC]'
-                            : 'text-[#94A3B8]'
+                      track.engineUsed === 'server'
+                        ? 'text-[#A7F3D0]'
+                        : track.engineUsed === 'cascade-fast'
+                          ? 'text-[#FBD3C2]'
+                          : track.engineUsed === 'cascade'
+                            ? 'text-[#6EE7B7]'
+                            : track.engineUsed === 'htdemucs'
+                              ? 'text-[#7DD3FC]'
+                              : 'text-[#94A3B8]'
                     }`}
                   >
-                    {track.engineUsed === 'cascade-fast'
-                      ? `Cascata Veloce (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
-                      : track.engineUsed === 'cascade'
-                        ? `Cascata Max (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
-                        : track.engineUsed === 'htdemucs'
-                          ? `HTDemucs (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
-                          : 'DSP Veloce'}
+                    {track.engineUsed === 'server'
+                      ? `Server AI (${serverHealth?.gpuName || 'GPU'})`
+                      : track.engineUsed === 'cascade-fast'
+                        ? `Cascata Veloce (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
+                        : track.engineUsed === 'cascade'
+                          ? `Cascata Max (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
+                          : track.engineUsed === 'htdemucs'
+                            ? `HTDemucs (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
+                            : 'DSP Veloce'}
                   </span>
                   {track.bpm && (
                     <>
@@ -781,8 +1006,22 @@ export default function App() {
                 <div
                   role="radiogroup"
                   aria-label="Cambia motore di separazione sul brano corrente"
-                  className="flex items-center gap-1 rounded-md bg-[#0B0D10] p-0.5"
+                  className="flex flex-wrap items-center gap-1 rounded-md bg-[#0B0D10] p-0.5"
                 >
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={track.engineUsed === 'server'}
+                    disabled={Boolean(separationProgress)}
+                    onClick={() => handleChangeSeparationEngine('server')}
+                    className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                      track.engineUsed === 'server'
+                        ? 'bg-[#10B981]/25 text-[#A7F3D0]'
+                        : 'text-[#8A94A3] hover:text-white'
+                    }`}
+                  >
+                    Server AI
+                  </button>
                   <button
                     type="button"
                     role="radio"

@@ -1,6 +1,11 @@
 import type { SeparationProgress, Stage1Profile } from '../types/audio';
 import { isModelCachedInOpfs, loadOrFetchModelBytes } from './modelCache';
 import { MdxStftProcessor, type MdxModelSpec } from './mdxStft';
+import {
+  isWebGpuBroken,
+  isWebGpuDeviceLostError,
+  markWebGpuBroken,
+} from './webgpuState';
 
 type OrtModule = typeof import('onnxruntime-web/webgpu');
 
@@ -99,7 +104,12 @@ async function getOrCreateMdxSession(
   backend: 'webgpu' | 'wasm';
 }> {
   const hit = mdxSessionPool.get(cfg.cacheKey);
-  if (hit) return hit;
+  if (hit && !(hit.backend === 'webgpu' && (!webgpuAvailable || isWebGpuBroken()))) {
+    return hit;
+  }
+  if (hit && hit.backend === 'webgpu') {
+    mdxSessionPool.delete(cfg.cacheKey);
+  }
 
   const [pStart, pEnd] = progressRange;
   const bytes = await loadOrFetchModelBytes({
@@ -140,16 +150,19 @@ async function getOrCreateMdxSession(
     percent: Math.round(pEnd),
   });
 
-  if (webgpuAvailable) {
+  const canUseWebGpu = webgpuAvailable && !isWebGpuBroken();
+  if (canUseWebGpu) {
     try {
       const session = await ort.InferenceSession.create(bytes, {
         executionProviders: ['webgpu'],
-        graphOptimizationLevel: 'all',
+        graphOptimizationLevel: 'basic',
+        enableMemPattern: false,
       });
       const entry = { session, backend: 'webgpu' as const };
       mdxSessionPool.set(cfg.cacheKey, entry);
       return entry;
     } catch {
+      markWebGpuBroken();
       // Fallback transparently to WASM CPU execution
     }
   }
@@ -237,92 +250,119 @@ async function runSingleMdxModel(
   const useDenoise = enableDenoise;
   const inputName = session.inputNames[0] || 'input';
   const outputName = session.outputNames[0] || 'output';
-  const yieldToUI = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+  const yieldToUI = (ms = 0) =>
+    new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-  let avgChunkMs = 0;
-  let chunkIdx = 0;
+  try {
+    let avgChunkMs = 0;
+    let chunkIdx = 0;
 
-  for (let start = 0; start < paddedLen; start += step) {
-    if (signal?.aborted) {
-      throw new DOMException('Separazione annullata', 'AbortError');
-    }
+    for (let start = 0; start < paddedLen; start += step) {
+      if (signal?.aborted) {
+        throw new DOMException('Separazione annullata', 'AbortError');
+      }
 
-    const end = Math.min(start + chunkSize, paddedLen);
-    const actualLen = end - start;
-    if (actualLen <= 0) break;
+      const end = Math.min(start + chunkSize, paddedLen);
+      const actualLen = end - start;
+      if (actualLen <= 0) break;
 
-    chunkL.fill(0);
-    chunkR.fill(0);
-    chunkL.set(padMixL.subarray(start, end), 0);
-    chunkR.set(padMixR.subarray(start, end), 0);
+      chunkL.fill(0);
+      chunkR.fill(0);
+      chunkL.set(padMixL.subarray(start, end), 0);
+      chunkR.set(padMixR.subarray(start, end), 0);
 
-    const etaStr =
-      avgChunkMs > 0 ? formatEta(((numChunks - chunkIdx) * avgChunkMs) / 1000) : '';
-    const pct = Math.round(dlEnd + (chunkIdx / numChunks) * (runEnd - dlEnd));
-    onProgress?.({
-      stage: 'separating',
-      label: `${stageLabelPrefix} · blocco ${chunkIdx + 1}/${numChunks} (${backend === 'webgpu' ? 'WebGPU' : 'WASM'}${useDenoise ? ' · Denoise' : ''}${etaStr})...`,
-      percent: pct,
-    });
-    await yieldToUI();
+      const etaStr =
+        avgChunkMs > 0 ? formatEta(((numChunks - chunkIdx) * avgChunkMs) / 1000) : '';
+      const pct = Math.round(dlEnd + (chunkIdx / numChunks) * (runEnd - dlEnd));
+      onProgress?.({
+        stage: 'separating',
+        label: `${stageLabelPrefix} · blocco ${chunkIdx + 1}/${numChunks} (${backend === 'webgpu' ? 'WebGPU' : 'WASM'}${useDenoise ? ' · Denoise' : ''}${etaStr})...`,
+        percent: pct,
+      });
+      // Give the GPU driver 16 ms breathing room on WebGPU to prevent Windows TDR resets
+      await yieldToUI(backend === 'webgpu' ? 16 : 0);
 
-    const t0 = performance.now();
-    stft.forward(chunkL, chunkR, specBuf);
+      const t0 = performance.now();
+      stft.forward(chunkL, chunkR, specBuf);
 
-    const posInput = new ort.Tensor('float32', specBuf, [1, 4, cfg.dimF, cfg.dimT]);
-    let posOut: import('onnxruntime-web/webgpu').Tensor | null = null;
-    try {
-      const posRes = await session.run({ [inputName]: posInput });
-      posOut = posRes[outputName];
-      const posData = (await posOut.getData()) as Float32Array;
+      const posInput = new ort.Tensor('float32', specBuf, [1, 4, cfg.dimF, cfg.dimT]);
+      let posOut: import('onnxruntime-web/webgpu').Tensor | null = null;
+      try {
+        const posRes = await session.run({ [inputName]: posInput });
+        posOut = posRes[outputName];
+        const posData = (await posOut.getData()) as Float32Array;
 
-      if (useDenoise) {
-        for (let k = 0; k < specLen; k++) {
-          negSpecBuf[k] = -specBuf[k];
-        }
-        const negInput = new ort.Tensor('float32', negSpecBuf, [1, 4, cfg.dimF, cfg.dimT]);
-        let negOut: import('onnxruntime-web/webgpu').Tensor | null = null;
-        try {
-          const negRes = await session.run({ [inputName]: negInput });
-          negOut = negRes[outputName];
-          const negData = (await negOut.getData()) as Float32Array;
+        if (useDenoise) {
           for (let k = 0; k < specLen; k++) {
-            predSpecBuf[k] = 0.5 * posData[k] - 0.5 * negData[k];
+            negSpecBuf[k] = -specBuf[k];
           }
-        } finally {
-          negInput.dispose();
-          negOut?.dispose();
+          const negInput = new ort.Tensor('float32', negSpecBuf, [1, 4, cfg.dimF, cfg.dimT]);
+          let negOut: import('onnxruntime-web/webgpu').Tensor | null = null;
+          try {
+            const negRes = await session.run({ [inputName]: negInput });
+            negOut = negRes[outputName];
+            const negData = (await negOut.getData()) as Float32Array;
+            for (let k = 0; k < specLen; k++) {
+              predSpecBuf[k] = 0.5 * posData[k] - 0.5 * negData[k];
+            }
+          } finally {
+            negInput.dispose();
+            negOut?.dispose();
+          }
+        } else {
+          predSpecBuf.set(posData);
+        }
+      } finally {
+        posInput.dispose();
+        posOut?.dispose();
+      }
+
+      stft.inverse(predSpecBuf, predL, predR);
+
+      if (actualLen === chunkSize) {
+        for (let i = 0; i < actualLen; i++) {
+          const w = hannFull[i];
+          accL[start + i] += predL[i] * w;
+          accR[start + i] += predR[i] * w;
+          divider[start + i] += w;
         }
       } else {
-        predSpecBuf.set(posData);
+        const denom = Math.max(1, actualLen - 1);
+        for (let i = 0; i < actualLen; i++) {
+          const w = 0.5 * (1 - Math.cos((2 * Math.PI * i) / denom));
+          accL[start + i] += predL[i] * w;
+          accR[start + i] += predR[i] * w;
+          divider[start + i] += w;
+        }
       }
-    } finally {
-      posInput.dispose();
-      posOut?.dispose();
+
+      const ms = performance.now() - t0;
+      avgChunkMs = avgChunkMs === 0 ? ms : avgChunkMs * 0.75 + ms * 0.25;
+      chunkIdx++;
     }
-
-    stft.inverse(predSpecBuf, predL, predR);
-
-    if (actualLen === chunkSize) {
-      for (let i = 0; i < actualLen; i++) {
-        const w = hannFull[i];
-        accL[start + i] += predL[i] * w;
-        accR[start + i] += predR[i] * w;
-        divider[start + i] += w;
-      }
-    } else {
-      const denom = Math.max(1, actualLen - 1);
-      for (let i = 0; i < actualLen; i++) {
-        const w = 0.5 * (1 - Math.cos((2 * Math.PI * i) / denom));
-        accL[start + i] += predL[i] * w;
-        accR[start + i] += predR[i] * w;
-        divider[start + i] += w;
-      }
+  } catch (err) {
+    if (backend === 'webgpu' && isWebGpuDeviceLostError(err)) {
+      markWebGpuBroken();
+      mdxSessionPool.delete(cfg.cacheKey);
+      onProgress?.({
+        stage: 'analyzing',
+        label: `WebGPU interrotta (memoria/driver GPU), recupero automatico su CPU (WASM)...`,
+        percent: Math.round(dlEnd),
+      });
+      return runSingleMdxModel(
+        ort,
+        cfg,
+        mixL,
+        mixR,
+        false,
+        progressRange,
+        stageLabelPrefix,
+        onProgress,
+        signal,
+        false
+      );
     }
-
-    const ms = performance.now() - t0;
-    avgChunkMs = avgChunkMs === 0 ? ms : avgChunkMs * 0.75 + ms * 0.25;
-    chunkIdx++;
+    throw err;
   }
 
   const outL = new Float32Array(totalLen);

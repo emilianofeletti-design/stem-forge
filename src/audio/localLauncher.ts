@@ -1,0 +1,585 @@
+import backendAppPyRaw from '../../backend/app.py?raw';
+import { triggerBlobDownload } from './wavExporter';
+
+export type LocalInstallerOs = 'windows' | 'mac' | 'linux';
+
+export function detectUserOs(): LocalInstallerOs {
+  if (typeof navigator === 'undefined') return 'windows';
+  const ua = navigator.userAgent.toLowerCase();
+  if (ua.includes('mac os') || ua.includes('macintosh')) return 'mac';
+  if (ua.includes('linux') && !ua.includes('android')) return 'linux';
+  return 'windows';
+}
+
+function utf8ToBase64Lines(text: string, lineWidth = 76): string[] {
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  const b64 = btoa(binary);
+  const lines: string[] = [];
+  for (let i = 0; i < b64.length; i += lineWidth) {
+    lines.push(b64.slice(i, i + lineWidth));
+  }
+  return lines;
+}
+
+function buildWindowsSelfContainedBat(): string {
+  const b64Lines = utf8ToBase64Lines(backendAppPyRaw);
+  const echoBlock = b64Lines.map((line) => `    echo ${line}`).join('\r\n');
+
+  const lines = [
+    '@echo off',
+    'chcp 65001 >nul',
+    'setlocal EnableDelayedExpansion',
+    '',
+    'echo ============================================================',
+    'echo   StemForge — Installazione Server AI Locale (1-Clic)',
+    'echo ============================================================',
+    'echo.',
+    'echo Questo setup configura il server sul tuo PC una sola volta:',
+    'echo   - Nessun avvio automatico all\'accensione del PC',
+    'echo   - Si accende solo quando clicchi "Avvia Server Locale" sul sito',
+    'echo   - Si spegne da solo 10 minuti dopo aver chiuso StemForge',
+    'echo.',
+    '',
+    'set "BASE=%LOCALAPPDATA%\\StemForgeServer"',
+    '',
+    'rem --- 1. Individua Python 3.10 - 3.12 ---',
+    'set "PY_CMD="',
+    'for %%P in ("py -3.11" "py -3.12" "py -3.10" "py -3" "python") do (',
+    '    %%~P --version >nul 2>&1',
+    '    if !errorlevel! == 0 (',
+    '        set "PY_CMD=%%~P"',
+    '        goto :python_found',
+    '    )',
+    ')',
+    '',
+    'echo [INFO] Python non trovato. Provo a installare Python 3.11 con winget...',
+    'where winget >nul 2>&1',
+    'if %errorlevel% == 0 (',
+    '    winget install -e --id Python.Python.3.11 --accept-package-agreements --accept-source-agreements',
+    '    echo.',
+    '    echo Python installato! Chiudi questa finestra e riapri questo file.',
+    '    pause',
+    '    exit /b 0',
+    ')',
+    '',
+    'echo [ERRORE] Serve Python 3.11: https://www.python.org/downloads/',
+    'echo Durante l\'installazione spunta "Add python.exe to PATH", poi rilancia questo file.',
+    'pause',
+    'exit /b 1',
+    '',
+    ':python_found',
+    'echo [OK] Trovato Python: %PY_CMD%',
+    '',
+    'rem --- 2. Verifica opzionale FFmpeg ---',
+    'where ffmpeg >nul 2>&1',
+    'if not %errorlevel% == 0 (',
+    '    where winget >nul 2>&1',
+    '    if !errorlevel! == 0 (',
+    '        echo [INFO] Installazione FFmpeg per supporto audio completo...',
+    '        winget install -e --id Gyan.FFmpeg --accept-package-agreements --accept-source-agreements >nul 2>&1',
+    '    )',
+    ')',
+    '',
+    'rem --- 3. Crea cartella utente ed estrae app.py incorporato ---',
+    'if not exist "%BASE%" mkdir "%BASE%"',
+    'if not exist "%BASE%\\models" mkdir "%BASE%\\models"',
+    'if not exist "%BASE%\\jobs" mkdir "%BASE%\\jobs"',
+    '',
+    'echo [INFO] Estrazione server StemForge in %BASE%...',
+    '(',
+    echoBlock,
+    ') > "%BASE%\\app.b64"',
+    'certutil -decode -f "%BASE%\\app.b64" "%BASE%\\app.py" >nul',
+    'del /q "%BASE%\\app.b64" >nul 2>&1',
+    'if not exist "%BASE%\\app.py" (',
+    '    echo [ERRORE] Estrazione di app.py fallita.',
+    '    pause',
+    '    exit /b 1',
+    ')',
+    '',
+    'rem --- 4. Crea ambiente virtuale isolato ---',
+    'if not exist "%BASE%\\.venv\\Scripts\\python.exe" (',
+    '    echo [INFO] Creazione ambiente Python isolato...',
+    '    %PY_CMD% -m venv "%BASE%\\.venv"',
+    '    if !errorlevel! neq 0 (',
+    '        echo [ERRORE] Impossibile creare il virtualenv Python.',
+    '        pause',
+    '        exit /b 1',
+    '    )',
+    ')',
+    '',
+    'set "VENV_PY=%BASE%\\.venv\\Scripts\\python.exe"',
+    'set "VENV_PIP=%BASE%\\.venv\\Scripts\\pip.exe"',
+    '',
+    'echo [INFO] Aggiornamento pip...',
+    '"%VENV_PY%" -m pip install --upgrade pip >nul 2>&1',
+    '',
+    'rem --- 5. Rilevamento GPU NVIDIA ---',
+    'set "HAS_GPU=0"',
+    'nvidia-smi >nul 2>&1',
+    'if %errorlevel% == 0 set "HAS_GPU=1"',
+    '',
+    'echo [INFO] Installazione librerie AI (solo al primo avvio, puo richiedere 3-5 minuti)...',
+    'if "%HAS_GPU%"=="1" (',
+    '    echo [OK] Rilevata GPU NVIDIA: installazione supporto CUDA...',
+    '    "%VENV_PIP%" install fastapi "uvicorn[standard]" python-multipart soundfile numpy yt-dlp "audio-separator[gpu]>=0.30.0"',
+    '    set "DEFAULT_S1=model_bs_roformer_ep_317_sdr_12.9755.ckpt"',
+    ') else (',
+    '    echo [INFO] Nessuna GPU NVIDIA rilevata: installazione modalita CPU...',
+    '    "%VENV_PIP%" install fastapi "uvicorn[standard]" python-multipart soundfile numpy yt-dlp "audio-separator[cpu]>=0.30.0"',
+    '    set "DEFAULT_S1=UVR-MDX-NET-Voc_FT.onnx"',
+    ')',
+    '',
+    'if %errorlevel% neq 0 (',
+    '    echo [ERRORE] Errore durante l\'installazione dei pacchetti Python.',
+    '    pause',
+    '    exit /b 1',
+    ')',
+    '',
+    'rem --- 6. Scrive launcher on-demand (auto-spegnimento dopo 10 min di inattivita) ---',
+    '(',
+    '    echo @echo off',
+    '    echo setlocal',
+    '    echo set "BASE=%BASE%"',
+    '    echo set "HOST=127.0.0.1"',
+    '    echo set "PORT=8000"',
+    '    echo set "MODEL_DIR=%%BASE%%\\models"',
+    '    echo set "JOBS_DIR=%%BASE%%\\jobs"',
+    '    echo set "IDLE_SHUTDOWN_SEC=600"',
+    '    echo set "PRELOAD_MODELS=1"',
+    '    echo set "PRELOAD_FAST_ONLY=1"',
+    '    echo set "STAGE1_MODEL=%DEFAULT_S1%"',
+    '    echo set "STAGE2_MODEL=BS-Roformer-SW.ckpt"',
+    '    echo set "FAST_STAGE2_MODEL=htdemucs_6s.yaml"',
+    '    echo cd /d "%%BASE%%"',
+    '    echo "%%BASE%%\\.venv\\Scripts\\python.exe" "%%BASE%%\\app.py" ^>^> "%%BASE%%\\server.log" 2^>^&1',
+    ') > "%BASE%\\run-server.bat"',
+    '',
+    '(',
+    '    echo Set WshShell = CreateObject^("WScript.Shell"^)',
+    '    echo WshShell.Run Chr^(34^) ^& "%BASE%\\run-server.bat" ^& Chr^(34^), 0, False',
+    ') > "%BASE%\\launch-hidden.vbs"',
+    '',
+    'rem --- 7. Registra protocollo utente stemforge:// (NO admin, NO avvio automatico, NO parametri shell) ---',
+    'reg add "HKCU\\Software\\Classes\\stemforge" /ve /d "URL:StemForge Local AI Server" /f >nul',
+    'reg add "HKCU\\Software\\Classes\\stemforge" /v "URL Protocol" /d "" /f >nul',
+    'reg add "HKCU\\Software\\Classes\\stemforge\\shell\\open\\command" /ve /d "wscript.exe \\"%BASE%\\launch-hidden.vbs\\"" /f >nul',
+    '',
+    'rem --- 8. Crea script di disinstallazione completa nella cartella utente ---',
+    '(',
+    '    echo @echo off',
+    '    echo chcp 65001 ^>nul',
+    '    echo echo Arresto server locale e rimozione completa di StemForge ^(server, modelli AI, protocollo^)...',
+    '    echo curl -s -X POST http://127.0.0.1:8000/api/shutdown ^>nul 2^>^&1',
+    '    echo timeout /t 2 /nobreak ^>nul',
+    '    echo reg delete "HKCU\\Software\\Classes\\stemforge" /f ^>nul 2^>^&1',
+    '    echo start /b "" cmd /c "timeout /t 2 /nobreak >nul ^& rmdir /s /q ""%BASE%"""',
+    '    echo echo [OK] Protocollo rimosso e cartella %BASE% ^(inclusi modelli AI^) in eliminazione.',
+    '    echo pause',
+    ') > "%BASE%\\disinstalla-stemforge.bat"',
+    '',
+    'echo.',
+    'echo [OK] Installazione completata! Avvio del server locale in background...',
+    'wscript.exe "%BASE%\\launch-hidden.vbs"',
+    'echo.',
+    'echo Ora torna su StemForge nel browser: il sito rilevera automaticamente',
+    'echo http://localhost:8000 e lo spegnera da solo 10 min dopo la chiusura.',
+    'echo.',
+    'pause',
+  ];
+
+  return lines.join('\r\n') + '\r\n';
+}
+
+function buildMacSelfContainedCommand(): string {
+  return `#!/usr/bin/env bash
+set -euo pipefail
+
+echo "============================================================"
+echo "  StemForge — Installazione Server AI Locale (macOS)"
+echo "============================================================"
+echo ""
+echo "  - Nessun avvio automatico all'accensione del Mac"
+echo "  - Si accende solo cliccando 'Avvia Server Locale' sul sito"
+echo "  - Si spegne da solo 10 minuti dopo aver chiuso StemForge"
+echo ""
+
+BASE="$HOME/Library/Application Support/StemForgeServer"
+APP_BUNDLE="$HOME/Applications/StemForgeLauncher.app"
+
+PY_BIN=""
+for candidate in python3.11 python3.12 python3.10 python3; do
+  if command -v "$candidate" >/dev/null 2>&1; then
+    PY_BIN="$(command -v "$candidate")"
+    break
+  fi
+done
+
+if [ -z "$PY_BIN" ]; then
+  echo "[ERRORE] Python 3 non trovato."
+  echo "Scaricalo da https://www.python.org/downloads/ oppure esegui: brew install python@3.11"
+  exit 1
+fi
+
+echo "[OK] Python trovato: $PY_BIN"
+
+mkdir -p "$BASE/models" "$BASE/jobs" "$HOME/Applications"
+
+cat <<'STEMFORGE_APP_PY_EOF' > "$BASE/app.py"
+${backendAppPyRaw.trimEnd()}
+STEMFORGE_APP_PY_EOF
+
+if [ ! -x "$BASE/.venv/bin/python" ]; then
+  echo "[INFO] Creazione ambiente virtuale Python..."
+  "$PY_BIN" -m venv "$BASE/.venv"
+fi
+
+"$BASE/.venv/bin/pip" install --upgrade pip >/dev/null 2>&1
+echo "[INFO] Installazione librerie AI (puo richiedere 3-5 minuti al primo avvio)..."
+"$BASE/.venv/bin/pip" install fastapi "uvicorn[standard]" python-multipart soundfile numpy yt-dlp "audio-separator[cpu]>=0.30.0"
+
+cat > "$BASE/start-server.sh" <<EOF
+#!/usr/bin/env bash
+export HOST="127.0.0.1"
+export PORT="8000"
+export MODEL_DIR="$BASE/models"
+export JOBS_DIR="$BASE/jobs"
+export IDLE_SHUTDOWN_SEC="600"
+export PRELOAD_MODELS="1"
+export PRELOAD_FAST_ONLY="1"
+export STAGE1_MODEL="UVR-MDX-NET-Voc_FT.onnx"
+export STAGE2_MODEL="BS-Roformer-SW.ckpt"
+export FAST_STAGE2_MODEL="htdemucs_6s.yaml"
+cd "$BASE"
+nohup "$BASE/.venv/bin/python" "$BASE/app.py" >> "$BASE/server.log" 2>&1 &
+EOF
+chmod +x "$BASE/start-server.sh"
+
+cat > "$BASE/disinstalla-stemforge.command" <<EOF
+#!/usr/bin/env bash
+curl -s -X POST http://127.0.0.1:8000/api/shutdown >/dev/null 2>&1 || true
+rm -rf "$APP_BUNDLE" "$BASE"
+echo "[OK] StemForge Server Locale disinstallato."
+EOF
+chmod +x "$BASE/disinstalla-stemforge.command"
+
+rm -rf "$APP_BUNDLE"
+mkdir -p "$APP_BUNDLE/Contents/MacOS"
+
+cat > "$APP_BUNDLE/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>launcher</string>
+  <key>CFBundleIdentifier</key>
+  <string>local.stemforge.launcher</string>
+  <key>CFBundleName</key>
+  <string>StemForgeLauncher</string>
+  <key>CFBundleVersion</key>
+  <string>1.0</string>
+  <key>LSBackgroundOnly</key>
+  <true/>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>StemForge Local AI Server</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>stemforge</string>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>
+EOF
+
+cat > "$APP_BUNDLE/Contents/MacOS/launcher" <<EOF
+#!/usr/bin/env bash
+"$BASE/start-server.sh"
+EOF
+chmod +x "$APP_BUNDLE/Contents/MacOS/launcher"
+
+LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [ -x "$LSREG" ]; then
+  "$LSREG" -f "$APP_BUNDLE" >/dev/null 2>&1 || true
+fi
+
+echo ""
+echo "[OK] Installazione completata! Avvio del server locale..."
+"$BASE/start-server.sh"
+echo "Torna su StemForge nel browser: http://localhost:8000 verra rilevato automaticamente."
+`;
+}
+
+function buildLinuxSelfContainedSh(): string {
+  return `#!/usr/bin/env bash
+set -euo pipefail
+
+echo "============================================================"
+echo "  StemForge — Installazione Server AI Locale (Linux)"
+echo "============================================================"
+echo ""
+echo "  - Nessun avvio automatico al boot"
+echo "  - Si accende solo cliccando 'Avvia Server Locale' sul sito"
+echo "  - Si spegne da solo 10 minuti dopo aver chiuso StemForge"
+echo ""
+
+BASE="$HOME/.local/share/stemforge-server"
+DESKTOP_FILE="$HOME/.local/share/applications/stemforge-handler.desktop"
+
+PY_BIN=""
+for candidate in python3.11 python3.12 python3.10 python3; do
+  if command -v "$candidate" >/dev/null 2>&1; then
+    PY_BIN="$(command -v "$candidate")"
+    break
+  fi
+done
+
+if [ -z "$PY_BIN" ]; then
+  echo "[ERRORE] Python 3 non trovato. Installa python3 e python3-venv."
+  exit 1
+fi
+
+mkdir -p "$BASE/models" "$BASE/jobs" "$HOME/.local/share/applications"
+
+cat <<'STEMFORGE_APP_PY_EOF' > "$BASE/app.py"
+${backendAppPyRaw.trimEnd()}
+STEMFORGE_APP_PY_EOF
+
+if [ ! -x "$BASE/.venv/bin/python" ]; then
+  "$PY_BIN" -m venv "$BASE/.venv"
+fi
+
+"$BASE/.venv/bin/pip" install --upgrade pip >/dev/null 2>&1
+
+if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
+  echo "[OK] GPU NVIDIA rilevata: installazione CUDA..."
+  "$BASE/.venv/bin/pip" install fastapi "uvicorn[standard]" python-multipart soundfile numpy yt-dlp "audio-separator[gpu]>=0.30.0"
+  DEFAULT_S1="model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+else
+  echo "[INFO] Modalita CPU..."
+  "$BASE/.venv/bin/pip" install fastapi "uvicorn[standard]" python-multipart soundfile numpy yt-dlp "audio-separator[cpu]>=0.30.0"
+  DEFAULT_S1="UVR-MDX-NET-Voc_FT.onnx"
+fi
+
+cat > "$BASE/start-server.sh" <<EOF
+#!/usr/bin/env bash
+export HOST="127.0.0.1"
+export PORT="8000"
+export MODEL_DIR="$BASE/models"
+export JOBS_DIR="$BASE/jobs"
+export IDLE_SHUTDOWN_SEC="600"
+export PRELOAD_MODELS="1"
+export PRELOAD_FAST_ONLY="1"
+export STAGE1_MODEL="$DEFAULT_S1"
+export STAGE2_MODEL="BS-Roformer-SW.ckpt"
+export FAST_STAGE2_MODEL="htdemucs_6s.yaml"
+cd "$BASE"
+nohup "$BASE/.venv/bin/python" "$BASE/app.py" >> "$BASE/server.log" 2>&1 &
+EOF
+chmod +x "$BASE/start-server.sh"
+
+cat > "$BASE/disinstalla-stemforge.sh" <<EOF
+#!/usr/bin/env bash
+curl -s -X POST http://127.0.0.1:8000/api/shutdown >/dev/null 2>&1 || true
+rm -f "$DESKTOP_FILE"
+rm -rf "$BASE"
+echo "[OK] StemForge Server Locale disinstallato."
+EOF
+chmod +x "$BASE/disinstalla-stemforge.sh"
+
+cat > "$DESKTOP_FILE" <<EOF
+[Desktop Entry]
+Type=Application
+Name=StemForge Local AI Server
+Exec=$BASE/start-server.sh
+Terminal=false
+NoDisplay=true
+MimeType=x-scheme-handler/stemforge;
+EOF
+
+if command -v xdg-mime >/dev/null 2>&1; then
+  xdg-mime default stemforge-handler.desktop x-scheme-handler/stemforge || true
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
+fi
+
+echo ""
+echo "[OK] Installazione completata! Avvio del server locale..."
+"$BASE/start-server.sh"
+echo "Torna su StemForge nel browser: http://localhost:8000 verra rilevato automaticamente."
+`;
+}
+
+function buildWindowsUninstallerBat(): string {
+  const lines = [
+    '@echo off',
+    'chcp 65001 >nul',
+    'setlocal EnableDelayedExpansion',
+    'set "BASE=%LOCALAPPDATA%\\StemForgeServer"',
+    '',
+    'echo ============================================================',
+    'echo   StemForge — Disinstallazione Completa Server & Modelli AI',
+    'echo ============================================================',
+    'echo.',
+    'echo Verranno rimossi:',
+    'echo   - Server locale attivo su porta 8000',
+    'echo   - Protocollo di avvio stemforge://',
+    'echo   - Ambiente Python isolato ^(.venv^)',
+    'echo   - Tutti i modelli AI scaricati, file temporanei e log',
+    'echo   Cartella: %BASE%',
+    'echo.',
+    '',
+    'echo [1/3] Arresto del server locale se attivo...',
+    'curl -s -X POST http://127.0.0.1:8000/api/shutdown >nul 2>&1',
+    'timeout /t 2 /nobreak >nul',
+    '',
+    'if exist "%BASE%\\server.pid" (',
+    '    set /p SF_PID=<"%BASE%\\server.pid"',
+    '    if defined SF_PID taskkill /F /PID !SF_PID! >nul 2>&1',
+    '    timeout /t 1 /nobreak >nul',
+    ')',
+    '',
+    'echo [2/3] Rimozione protocollo stemforge:// dal profilo utente...',
+    'reg delete "HKCU\\Software\\Classes\\stemforge" /f >nul 2>&1',
+    '',
+    'echo [3/3] Eliminazione cartella server, ambiente Python e modelli AI...',
+    'if exist "%BASE%" (',
+    '    rmdir /s /q "%BASE%"',
+    '    if exist "%BASE%" (',
+    '        timeout /t 2 /nobreak >nul',
+    '        rmdir /s /q "%BASE%"',
+    '    )',
+    ')',
+    '',
+    'echo.',
+    'if exist "%BASE%" (',
+    '    echo [AVVISO] Alcuni file erano ancora bloccati. Chiudi eventuali finestre aperte ed elimina manualmente: %BASE%',
+    ') else (',
+    '    echo [OK] StemForge Server Locale, modelli AI e protocollo stemforge:// rimossi completamente.',
+    ')',
+    'echo.',
+    'pause',
+  ];
+  return lines.join('\r\n') + '\r\n';
+}
+
+function buildMacUninstallerCommand(): string {
+  return `#!/usr/bin/env bash
+set -euo pipefail
+
+BASE="$HOME/Library/Application Support/StemForgeServer"
+APP_BUNDLE="$HOME/Applications/StemForgeLauncher.app"
+
+echo "============================================================"
+echo "  StemForge — Disinstallazione Completa Server & Modelli AI"
+echo "============================================================"
+echo ""
+
+echo "[1/3] Arresto server locale..."
+curl -s -X POST http://127.0.0.1:8000/api/shutdown >/dev/null 2>&1 || true
+sleep 2
+pkill -f "$BASE/app.py" >/dev/null 2>&1 || true
+
+echo "[2/3] Rimozione protocollo stemforge:// e launcher..."
+LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [ -x "$LSREG" ] && [ -d "$APP_BUNDLE" ]; then
+  "$LSREG" -u "$APP_BUNDLE" >/dev/null 2>&1 || true
+fi
+rm -rf "$APP_BUNDLE"
+
+echo "[3/3] Eliminazione server, ambiente Python e tutti i modelli AI..."
+rm -rf "$BASE"
+
+echo ""
+echo "[OK] StemForge Server Locale, modelli AI e protocollo stemforge:// rimossi completamente."
+`;
+}
+
+function buildLinuxUninstallerSh(): string {
+  return `#!/usr/bin/env bash
+set -euo pipefail
+
+BASE="$HOME/.local/share/stemforge-server"
+DESKTOP_FILE="$HOME/.local/share/applications/stemforge-handler.desktop"
+
+echo "============================================================"
+echo "  StemForge — Disinstallazione Completa Server & Modelli AI"
+echo "============================================================"
+echo ""
+
+echo "[1/3] Arresto server locale..."
+curl -s -X POST http://127.0.0.1:8000/api/shutdown >/dev/null 2>&1 || true
+sleep 2
+pkill -f "$BASE/app.py" >/dev/null 2>&1 || true
+
+echo "[2/3] Rimozione protocollo stemforge://..."
+rm -f "$DESKTOP_FILE"
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
+fi
+
+echo "[3/3] Eliminazione server, ambiente Python e tutti i modelli AI..."
+rm -rf "$BASE"
+
+echo ""
+echo "[OK] StemForge Server Locale, modelli AI e protocollo stemforge:// rimossi completamente."
+`;
+}
+
+export function downloadStandaloneLocalInstaller(os: LocalInstallerOs): void {
+  if (os === 'windows') {
+    const content = buildWindowsSelfContainedBat();
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    triggerBlobDownload(blob, 'Installa-StemForge-Windows.bat');
+    return;
+  }
+  if (os === 'mac') {
+    const content = buildMacSelfContainedCommand();
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    triggerBlobDownload(blob, 'Installa-StemForge-Mac.command');
+    return;
+  }
+  const content = buildLinuxSelfContainedSh();
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  triggerBlobDownload(blob, 'installa-stemforge-linux.sh');
+}
+
+export function downloadStandaloneLocalUninstaller(os: LocalInstallerOs): void {
+  if (os === 'windows') {
+    const content = buildWindowsUninstallerBat();
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    triggerBlobDownload(blob, 'Disinstalla-StemForge-Windows.bat');
+    return;
+  }
+  if (os === 'mac') {
+    const content = buildMacUninstallerCommand();
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    triggerBlobDownload(blob, 'Disinstalla-StemForge-Mac.command');
+    return;
+  }
+  const content = buildLinuxUninstallerSh();
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  triggerBlobDownload(blob, 'disinstalla-stemforge-linux.sh');
+}
+
+/**
+ * Triggers the OS-registered `stemforge://start` custom protocol without opening a popup window.
+ */
+export function triggerStemForgeProtocolStart(): void {
+  const link = document.createElement('a');
+  link.href = 'stemforge://start';
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}

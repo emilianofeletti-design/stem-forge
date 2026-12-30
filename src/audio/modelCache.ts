@@ -67,6 +67,26 @@ export async function isModelCachedInOpfs(key: string): Promise<boolean> {
   }
 }
 
+export async function clearOpfsModelCache(): Promise<boolean> {
+  try {
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.storage ||
+      typeof navigator.storage.getDirectory !== 'function'
+    ) {
+      return false;
+    }
+    const root = await navigator.storage.getDirectory();
+    await root.removeEntry(OPFS_DIR_NAME, { recursive: true });
+    return true;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'NotFoundError') {
+      return true;
+    }
+    return false;
+  }
+}
+
 export async function loadOrFetchModelBytes(options: {
   url: string;
   cacheKey: string;

@@ -1,0 +1,25 @@
+services:
+  stemforge-ai:
+    build: .
+    container_name: stemforge-ai-server
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - MODEL_DIR=/models
+      - PRELOAD_MODELS=1
+      - STAGE1_MODEL=model_bs_roformer_ep_317_sdr_12.9755.ckpt
+      - STAGE2_MODEL=BS-Roformer-SW.ckpt
+      - FAST_STAGE2_MODEL=htdemucs_6s.yaml
+      # Opzionale: scommenta per proteggere il server con una API key
+      # - STEMFORGE_API_KEY=la-tua-chiave-segreta
+    volumes:
+      - ./models:/models
+    # Scommenta questo blocco se il server ha una GPU NVIDIA (nvidia-container-toolkit)
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]

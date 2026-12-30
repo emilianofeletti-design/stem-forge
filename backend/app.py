@@ -1,0 +1,601 @@
+"""
+StemForge AI Separation Server (FastAPI + python-audio-separator)
+
+Keeps state-of-the-art neural models (BS-RoFormer / UVR MDX-Net / HTDemucs)
+preloaded HOT in GPU VRAM / RAM so every separation runs in ~5-15 seconds on GPU
+with zero browser downloads and zero WebGPU crashes.
+
+Default two-stage MVSEP/UVR5 cascade:
+  Stage 1: Dedicated vocal/instrumental separator (default: UVR-MDX-NET-Voc_FT.onnx
+           or model_bs_roformer_ep_317_sdr_12.9755.ckpt on GPU)
+  Stage 2: 6-stem instrument separator on the vocal-free instrumental
+           (default: BS-Roformer-SW.ckpt or htdemucs_6s.yaml)
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import signal
+import socket
+import threading
+import time
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Dict, List, Optional
+from urllib.parse import urlparse
+
+import numpy as np
+import soundfile as sf
+from audio_separator.separator import Separator
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+
+MODEL_DIR = Path(os.getenv("MODEL_DIR", "./models")).resolve()
+JOBS_DIR = Path(os.getenv("JOBS_DIR", "/tmp/stemforge_jobs")).resolve()
+JOB_TTL_SEC = int(os.getenv("JOB_TTL_SEC", "1800"))
+PRELOAD_MODELS = os.getenv("PRELOAD_MODELS", "1") == "1"
+PRELOAD_FAST_ONLY = os.getenv("PRELOAD_FAST_ONLY", "0") == "1"
+IDLE_SHUTDOWN_SEC = int(os.getenv("IDLE_SHUTDOWN_SEC", "0"))
+API_KEY = os.getenv("STEMFORGE_API_KEY", "").strip()
+OUTPUT_SAMPLE_RATE = 44100
+
+STAGE1_MODEL = os.getenv(
+    "STAGE1_MODEL", "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+)
+STAGE2_MODEL = os.getenv("STAGE2_MODEL", "BS-Roformer-SW.ckpt")
+FAST_STAGE2_MODEL = os.getenv("FAST_STAGE2_MODEL", "htdemucs_6s.yaml")
+
+ALLOWED_STEMS = {"vocals", "drums", "bass", "guitar", "piano", "other"}
+ALLOWED_YT_HOSTS = {
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtu.be",
+}
+JOB_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+MODEL_DIR.mkdir(parents=True, exist_ok=True)
+JOBS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _detect_device() -> Dict[str, object]:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return {
+                "device": "cuda",
+                "cuda": True,
+                "gpuName": torch.cuda.get_device_name(0),
+            }
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return {"device": "mps", "cuda": False, "gpuName": "Apple Silicon MPS"}
+    except Exception:
+        pass
+    return {"device": "cpu", "cuda": False, "gpuName": None}
+
+
+def _cleanup_old_jobs() -> None:
+    cutoff = time.time() - JOB_TTL_SEC
+    for entry in JOBS_DIR.iterdir():
+        try:
+            if entry.is_dir() and entry.stat().st_mtime < cutoff:
+                shutil.rmtree(entry, ignore_errors=True)
+        except Exception:
+            pass
+
+
+def _make_separator(output_dir: Path) -> Separator:
+    sep = Separator(
+        model_file_dir=str(MODEL_DIR),
+        output_dir=str(output_dir),
+        output_format="WAV",
+        normalization_threshold=0.98,
+    )
+    return sep
+
+
+class HotModelManager:
+    """Keeps loaded Separator instances resident in GPU VRAM / RAM across requests."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._activity_lock = threading.Lock()
+        self._instances: Dict[str, Separator] = {}
+        self.device_info = _detect_device()
+        self.last_activity_ts = time.monotonic()
+        self.active_jobs = 0
+        self.preloading = False
+
+    def touch(self) -> None:
+        with self._activity_lock:
+            self.last_activity_ts = time.monotonic()
+
+    def begin_job(self) -> None:
+        with self._activity_lock:
+            self.active_jobs += 1
+            self.last_activity_ts = time.monotonic()
+
+    def end_job(self) -> None:
+        with self._activity_lock:
+            self.active_jobs = max(0, self.active_jobs - 1)
+            self.last_activity_ts = time.monotonic()
+
+    def idle_seconds(self) -> float:
+        with self._activity_lock:
+            return max(0.0, time.monotonic() - self.last_activity_ts)
+
+    @property
+    def loaded_models(self) -> List[str]:
+        return list(self._instances.keys())
+
+    def get_or_load(self, model_filename: str, output_dir: Path) -> Separator:
+        sep = self._instances.get(model_filename)
+        if sep is None:
+            sep = _make_separator(output_dir)
+            sep.load_model(model_filename=model_filename)
+            self._instances[model_filename] = sep
+        else:
+            sep.output_dir = str(output_dir)
+        return sep
+
+    def preload(self, models: List[str]) -> None:
+        scratch = JOBS_DIR / "_preload"
+        scratch.mkdir(parents=True, exist_ok=True)
+        self.preloading = True
+        try:
+            with self._lock:
+                for name in models:
+                    if name:
+                        self.touch()
+                        print(f"[StemForge] Preloading model into memory: {name}", flush=True)
+                        self.get_or_load(name, scratch)
+                        self.touch()
+                        print(f"[StemForge] Ready: {name}", flush=True)
+        finally:
+            self.preloading = False
+            self.touch()
+
+    def run_separate(self, model_filename: str, input_path: Path, out_dir: Path) -> List[Path]:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        self.touch()
+        with self._lock:
+            sep = self.get_or_load(model_filename, out_dir)
+            rel_files = sep.separate(str(input_path))
+        self.touch()
+        paths: List[Path] = []
+        for f in rel_files:
+            p = Path(f)
+            if not p.is_absolute():
+                p = out_dir / p
+            if p.exists():
+                paths.append(p)
+        return paths
+
+
+manager = HotModelManager()
+_shutdown_stop_event = threading.Event()
+
+
+def _trigger_graceful_shutdown() -> None:
+    def _exit_soon() -> None:
+        time.sleep(0.4)
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)
+        except Exception:
+            os._exit(0)
+
+    threading.Thread(target=_exit_soon, daemon=True).start()
+
+
+def _idle_watchdog_loop() -> None:
+    print(
+        f"[StemForge] Auto-spegnimento locale attivo ({IDLE_SHUTDOWN_SEC}s di inattività).",
+        flush=True,
+    )
+    while not _shutdown_stop_event.wait(15.0):
+        if manager.preloading or manager.active_jobs > 0:
+            manager.touch()
+            continue
+        if manager.idle_seconds() >= IDLE_SHUTDOWN_SEC:
+            print(
+                "[StemForge] Nessuna scheda StemForge attiva: spegnimento automatico per liberare RAM/GPU.",
+                flush=True,
+            )
+            _trigger_graceful_shutdown()
+            return
+
+
+def _background_preload(models: List[str]) -> None:
+    try:
+        manager.preload(models)
+    except Exception as exc:
+        print(f"[StemForge] Preload warning (will retry lazily): {exc}", flush=True)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    _cleanup_old_jobs()
+    manager.touch()
+    if IDLE_SHUTDOWN_SEC > 0:
+        threading.Thread(target=_idle_watchdog_loop, daemon=True).start()
+    if PRELOAD_MODELS:
+        # In local on-demand mode, preload in a background thread so /health responds immediately
+        # while models warm up; on cloud servers keep synchronous warm-up before serving.
+        models = [STAGE1_MODEL]
+        if PRELOAD_FAST_ONLY:
+            if FAST_STAGE2_MODEL not in models:
+                models.append(FAST_STAGE2_MODEL)
+        else:
+            if STAGE2_MODEL not in models:
+                models.append(STAGE2_MODEL)
+            if FAST_STAGE2_MODEL not in models:
+                models.append(FAST_STAGE2_MODEL)
+
+        if IDLE_SHUTDOWN_SEC > 0:
+            threading.Thread(target=_background_preload, args=(models,), daemon=True).start()
+        else:
+            _background_preload(models)
+    yield
+    _shutdown_stop_event.set()
+
+
+app = FastAPI(title="StemForge AI Server", version="1.1.0", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def private_network_access_middleware(request: Request, call_next):
+    # Allows HTTPS sites (e.g. GitHub Pages) to call http://localhost:8000 cleanly in Chrome/Edge
+    response = await call_next(request)
+    if request.headers.get("access-control-request-private-network") == "true":
+        response.headers["Access-Control-Allow-Private-Network"] = "true"
+    return response
+
+
+def _verify_api_key(authorization: Optional[str] = Header(default=None)) -> None:
+    if not API_KEY:
+        return
+    expected = f"Bearer {API_KEY}"
+    if authorization != expected:
+        raise HTTPException(status_code=401, detail="API key non valida o mancante.")
+
+
+def _classify_stem_name(filename: str) -> Optional[str]:
+    lower = filename.lower()
+    if "(vocals)" in lower or lower.endswith("_vocals.wav"):
+        return "vocals"
+    if "(instrumental)" in lower or "(no vocals)" in lower or lower.endswith("_instrumental.wav"):
+        return "instrumental"
+    if "(drums)" in lower or lower.endswith("_drums.wav"):
+        return "drums"
+    if "(bass)" in lower or lower.endswith("_bass.wav"):
+        return "bass"
+    if "(guitar)" in lower or lower.endswith("_guitar.wav"):
+        return "guitar"
+    if "(piano)" in lower or lower.endswith("_piano.wav"):
+        return "piano"
+    if "(other)" in lower or lower.endswith("_other.wav"):
+        return "other"
+    return None
+
+
+def _reabsorb_residual(
+    target_path: Path, residual_path: Path, weight: float
+) -> None:
+    """Adds Stage 2 false-positive vocal harmonics back into guitar/other safely."""
+    tgt, sr = sf.read(str(target_path), dtype="float32", always_2d=True)
+    res, _ = sf.read(str(residual_path), dtype="float32", always_2d=True)
+    n = min(len(tgt), len(res))
+    if n > 0:
+        tgt[:n] = np.clip(tgt[:n] + res[:n] * weight, -1.0, 1.0)
+    sf.write(str(target_path), tgt, sr, subtype="PCM_16")
+
+
+def _process_job(
+    input_wav: Path,
+    job_id: str,
+    pipeline: str,
+    mode: str,
+) -> Dict[str, object]:
+    manager.begin_job()
+    try:
+        return _process_job_inner(input_wav, job_id, pipeline, mode)
+    finally:
+        manager.end_job()
+
+
+def _process_job_inner(
+    input_wav: Path,
+    job_id: str,
+    pipeline: str,
+    mode: str,
+) -> Dict[str, object]:
+    t0 = time.perf_counter()
+    job_dir = JOBS_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    stage1_dir = job_dir / "stage1"
+    stage2_dir = job_dir / "stage2"
+    final_dir = job_dir / "final"
+    final_dir.mkdir(parents=True, exist_ok=True)
+
+    use_fast_s2 = pipeline == "cascade-fast" or pipeline == "htdemucs"
+    stage2_model = FAST_STAGE2_MODEL if use_fast_s2 else STAGE2_MODEL
+    is_cascade = pipeline in ("cascade", "cascade-fast")
+
+    final_paths: Dict[str, Path] = {}
+
+    if is_cascade:
+        # Stage 1: Clean dedicated vocal / instrumental split
+        s1_files = manager.run_separate(STAGE1_MODEL, input_wav, stage1_dir)
+        s1_map: Dict[str, Path] = {}
+        for p in s1_files:
+            key = _classify_stem_name(p.name)
+            if key:
+                s1_map[key] = p
+
+        vocals_path = s1_map.get("vocals")
+        inst_path = s1_map.get("instrumental")
+        if not vocals_path or not inst_path:
+            raise HTTPException(
+                status_code=500, detail="Stadio 1 non ha generato Voce e Strumentale."
+            )
+
+        # Stage 2: Split ONLY the vocal-free instrumental!
+        s2_files = manager.run_separate(stage2_model, inst_path, stage2_dir)
+        s2_map: Dict[str, Path] = {}
+        for p in s2_files:
+            key = _classify_stem_name(p.name)
+            if key:
+                s2_map[key] = p
+
+        # Keep Stage 1 pure vocals; reabsorb Stage 2 false-positive vocal harmonics into guitar/other
+        shutil.copy2(vocals_path, final_dir / "vocals.wav")
+        final_paths["vocals"] = final_dir / "vocals.wav"
+
+        for key in ("drums", "bass", "guitar", "piano", "other"):
+            if key in s2_map:
+                dst = final_dir / f"{key}.wav"
+                shutil.copy2(s2_map[key], dst)
+                final_paths[key] = dst
+
+        if "vocals" in s2_map:
+            if "guitar" in final_paths:
+                _reabsorb_residual(final_paths["guitar"], s2_map["vocals"], 0.72)
+            if "other" in final_paths:
+                _reabsorb_residual(final_paths["other"], s2_map["vocals"], 0.28)
+    else:
+        # Single-pass 6-stem separation
+        s2_files = manager.run_separate(stage2_model, input_wav, stage2_dir)
+        for p in s2_files:
+            key = _classify_stem_name(p.name)
+            if key in ALLOWED_STEMS:
+                dst = final_dir / f"{key}.wav"
+                shutil.copy2(p, dst)
+                final_paths[key] = dst
+
+    # Fold 6 -> 4 stems cleanly when caller requested 4-stems
+    if mode == "4-stems" and "other" in final_paths:
+        other_audio, sr = sf.read(str(final_paths["other"]), dtype="float32", always_2d=True)
+        for extra in ("guitar", "piano"):
+            if extra in final_paths:
+                ex_audio, _ = sf.read(str(final_paths[extra]), dtype="float32", always_2d=True)
+                n = min(len(other_audio), len(ex_audio))
+                other_audio[:n] = np.clip(other_audio[:n] + ex_audio[:n], -1.0, 1.0)
+                final_paths[extra].unlink(missing_ok=True)
+                del final_paths[extra]
+        sf.write(str(final_paths["other"]), other_audio, sr, subtype="PCM_16")
+
+    # Read actual sample rate from vocals stem
+    ref_path = final_paths.get("vocals") or next(iter(final_paths.values()))
+    info = sf.info(str(ref_path))
+
+    # Remove intermediate scratch dirs to keep disk clean
+    shutil.rmtree(stage1_dir, ignore_errors=True)
+    shutil.rmtree(stage2_dir, ignore_errors=True)
+
+    return {
+        "jobId": job_id,
+        "sampleRate": info.samplerate,
+        "duration": round(info.duration, 3),
+        "elapsedSec": round(time.perf_counter() - t0, 2),
+        "device": manager.device_info["device"],
+        "gpuName": manager.device_info["gpuName"],
+        "pipeline": pipeline,
+        "stems": {k: f"/api/jobs/{job_id}/{k}.wav" for k in final_paths},
+    }
+
+
+@app.get("/health")
+def health() -> Dict[str, object]:
+    manager.touch()
+    return {
+        "status": "ok",
+        "device": manager.device_info["device"],
+        "cuda": manager.device_info["cuda"],
+        "gpuName": manager.device_info["gpuName"],
+        "loadedModels": manager.loaded_models,
+        "preloading": manager.preloading,
+        "activeJobs": manager.active_jobs,
+        "localMode": IDLE_SHUTDOWN_SEC > 0,
+        "idleShutdownSec": IDLE_SHUTDOWN_SEC,
+        "stage1Model": STAGE1_MODEL,
+        "stage2Model": STAGE2_MODEL,
+        "fastStage2Model": FAST_STAGE2_MODEL,
+    }
+
+
+@app.post("/heartbeat")
+def heartbeat() -> Dict[str, object]:
+    manager.touch()
+    remaining = (
+        max(0, int(IDLE_SHUTDOWN_SEC - manager.idle_seconds()))
+        if IDLE_SHUTDOWN_SEC > 0
+        else None
+    )
+    return {
+        "ok": True,
+        "activeJobs": manager.active_jobs,
+        "preloading": manager.preloading,
+        "idleShutdownSec": IDLE_SHUTDOWN_SEC,
+        "idleSecRemaining": remaining,
+    }
+
+
+@app.post("/api/shutdown", dependencies=[Depends(_verify_api_key)])
+def shutdown_local(request: Request) -> Dict[str, object]:
+    if IDLE_SHUTDOWN_SEC <= 0:
+        raise HTTPException(
+            status_code=403,
+            detail="Spegnimento remoto disabilitato sui server sempre attivi.",
+        )
+    client_host = request.client.host if request.client else ""
+    if client_host not in ("127.0.0.1", "::1", "localhost"):
+        raise HTTPException(
+            status_code=403,
+            detail="Lo spegnimento locale è consentito solo da questo computer.",
+        )
+    _trigger_graceful_shutdown()
+    return {"ok": True, "message": "Spegnimento del server locale in corso."}
+
+
+@app.post("/api/separate", dependencies=[Depends(_verify_api_key)])
+async def separate_upload(
+    file: UploadFile = File(...),
+    mode: str = Form(default="6-stems"),
+    pipeline: str = Form(default="cascade"),
+):
+    _cleanup_old_jobs()
+    if mode not in ("4-stems", "6-stems"):
+        mode = "6-stems"
+    if pipeline not in ("cascade", "cascade-fast", "roformer", "htdemucs"):
+        pipeline = "cascade"
+
+    job_id = uuid.uuid4().hex
+    job_dir = JOBS_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    safe_ext = Path(file.filename or "audio.wav").suffix.lower()
+    if safe_ext not in {".wav", ".mp3", ".flac", ".m4a", ".ogg", ".webm"}:
+        safe_ext = ".wav"
+    input_path = job_dir / f"input{safe_ext}"
+
+    try:
+        with input_path.open("wb") as out_f:
+            while chunk := await file.read(1024 * 1024):
+                out_f.write(chunk)
+        result = _process_job(input_path, job_id, pipeline, mode)
+        input_path.unlink(missing_ok=True)
+        return result
+    except HTTPException:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
+    except Exception as exc:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=f"Errore separazione server: {exc}")
+
+
+@app.post("/api/youtube", dependencies=[Depends(_verify_api_key)])
+def separate_youtube(
+    url: str = Form(...),
+    mode: str = Form(default="6-stems"),
+    pipeline: str = Form(default="cascade"),
+):
+    """Downloads original stereo audio via yt-dlp and separates it in one server call."""
+    _cleanup_old_jobs()
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in ("http", "https") or parsed.netloc.lower() not in ALLOWED_YT_HOSTS:
+        raise HTTPException(status_code=400, detail="URL YouTube non valido.")
+
+    import subprocess
+
+    job_id = uuid.uuid4().hex
+    job_dir = JOBS_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    out_tpl = str(job_dir / "yt.%(ext)s")
+
+    try:
+        subprocess.run(
+            [
+                "yt-dlp",
+                "--no-playlist",
+                "-x",
+                "--audio-format",
+                "wav",
+                "--audio-quality",
+                "0",
+                "-o",
+                out_tpl,
+                url.strip(),
+            ],
+            check=True,
+            timeout=180,
+            capture_output=True,
+            text=True,
+        )
+        input_wav = job_dir / "yt.wav"
+        if not input_wav.exists():
+            raise HTTPException(status_code=500, detail="Download audio YouTube fallito.")
+        result = _process_job(input_wav, job_id, pipeline, mode)
+        input_wav.unlink(missing_ok=True)
+        return result
+    except HTTPException:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
+    except Exception as exc:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=f"Errore YouTube server: {exc}")
+
+
+@app.get("/api/jobs/{job_id}/{stem}.wav")
+def download_stem(job_id: str, stem: str):
+    if not JOB_ID_RE.match(job_id) or stem not in ALLOWED_STEMS:
+        raise HTTPException(status_code=400, detail="Parametri non validi.")
+    wav_path = (JOBS_DIR / job_id / "final" / f"{stem}.wav").resolve()
+    if not wav_path.is_file() or JOBS_DIR not in wav_path.parents:
+        raise HTTPException(status_code=404, detail="Stem non trovato o scaduto.")
+    return FileResponse(
+        path=str(wav_path),
+        media_type="audio/wav",
+        filename=f"{stem}.wav",
+    )
+
+
+def _is_port_in_use(host: str, port: int) -> bool:
+    probe_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.4)
+        return sock.connect_ex((probe_host, port)) == 0
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    host = os.getenv("HOST", "127.0.0.1" if IDLE_SHUTDOWN_SEC > 0 else "0.0.0.0")
+    port = int(os.getenv("PORT", "8000"))
+    if _is_port_in_use(host, port):
+        print(f"[StemForge] Server già attivo su http://{host}:{port}.", flush=True)
+    else:
+        pid_file = Path.cwd() / "server.pid"
+        try:
+            pid_file.write_text(str(os.getpid()), encoding="utf-8")
+        except Exception:
+            pass
+        try:
+            uvicorn.run(app, host=host, port=port, log_level="info")
+        finally:
+            try:
+                pid_file.unlink(missing_ok=True)
+            except Exception:
+                pass

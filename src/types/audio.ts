@@ -13,7 +13,7 @@ export type StemId =
   | 'other';
 
 export type SeparationMode = '4-stems' | '6-stems' | '8-stems' | '10-stems';
-export type SeparationEngine = 'cascade-fast' | 'cascade' | 'htdemucs' | 'fast';
+export type SeparationEngine = 'server' | 'cascade-fast' | 'cascade' | 'htdemucs' | 'fast';
 export type Stage1Profile = 'metal' | 'balanced' | 'ensemble';
 
 export const ALL_STEM_IDS: StemId[] = [
@@ -372,7 +372,7 @@ export interface SeparatedTrack {
   beatOffset: number;
   mode: SeparationMode;
   engineUsed: SeparationEngine;
-  engineBackend?: 'webgpu' | 'wasm' | 'dsp';
+  engineBackend?: 'webgpu' | 'wasm' | 'dsp' | 'server';
   activeStems: StemId[];
   stems: Partial<Record<StemId, AudioBuffer>>;
   peaks: Partial<Record<StemId, Float32Array>>;

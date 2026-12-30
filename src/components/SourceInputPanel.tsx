@@ -1,16 +1,20 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Cpu,
+  Download,
   FileAudio,
   Info,
   Layers,
   Link2,
   Loader2,
   Mic,
+  Power,
   Radio,
+  Server,
   Settings2,
   Sparkles,
   Square,
+  Trash2,
   Upload,
   X,
   Zap,
@@ -34,6 +38,18 @@ import {
 } from '../audio/youtubeHelper';
 import { StereoPcmRecorder } from '../audio/pcmRecorder';
 import { getNeuralCacheStatus } from '../audio/neuralSeparator';
+import { clearOpfsModelCache } from '../audio/modelCache';
+import {
+  detectUserOs,
+  downloadStandaloneLocalInstaller,
+  downloadStandaloneLocalUninstaller,
+  type LocalInstallerOs,
+} from '../audio/localLauncher';
+import {
+  isLocalServerUrl,
+  type RemotePipeline,
+  type RemoteServerHealth,
+} from '../audio/remoteBackend';
 
 interface SourceInputPanelProps {
   separationMode: SeparationMode;
@@ -42,6 +58,18 @@ interface SourceInputPanelProps {
   onChangeSeparationEngine: (engine: SeparationEngine) => void;
   stage1Profile: Stage1Profile;
   onChangeStage1Profile: (profile: Stage1Profile) => void;
+  serverUrl: string;
+  serverApiKey: string;
+  serverPipeline: RemotePipeline;
+  serverHealth: RemoteServerHealth | null;
+  serverChecking: boolean;
+  localLaunching: boolean;
+  localLaunchHint: string | null;
+  onUpdateServerConfig: (url: string, apiKey: string) => void;
+  onChangeServerPipeline: (pipeline: RemotePipeline) => void;
+  onCheckServer: () => void;
+  onLaunchLocalServer: () => void;
+  onShutdownLocalServer: () => void;
   separationProgress: SeparationProgress | null;
   errorMessage: string | null;
   onDismissError: () => void;
@@ -95,6 +123,18 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
   onChangeSeparationEngine,
   stage1Profile,
   onChangeStage1Profile,
+  serverUrl,
+  serverApiKey,
+  serverPipeline,
+  serverHealth,
+  serverChecking,
+  localLaunching,
+  localLaunchHint,
+  onUpdateServerConfig,
+  onChangeServerPipeline,
+  onCheckServer,
+  onLaunchLocalServer,
+  onShutdownLocalServer,
   separationProgress,
   errorMessage,
   onDismissError,
@@ -115,6 +155,10 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
   const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [detectedOs] = useState<LocalInstallerOs>(() => detectUserOs());
+  const [showAllOsInstallers, setShowAllOsInstallers] = useState(false);
+  const [showUninstallPanel, setShowUninstallPanel] = useState(false);
+  const [cacheClearedNotice, setCacheClearedNotice] = useState<string | null>(null);
 
   // Optional self-hosted CORS extractor endpoint (for static GitHub Pages hosting)
   const [showExtractorConfig, setShowExtractorConfig] = useState(false);
@@ -145,7 +189,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
   const captureTimerRef = useRef<number | null>(null);
   const captureModeRef = useRef<'tab' | 'mic' | null>(null);
 
-  useEffect(() => {
+  const refreshNeuralCache = useCallback(() => {
     void getNeuralCacheStatus().then(
       ({ roformerCached: rf, htdemucsCached: hd, vocFtCached: vf, metalHq5Cached: mh, hasWebGpu: gpu }) => {
         setRoformerCached(rf);
@@ -155,7 +199,25 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
         setHasWebGpu(gpu);
       }
     );
-  }, [separationProgress]);
+  }, []);
+
+  useEffect(() => {
+    refreshNeuralCache();
+  }, [separationProgress, refreshNeuralCache]);
+
+  const handleClearBrowserCache = async () => {
+    const ok = await clearOpfsModelCache();
+    refreshNeuralCache();
+    setCacheClearedNotice(
+      ok
+        ? 'Cache modelli AI del browser svuotata (spazio su disco liberato).'
+        : 'Nessun modello AI del browser trovato nella cache OPFS.'
+    );
+    window.setTimeout(() => setCacheClearedNotice(null), 5000);
+  };
+
+  const anyBrowserModelCached =
+    roformerCached || htdemucsCached || vocFtCached || metalHq5Cached;
 
   useEffect(() => {
     try {
@@ -655,10 +717,32 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
               <button
                 type="button"
                 role="radio"
+                aria-checked={separationEngine === 'server'}
+                disabled={isBusy}
+                onClick={() => onChangeSeparationEngine('server')}
+                title="Modelli caldi in VRAM/RAM sul tuo server GPU (Modal L4 / Docker / RunPod): 0 download nel browser, ~10-15s a brano"
+                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                  separationEngine === 'server'
+                    ? 'bg-[#10B981]/25 text-[#A7F3D0] ring-1 ring-[#10B981]/60'
+                    : 'text-[#94A3B8] hover:text-white'
+                }`}
+              >
+                <Server className="h-3.5 w-3.5" />
+                Server AI (GPU)
+                {serverHealth?.ok && (
+                  <span
+                    className="h-1.5 w-1.5 rounded-full bg-[#34D399]"
+                    aria-label="Server connesso"
+                  />
+                )}
+              </button>
+              <button
+                type="button"
+                role="radio"
                 aria-checked={separationEngine === 'cascade-fast'}
                 disabled={isBusy}
                 onClick={() => onChangeSeparationEngine('cascade-fast')}
-                title="Consigliato: Stadio 1 UVR MDX-Net (59 MB) → Stadio 2 HTDemucs sulla base senza voce (4-8× più veloce di RoFormer)"
+                title="Consigliato locale: Stadio 1 UVR MDX-Net (59 MB) → Stadio 2 HTDemucs sulla base senza voce (4-8× più veloce di RoFormer)"
                 className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
                   separationEngine === 'cascade-fast'
                     ? 'bg-[#E85D2A]/25 text-[#FBD3C2] ring-1 ring-[#E85D2A]/60'
@@ -785,49 +869,373 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
           </div>
         )}
 
+        {/* Inline Server AI (PC Locale On-Demand + Server Cloud GPU) */}
+        {separationEngine === 'server' && (
+          <div className="flex flex-col gap-3 border-t border-white/[0.06] pt-2.5">
+            {/* Row 1: On-Demand Local PC Server (Zero PowerShell, Zero Auto-Start, Auto-Shutdown) */}
+            <div className="flex flex-col gap-2 rounded-md border border-white/[0.07] bg-[#0B0D10] p-3 lg:flex-row lg:items-center lg:justify-between">
+              <div className="flex flex-wrap items-center gap-2">
+                {!(serverHealth?.ok && (serverHealth.localMode || isLocalServerUrl(serverUrl))) ? (
+                  <button
+                    type="button"
+                    disabled={localLaunching || isBusy}
+                    onClick={onLaunchLocalServer}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#10B981] px-3 text-xs font-semibold text-[#052E16] transition-colors hover:bg-[#34D399] disabled:opacity-60 whitespace-nowrap shrink-0"
+                  >
+                    {localLaunching ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        Avvio Server Locale...
+                      </>
+                    ) : (
+                      <>
+                        <Power className="h-3.5 w-3.5" />
+                        Avvia Server Locale
+                      </>
+                    )}
+                  </button>
+                ) : (
+                  <>
+                    <span className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#10B981]/15 px-2.5 text-xs font-medium text-[#6EE7B7] ring-1 ring-[#10B981]/40 whitespace-nowrap shrink-0">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[#34D399]" />
+                      {serverHealth.preloading
+                        ? 'PC Locale: caricamento modelli in memoria...'
+                        : 'PC Locale pronto'}
+                    </span>
+                    {serverHealth.localMode && (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={onShutdownLocalServer}
+                        title="Spegni subito il server locale per liberare RAM/GPU (altrimenti si spegne da solo 10 min dopo la chiusura)"
+                        className="inline-flex h-8 items-center gap-1 rounded-md border border-white/[0.1] bg-[#14171C] px-2.5 text-[11px] font-medium text-[#CBD5E1] transition-colors hover:border-white/25 hover:text-white disabled:opacity-50 whitespace-nowrap shrink-0"
+                      >
+                        <Power className="h-3 w-3" />
+                        Spegni
+                      </button>
+                    )}
+                  </>
+                )}
+
+                <span className="text-[11px] text-[#8A94A3]">
+                  Nessun avvio automatico sul PC · si accende solo qui e si spegne da solo dopo 10 min.
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] text-[#7E8898] whitespace-nowrap shrink-0">
+                  Setup PC:
+                </span>
+                <button
+                  type="button"
+                  onClick={() => downloadStandaloneLocalInstaller(detectedOs)}
+                  title="Scarica un singolo file da aprire con doppio clic: configura Python, modelli e link stemforge:// una sola volta"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#181C22] px-2.5 text-[11px] font-medium text-[#E2E8F0] transition-colors hover:border-[#10B981]/50 hover:text-white whitespace-nowrap shrink-0"
+                >
+                  <Download className="h-3.5 w-3.5 text-[#34D399]" />
+                  {detectedOs === 'windows'
+                    ? 'Installa Windows (.bat)'
+                    : detectedOs === 'mac'
+                      ? 'Installa Mac (.command)'
+                      : 'Installa Linux (.sh)'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowAllOsInstallers((v) => !v);
+                    setShowUninstallPanel(false);
+                  }}
+                  className="h-8 rounded-md px-2 text-[11px] text-[#8A94A3] transition-colors hover:text-white whitespace-nowrap shrink-0"
+                >
+                  {showAllOsInstallers ? 'Chiudi' : 'Altri OS'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowUninstallPanel((v) => !v);
+                    setShowAllOsInstallers(false);
+                  }}
+                  title="Scarica lo script per rimuovere completamente server locale, protocollo stemforge:// e tutti i modelli AI dal disco"
+                  className={`inline-flex h-8 items-center gap-1 rounded-md px-2 text-[11px] transition-colors whitespace-nowrap shrink-0 ${
+                    showUninstallPanel
+                      ? 'bg-[#DC2626]/20 text-[#FCA5A5]'
+                      : 'text-[#8A94A3] hover:text-[#FCA5A5]'
+                  }`}
+                >
+                  <Trash2 className="h-3 w-3" />
+                  Disinstalla
+                </button>
+              </div>
+            </div>
+
+            {showAllOsInstallers && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/[0.06] bg-[#0B0D10]/70 px-3 py-2 text-[11px] text-[#94A3B8]">
+                <span>
+                  Doppio clic una sola volta per installare (zero PowerShell, nessun servizio all’avvio del PC):
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => downloadStandaloneLocalInstaller('windows')}
+                    className="inline-flex items-center gap-1 rounded border border-white/[0.1] bg-[#14171C] px-2 py-1 text-[11px] text-[#E2E8F0] hover:border-white/25 whitespace-nowrap shrink-0"
+                  >
+                    <Download className="h-3 w-3" />
+                    Windows (.bat)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => downloadStandaloneLocalInstaller('mac')}
+                    className="inline-flex items-center gap-1 rounded border border-white/[0.1] bg-[#14171C] px-2 py-1 text-[11px] text-[#E2E8F0] hover:border-white/25 whitespace-nowrap shrink-0"
+                  >
+                    <Download className="h-3 w-3" />
+                    macOS (.command)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => downloadStandaloneLocalInstaller('linux')}
+                    className="inline-flex items-center gap-1 rounded border border-white/[0.1] bg-[#14171C] px-2 py-1 text-[11px] text-[#E2E8F0] hover:border-white/25 whitespace-nowrap shrink-0"
+                  >
+                    <Download className="h-3 w-3" />
+                    Linux (.sh)
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {showUninstallPanel && (
+              <div className="flex flex-col gap-2 rounded-md border border-[#DC2626]/30 bg-[#DC2626]/[0.07] px-3 py-2.5 text-[11px] text-[#FECACA]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    Rimozione completa con doppio clic: arresta il server, elimina il protocollo <code className="text-white">stemforge://</code>, l’ambiente Python e <strong>tutti i modelli AI scaricati</strong>.
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        downloadStandaloneLocalUninstaller('windows');
+                        if (isLocalServerUrl(serverUrl)) onUpdateServerConfig('', '');
+                      }}
+                      className="inline-flex items-center gap-1 rounded border border-[#DC2626]/40 bg-[#14171C] px-2.5 py-1 text-[11px] font-medium text-[#FCA5A5] hover:border-[#EF4444] hover:text-white whitespace-nowrap shrink-0"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      Disinstalla Windows (.bat)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        downloadStandaloneLocalUninstaller('mac');
+                        if (isLocalServerUrl(serverUrl)) onUpdateServerConfig('', '');
+                      }}
+                      className="inline-flex items-center gap-1 rounded border border-[#DC2626]/40 bg-[#14171C] px-2.5 py-1 text-[11px] font-medium text-[#FCA5A5] hover:border-[#EF4444] hover:text-white whitespace-nowrap shrink-0"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      macOS (.command)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        downloadStandaloneLocalUninstaller('linux');
+                        if (isLocalServerUrl(serverUrl)) onUpdateServerConfig('', '');
+                      }}
+                      className="inline-flex items-center gap-1 rounded border border-[#DC2626]/40 bg-[#14171C] px-2.5 py-1 text-[11px] font-medium text-[#FCA5A5] hover:border-[#EF4444] hover:text-white whitespace-nowrap shrink-0"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      Linux (.sh)
+                    </button>
+                  </div>
+                </div>
+                {anyBrowserModelCached && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#DC2626]/20 pt-2 text-[#FCA5A5]">
+                    <span>Hai anche modelli AI salvati nella cache locale del browser (OPFS).</span>
+                    <button
+                      type="button"
+                      onClick={() => void handleClearBrowserCache()}
+                      className="inline-flex items-center gap-1 rounded border border-white/15 bg-[#14171C] px-2.5 py-1 text-[11px] font-medium text-[#E2E8F0] hover:border-white/30 hover:text-white whitespace-nowrap shrink-0"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      Svuota cache browser
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {cacheClearedNotice && (
+              <div className="rounded-md border border-[#10B981]/35 bg-[#10B981]/10 px-3 py-1.5 text-[11px] text-[#A7F3D0]">
+                {cacheClearedNotice}
+              </div>
+            )}
+
+            {localLaunchHint && (
+              <div className="rounded-md border border-[#F59E0B]/35 bg-[#F59E0B]/10 px-3 py-1.5 text-[11px] text-[#FDE68A]">
+                {localLaunchHint}
+              </div>
+            )}
+
+            {/* Row 2: Server URL (localhost:8000 or Cloud GPU Modal / Docker) */}
+            <div className="grid grid-cols-1 gap-2 md:grid-cols-[1fr_200px_auto]">
+              <input
+                type="url"
+                inputMode="url"
+                value={serverUrl}
+                onChange={(e) => onUpdateServerConfig(e.target.value, serverApiKey)}
+                placeholder="http://localhost:8000 oppure URL cloud (es. https://...modal.run)"
+                aria-label="URL Server AI"
+                className="h-9 w-full rounded-md border border-white/[0.1] bg-[#0B0D10] px-3 font-mono text-xs text-[#F8FAFC] placeholder-[#64748B] focus:border-[#10B981] focus:outline-none"
+              />
+              <input
+                type="password"
+                value={serverApiKey}
+                onChange={(e) => onUpdateServerConfig(serverUrl, e.target.value)}
+                placeholder="API Key (opzionale)"
+                aria-label="API Key Server AI opzionale"
+                className="h-9 w-full rounded-md border border-white/[0.1] bg-[#0B0D10] px-3 font-mono text-xs text-[#F8FAFC] placeholder-[#64748B] focus:border-[#10B981] focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={serverChecking || !serverUrl.trim()}
+                onClick={onCheckServer}
+                className="inline-flex h-9 items-center justify-center gap-1.5 rounded-md border border-white/[0.12] bg-[#181C22] px-3.5 text-xs font-medium text-[#E2E8F0] transition-colors hover:border-[#10B981]/50 hover:text-white disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                {serverChecking ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#34D399]" />
+                    Verifica...
+                  </>
+                ) : (
+                  'Verifica'
+                )}
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-medium text-[#CBD5E1] whitespace-nowrap shrink-0">
+                  Pipeline server:
+                </span>
+                <div
+                  role="radiogroup"
+                  aria-label="Pipeline AI sul server"
+                  className="flex items-center gap-1 rounded-md bg-[#0B0D10] p-0.5"
+                >
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={serverPipeline === 'cascade'}
+                    disabled={isBusy}
+                    onClick={() => onChangeServerPipeline('cascade')}
+                    className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      serverPipeline === 'cascade'
+                        ? 'bg-[#10B981]/25 text-[#A7F3D0] ring-1 ring-[#10B981]/45'
+                        : 'text-[#94A3B8] hover:text-white'
+                    }`}
+                  >
+                    Cascata Max (BS-RoFormer ×2)
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={serverPipeline === 'cascade-fast'}
+                    disabled={isBusy}
+                    onClick={() => onChangeServerPipeline('cascade-fast')}
+                    className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      serverPipeline === 'cascade-fast'
+                        ? 'bg-[#22262E] text-white ring-1 ring-white/20'
+                        : 'text-[#94A3B8] hover:text-white'
+                    }`}
+                  >
+                    Cascata Veloce (HTDemucs)
+                  </button>
+                </div>
+              </div>
+
+              <div className="text-right">
+                {serverHealth?.ok ? (
+                  <span className="font-mono text-[#6EE7B7]">
+                    {serverHealth.cuda ? 'CUDA' : serverHealth.device.toUpperCase()}
+                    {serverHealth.gpuName ? ` · ${serverHealth.gpuName}` : ''}
+                    {serverHealth.preloading
+                      ? ' · caricamento modelli...'
+                      : ` · ${serverHealth.loadedModels.length} modelli in memoria · ${serverHealth.latencyMs} ms`}
+                  </span>
+                ) : serverHealth && !serverHealth.ok ? (
+                  <span className="text-[#FCA5A5]">{serverHealth.error}</span>
+                ) : (
+                  <span className="text-[#7E8898]">
+                    Cloud serverless GPU: <code className="text-[#CBD5E1]">modal deploy backend/modal_app.py</code>
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.05] pt-2 text-[11px] text-[#8A94A3]">
           <span>
             {activeModeCfg.description}
             {separationMode === '4-stems' && ' · predefinito (risepara in 6/8/10 stem dopo)'}
           </span>
-          <span>
-            {separationEngine === 'cascade-fast' || separationEngine === 'cascade'
-              ? (() => {
-                  const s1Ready =
-                    stage1Profile === 'ensemble'
-                      ? vocFtCached && metalHq5Cached
-                      : stage1Profile === 'metal'
-                        ? metalHq5Cached
-                        : vocFtCached;
-                  const s2Ready =
-                    separationEngine === 'cascade-fast' ? htdemucsCached : roformerCached;
-                  const backendLbl = hasWebGpu ? 'WebGPU' : 'WASM 1-thread';
-                  const name =
-                    separationEngine === 'cascade-fast' ? 'Cascata Veloce' : 'Cascata Max';
-                  if (s1Ready && s2Ready) {
-                    return `${name} pronto in cache OPFS (${backendLbl})`;
-                  }
-                  const s1Mb =
-                    stage1Profile === 'ensemble'
-                      ? '120 MB'
-                      : stage1Profile === 'metal'
-                        ? '59 MB'
-                        : '66 MB';
-                  const s2Mb =
-                    separationEngine === 'cascade-fast'
-                      ? hasWebGpu
-                        ? '272 MB'
-                        : '136 MB'
-                      : '336 MB';
-                  return `${name} · ${s1Ready ? 'Stadio 1 già in cache' : s1Mb} + ${s2Ready ? 'Stadio 2 già in cache' : s2Mb} (${backendLbl})`;
-                })()
-              : separationEngine === 'htdemucs'
-                ? htdemucsCached
-                  ? `HTDemucs pronto in cache OPFS (${hasWebGpu ? 'WebGPU' : 'WASM'})`
-                  : `HTDemucs · ${hasWebGpu ? '272 MB WebGPU' : '136 MB WASM'} in cache OPFS`
-                : 'Istantaneo (~2s, zero download, zero modelli AI)'}
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span>
+              {separationEngine === 'server'
+                ? serverHealth?.ok
+                  ? `Server AI attivo (${serverHealth.gpuName || serverHealth.device.toUpperCase()}) · zero download nel browser`
+                  : 'Incolla l’URL del server deployato da /backend/ per separare in ~10–15s su GPU'
+                : separationEngine === 'cascade-fast' || separationEngine === 'cascade'
+                  ? (() => {
+                      const s1Ready =
+                        stage1Profile === 'ensemble'
+                          ? vocFtCached && metalHq5Cached
+                          : stage1Profile === 'metal'
+                            ? metalHq5Cached
+                            : vocFtCached;
+                      const s2Ready =
+                        separationEngine === 'cascade-fast' ? htdemucsCached : roformerCached;
+                      const backendLbl = hasWebGpu ? 'WebGPU' : 'WASM 1-thread';
+                      const name =
+                        separationEngine === 'cascade-fast' ? 'Cascata Veloce' : 'Cascata Max';
+                      if (s1Ready && s2Ready) {
+                        return `${name} pronto in cache OPFS (${backendLbl})`;
+                      }
+                      const s1Mb =
+                        stage1Profile === 'ensemble'
+                          ? '120 MB'
+                          : stage1Profile === 'metal'
+                            ? '59 MB'
+                            : '66 MB';
+                      const s2Mb =
+                        separationEngine === 'cascade-fast'
+                          ? hasWebGpu
+                            ? '272 MB'
+                            : '136 MB'
+                          : '336 MB';
+                      return `${name} · ${s1Ready ? 'Stadio 1 già in cache' : s1Mb} + ${s2Ready ? 'Stadio 2 già in cache' : s2Mb} (${backendLbl})`;
+                    })()
+                  : separationEngine === 'htdemucs'
+                    ? htdemucsCached
+                      ? `HTDemucs pronto in cache OPFS (${hasWebGpu ? 'WebGPU' : 'WASM'})`
+                      : `HTDemucs · ${hasWebGpu ? '272 MB WebGPU' : '136 MB WASM'} in cache OPFS`
+                    : 'Istantaneo (~2s, zero download, zero modelli AI)'}
+            </span>
+            {separationEngine !== 'server' && anyBrowserModelCached && (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => void handleClearBrowserCache()}
+                title="Elimina tutti i modelli AI salvati nella cache del browser (OPFS)"
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[#94A3B8] transition-colors hover:bg-white/[0.06] hover:text-[#FCA5A5] disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <Trash2 className="h-3 w-3" />
+                Svuota cache modelli
+              </button>
+            )}
+          </div>
         </div>
+        {separationEngine !== 'server' && cacheClearedNotice && (
+          <div className="rounded-md border border-[#10B981]/35 bg-[#10B981]/10 px-3 py-1.5 text-[11px] text-[#A7F3D0]">
+            {cacheClearedNotice}
+          </div>
+        )}
       </div>
 
       {/* Tab 1: YouTube Link Direct Extraction + Auto-Sync Tab Capture */}

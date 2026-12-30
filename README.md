@@ -89,6 +89,40 @@ Il progetto include già:
 
 ---
 
+## Server AI Locale On-Demand o Cloud GPU (`/backend/`) — modelli sempre caldi in memoria
+
+Per evitare download pesanti e limiti di calcolo nel browser, StemForge supporta un server Python FastAPI (`python-audio-separator`) che mantiene i modelli neurali (**BS-RoFormer ep_317**, **BS-RoFormer-SW 6-Stem**, **HTDemucs 6-Stem**, **UVR MDX-Net**) **caldi in RAM/VRAM**. Il frontend statico su **GitHub Pages** resta invariato.
+
+### Opzione A — PC Locale On-Demand per ogni utente (€0, consigliato)
+
+Ogni utente può usare il proprio PC **senza PowerShell e senza servizi all'avvio**:
+
+1. Apri StemForge, scegli il motore **Server AI (GPU)** e clicca **Installa Windows (.bat)** / **Mac (.command)** / **Linux (.sh)**.
+2. Avvia il file scaricato con **doppio clic una sola volta**: crea un ambiente Python isolato nella cartella utente (senza permessi di amministratore), rileva automaticamente eventuale GPU NVIDIA (oppure imposta automaticamente la pipeline veloce multi-core **UVR MDX-Net → HTDemucs** su PC con grafica condivisa/integrata), registra il protocollo `stemforge://` e **non aggiunge nulla all'avvio del PC**.
+3. Da quel momento, quando apri il sito clicca **Avvia Server Locale** (`stemforge://start`): il server parte silenziosamente su `http://localhost:8000` e il sito si collega in automatico.
+4. Quando chiudi la scheda di StemForge, il server si **spegne da solo dopo 10 minuti di inattività** (oppure subito col tasto **Spegni**), liberando tutta la RAM/GPU.
+5. **Disinstallazione completa 1-clic**: dal pannello **Server AI (GPU) → Disinstalla** scarica lo script `Disinstalla-StemForge` (doppio clic per arrestare il server e rimuovere protocollo `stemforge://`, ambiente Python e **tutti i modelli AI** dal disco), oppure clicca **Svuota cache modelli** per liberare anche i modelli salvati nel browser (OPFS).
+
+*(Gli stessi script di installazione e disinstallazione sono presenti anche in `backend/local/`.)*
+
+### Opzione B — Cloud GPU Serverless (Modal.com, €0 entro i $30/mese di credito)
+
+Ideale per usare StemForge da qualsiasi dispositivo (anche telefono) con separazioni in **~10–15 s su GPU L4**:
+```bash
+pip install modal && modal setup
+modal deploy backend/modal_app.py
+```
+
+### Opzione C — Docker / Server dedicato / RunPod / Vast.ai
+
+```bash
+docker compose -f backend/docker-compose.yml up -d --build
+```
+
+Inserisci l'URL del server in **Server AI (GPU)** (con eventuale `STEMFORGE_API_KEY`) e premi **Verifica**. Tutti i dettagli sono in [backend/README_BACKEND.md](./backend/README_BACKEND.md).
+
+---
+
 ## Licenza e Modelli Open Source
 
 Distribuito con licenza **MIT**. Vedi il file [LICENSE](./LICENSE) per i dettagli.
