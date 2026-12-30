@@ -15,6 +15,7 @@ Default two-stage MVSEP/UVR5 cascade:
 from __future__ import annotations
 
 import asyncio
+import gc
 import os
 import re
 import shutil
@@ -161,6 +162,11 @@ class HotModelManager:
     def get_or_load(self, model_filename: str, output_dir: Path) -> Separator:
         sep = self._instances.get(model_filename)
         if sep is None:
+            # On CPU-only PCs (often 8 GB RAM), keep only 1 model loaded in RAM at a time
+            # to avoid Windows pagefile thrashing or OOM crashes on long tracks.
+            if self.device_info.get("device") == "cpu" and self._instances:
+                self._instances.clear()
+                gc.collect()
             sep = _make_separator(output_dir)
             sep.load_model(model_filename=model_filename)
             self._instances[model_filename] = sep
@@ -311,11 +317,12 @@ async def lifespan(_app: FastAPI):
     if PRELOAD_MODELS:
         # In local on-demand mode, preload in a background thread so /health responds immediately
         # while models warm up; on cloud servers keep synchronous warm-up before serving.
-        models = [STAGE1_MODEL]
         if PRELOAD_FAST_ONLY:
-            if FAST_STAGE2_MODEL not in models:
-                models.append(FAST_STAGE2_MODEL)
+            # On CPU-only PCs, default pipeline is 1-Pass CPU (htdemucs_6s): preload ONLY that model
+            # to cut RAM usage in half and prevent OOM on 8 GB laptops.
+            models = [FAST_STAGE2_MODEL]
         else:
+            models = [STAGE1_MODEL]
             if STAGE2_MODEL not in models:
                 models.append(STAGE2_MODEL)
             if FAST_STAGE2_MODEL not in models:
@@ -330,7 +337,7 @@ async def lifespan(_app: FastAPI):
     _purge_all_temp_jobs()
 
 
-app = FastAPI(title="StemForge AI Server", version="1.2.0", lifespan=lifespan)
+app = FastAPI(title="StemForge AI Server", version="1.2.1", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -346,7 +353,8 @@ async def private_network_access_middleware(request: Request, call_next):
     # Allows HTTPS sites (e.g. GitHub Pages) to call http://localhost:8000 cleanly in Chrome/Edge
     response = await call_next(request)
     if (
-        request.method == "OPTIONS"
+        IDLE_SHUTDOWN_SEC > 0
+        or request.method == "OPTIONS"
         or request.headers.get("access-control-request-private-network") == "true"
     ):
         response.headers["Access-Control-Allow-Private-Network"] = "true"
@@ -957,6 +965,7 @@ async def separate_youtube(
 
 @app.get("/api/jobs/{job_id}/{stem}.wav")
 def download_stem(job_id: str, stem: str):
+    manager.touch()
     if not JOB_ID_RE.match(job_id) or stem not in ALLOWED_STEMS:
         raise HTTPException(status_code=400, detail="Parametri non validi.")
     wav_path = (JOBS_DIR / job_id / "final" / f"{stem}.wav").resolve()

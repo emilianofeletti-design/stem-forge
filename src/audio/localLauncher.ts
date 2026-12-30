@@ -192,7 +192,7 @@ function buildWindowsSelfContainedBat(): string {
     '    echo set "PORT=8000"',
     '    echo set "MODEL_DIR=%%BASE%%\\models"',
     '    echo set "JOBS_DIR=%%BASE%%\\jobs"',
-    '    echo set "IDLE_SHUTDOWN_SEC=600"',
+    '    echo set "IDLE_SHUTDOWN_SEC=1200"',
     '    echo set "PRELOAD_MODELS=1"',
     '    echo set "PRELOAD_FAST_ONLY=1"',
     '    echo set "STAGE1_MODEL=%DEFAULT_S1%"',

@@ -12,6 +12,7 @@ import {
   type SeparateOptions,
 } from './stemSeparator';
 import { encodeAudioBufferToWav } from './wavExporter';
+import { decodeWavFast } from './wavDecoder';
 
 export const SERVER_URL_STORAGE_KEY = 'stemforge_ai_server_url';
 export const SERVER_KEY_STORAGE_KEY = 'stemforge_ai_server_key';
@@ -123,7 +124,15 @@ interface RemoteSixStems {
   device: string;
   gpuName: string | null;
   elapsedSec: number;
-  stems: Record<'vocals' | 'drums' | 'bass' | 'guitar' | 'piano' | 'other', AudioBuffer>;
+  hasSixStems: boolean;
+  stems: {
+    vocals: AudioBuffer;
+    drums: AudioBuffer;
+    bass: AudioBuffer;
+    other: AudioBuffer;
+    guitar?: AudioBuffer;
+    piano?: AudioBuffer;
+  };
 }
 
 const SIX_KEYS = ['vocals', 'drums', 'bass', 'guitar', 'piano', 'other'] as const;
@@ -765,10 +774,13 @@ export async function separateViaRemoteServer(
   }
 
   const activeStems = SEPARATION_MODE_CONFIG[mode].stems;
-  const cacheKey = `${base}|${pipeline}`;
+  const serverMode: '4-stems' | '6-stems' = mode === '4-stems' ? '4-stems' : '6-stems';
+  const cacheKey = `${base}|${pipeline}|${serverMode}`;
+  const sixCacheKey = `${base}|${pipeline}|6-stems`;
 
   let trackMap = remoteTrackCache.get(sourceBuffer);
-  let sixResult = trackMap?.get(cacheKey);
+  // Reuse cached 6-stem output even when switching down to 4-stems!
+  let sixResult = trackMap?.get(sixCacheKey) ?? trackMap?.get(cacheKey);
 
   if (sixResult) {
     onProgress?.({
@@ -788,6 +800,7 @@ export async function separateViaRemoteServer(
       serverUrl: base,
       pipeline,
       requestedMode: mode,
+      serverMode,
       durationSec: Number(sourceBuffer.duration.toFixed(2)),
       sampleRate: sourceBuffer.sampleRate,
       channels: sourceBuffer.numberOfChannels,
@@ -796,8 +809,8 @@ export async function separateViaRemoteServer(
     const makeFormData = () => {
       const fd = new FormData();
       fd.append('file', wavBlob, 'audio.wav');
-      // Always request 6 stems once so switching 4 / 6 / 8 / 10 stems later is instant!
-      fd.append('mode', '6-stems');
+      // Download only 4 stems when 4-stems is selected (saves ~33% transfer & browser RAM on 8-min songs)
+      fd.append('mode', serverMode);
       fd.append('pipeline', pipeline);
       return fd;
     };
@@ -929,27 +942,56 @@ export async function separateViaRemoteServer(
         const url = /^https?:\/\//i.test(stemPath) ? stemPath : `${base}${stemPath}`;
         onProgress?.({
           stage: 'downloading',
-          label: `Download e decodifica stem "${key}" (${completed + 1}/${presentKeys.length})...`,
+          label: `Download stem "${key}" (${completed + 1}/${presentKeys.length})...`,
           percent: Math.round(76 + (completed / presentKeys.length) * 14),
         });
-        const res = await fetch(
-          url,
-          withLoopbackFetchInit(url, { signal })
-        );
-        if (!res.ok) {
-          throw new Error(`Impossibile scaricare lo stem "${key}" dal server (HTTP ${res.status}).`);
+
+        let bytes: ArrayBuffer | null = null;
+        let lastErr: unknown = null;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          try {
+            const res = await fetch(
+              url,
+              withLoopbackFetchInit(url, { signal })
+            );
+            if (!res.ok) {
+              throw new Error(
+                `Impossibile scaricare lo stem "${key}" dal server (HTTP ${res.status}).`
+              );
+            }
+            bytes = await res.arrayBuffer();
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (signal?.aborted) throw err;
+            if (attempt < 3) {
+              debugLog('warn', `Retry download stem "${key}" (tentativo ${attempt + 1}/3)`, {
+                url,
+              });
+              await sleepWithAbort(700, signal);
+            }
+          }
         }
-        const bytes = await res.arrayBuffer();
-        debugLog('info', `Stem "${key}" scaricato, avvio decodifica Web Audio`, {
+        if (!bytes) {
+          throw lastErr instanceof Error
+            ? lastErr
+            : new Error(`Impossibile scaricare lo stem "${key}" dal server.`);
+        }
+
+        const tDec = performance.now();
+        decodedMap[key] = await decodeWavFast(audioCtx, bytes);
+        debugLog('info', `Stem "${key}" pronto`, {
           sizeMB: Number((bytes.byteLength / (1024 * 1024)).toFixed(2)),
+          decodeMs: Math.round(performance.now() - tDec),
         });
-        decodedMap[key] = await audioCtx.decodeAudioData(bytes);
         completed += 1;
         onProgress?.({
           stage: 'downloading',
-          label: `Decodifica stem completata (${completed}/${presentKeys.length})...`,
+          label: `Stem caricati nel mixer (${completed}/${presentKeys.length})...`,
           percent: Math.round(76 + (completed / presentKeys.length) * 14),
         });
+        // Yield briefly to UI thread between stems so browser never reports a main-thread violation
+        await sleepWithAbort(16, signal);
       }
 
       debugLog('info', 'Tutti gli stem decodificati, preparazione mixer...', {
@@ -982,18 +1024,25 @@ export async function separateViaRemoteServer(
       const makeSilent = () =>
         audioCtx.createBuffer(2, refBuf.length, refBuf.sampleRate);
 
+      const hasSixStems = Boolean(decodedMap.guitar || decodedMap.piano);
+
       sixResult = {
         sampleRate: refBuf.sampleRate,
         device: response.device,
         gpuName: response.gpuName,
         elapsedSec: response.elapsedSec,
+        hasSixStems,
         stems: {
           vocals: decodedMap.vocals ?? makeSilent(),
           drums: decodedMap.drums ?? makeSilent(),
           bass: decodedMap.bass ?? makeSilent(),
-          guitar: decodedMap.guitar ?? makeSilent(),
-          piano: decodedMap.piano ?? makeSilent(),
           other: decodedMap.other ?? makeSilent(),
+          ...(hasSixStems
+            ? {
+                guitar: decodedMap.guitar ?? makeSilent(),
+                piano: decodedMap.piano ?? makeSilent(),
+              }
+            : {}),
         },
       };
 
@@ -1014,15 +1063,26 @@ export async function separateViaRemoteServer(
     outBuffers.vocals = sixResult.stems.vocals;
     outBuffers.drums = sixResult.stems.drums;
     outBuffers.bass = sixResult.stems.bass;
-    outBuffers.other = sumAudioBuffers(audioCtx, [
-      sixResult.stems.other,
-      sixResult.stems.guitar,
-      sixResult.stems.piano,
-    ]);
+    outBuffers.other =
+      sixResult.hasSixStems && (sixResult.stems.guitar || sixResult.stems.piano)
+        ? sumAudioBuffers(
+            audioCtx,
+            [
+              sixResult.stems.other,
+              sixResult.stems.guitar,
+              sixResult.stems.piano,
+            ].filter((b): b is AudioBuffer => Boolean(b))
+          )
+        : sixResult.stems.other;
   } else {
+    const fallbackSilent = () =>
+      audioCtx.createBuffer(2, sixResult.stems.vocals.length, sixResult.sampleRate);
+    const guitarBuf = sixResult.stems.guitar ?? fallbackSilent();
+    const pianoBuf = sixResult.stems.piano ?? fallbackSilent();
+
     outBuffers.vocals = sixResult.stems.vocals;
     outBuffers.bass = sixResult.stems.bass;
-    outBuffers.piano = sixResult.stems.piano;
+    outBuffers.piano = pianoBuf;
     outBuffers.other = sixResult.stems.other;
 
     if (mode === '8-stems' || mode === '10-stems') {
@@ -1045,12 +1105,12 @@ export async function separateViaRemoteServer(
         label: 'Scomposizione chitarra neurale in Ritmica L, Ritmica R e Solista...',
         percent: 94,
       });
-      const gtrKit = await splitGuitarStem(sixResult.stems.guitar, audioCtx, signal);
+      const gtrKit = await splitGuitarStem(guitarBuf, audioCtx, signal);
       outBuffers.guitarL = gtrKit.guitarL;
       outBuffers.guitarR = gtrKit.guitarR;
       outBuffers.guitarLead = gtrKit.guitarLead;
     } else {
-      outBuffers.guitar = sixResult.stems.guitar;
+      outBuffers.guitar = guitarBuf;
     }
   }
 
