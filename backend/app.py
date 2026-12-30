@@ -35,6 +35,7 @@ from audio_separator.separator import Separator
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 
 MODEL_DIR = Path(os.getenv("MODEL_DIR", "./models")).resolve()
 JOBS_DIR = Path(os.getenv("JOBS_DIR", "/tmp/stemforge_jobs")).resolve()
@@ -289,9 +290,21 @@ def _background_preload(models: List[str]) -> None:
         print(f"[StemForge] Preload warning (will retry lazily): {exc}", flush=True)
 
 
+def _purge_all_temp_jobs() -> None:
+    """Removes all temporary job folders and any stray files in _preload on startup/shutdown."""
+    for entry in JOBS_DIR.iterdir():
+        try:
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    _cleanup_old_jobs()
+    _purge_all_temp_jobs()
     manager.touch()
     if IDLE_SHUTDOWN_SEC > 0:
         threading.Thread(target=_idle_watchdog_loop, daemon=True).start()
@@ -314,15 +327,16 @@ async def lifespan(_app: FastAPI):
             _background_preload(models)
     yield
     _shutdown_stop_event.set()
+    _purge_all_temp_jobs()
 
 
-app = FastAPI(title="StemForge AI Server", version="1.1.0", lifespan=lifespan)
+app = FastAPI(title="StemForge AI Server", version="1.2.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -331,7 +345,10 @@ app.add_middleware(
 async def private_network_access_middleware(request: Request, call_next):
     # Allows HTTPS sites (e.g. GitHub Pages) to call http://localhost:8000 cleanly in Chrome/Edge
     response = await call_next(request)
-    if request.headers.get("access-control-request-private-network") == "true":
+    if (
+        request.method == "OPTIONS"
+        or request.headers.get("access-control-request-private-network") == "true"
+    ):
         response.headers["Access-Control-Allow-Private-Network"] = "true"
     return response
 
@@ -747,6 +764,22 @@ def get_separation_job(job_id: str) -> Dict[str, object]:
     return snap
 
 
+@app.delete("/api/jobs/{job_id}", dependencies=[Depends(_verify_api_key)])
+def delete_separation_job(job_id: str) -> Dict[str, object]:
+    """Immediately deletes temporary WAV files for a finished job once downloaded by the browser."""
+    if not JOB_ID_RE.match(job_id):
+        raise HTTPException(status_code=400, detail="ID job non valido.")
+    with _jobs_lock:
+        info = _jobs_state.get(job_id)
+        if info and info.get("status") in ("queued", "running"):
+            return {"ok": False, "reason": "running"}
+        _jobs_state.pop(job_id, None)
+    job_dir = (JOBS_DIR / job_id).resolve()
+    if job_dir.is_dir() and JOBS_DIR in job_dir.parents:
+        shutil.rmtree(job_dir, ignore_errors=True)
+    return {"ok": True}
+
+
 @app.post("/api/separate", dependencies=[Depends(_verify_api_key)])
 async def separate_upload(
     file: UploadFile = File(...),
@@ -830,6 +863,7 @@ def download_youtube_audio(url: str = Form(...)):
             path=str(wav_path),
             media_type="audio/wav" if wav_path.suffix.lower() == ".wav" else "application/octet-stream",
             filename=wav_path.name,
+            background=BackgroundTask(shutil.rmtree, job_dir, True),
         )
     except HTTPException:
         shutil.rmtree(job_dir, ignore_errors=True)

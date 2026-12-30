@@ -27,13 +27,17 @@ import { separateAudioBufferNeural } from './audio/neuralSeparator';
 import { triggerStemForgeProtocolStart } from './audio/localLauncher';
 import {
   DEFAULT_LOCAL_SERVER_URL,
+  LOOPBACK_DENIED_MESSAGE,
   checkRemoteServerHealth,
   getSavedServerConfig,
   isLocalServerUrl,
+  queryLoopbackPermissionState,
   saveServerConfig,
   sendServerHeartbeat,
   separateViaRemoteServer,
   shutdownLocalServer,
+  watchLoopbackPermission,
+  type LoopbackPermissionState,
   type RemotePipeline,
   type RemoteServerHealth,
 } from './audio/remoteBackend';
@@ -52,6 +56,7 @@ import {
   triggerBlobDownload,
 } from './audio/wavExporter';
 import { SourceInputPanel } from './components/SourceInputPanel';
+import { LocalAccessGuideModal } from './components/LocalAccessGuideModal';
 import { TransportBar, formatTimecode } from './components/TransportBar';
 import { WaveformCanvas } from './components/WaveformCanvas';
 import { StemTrackRow } from './components/StemTrackRow';
@@ -94,6 +99,9 @@ export default function App() {
   const [serverChecking, setServerChecking] = useState(false);
   const [localLaunching, setLocalLaunching] = useState(false);
   const [localLaunchHint, setLocalLaunchHint] = useState<string | null>(null);
+  const [loopbackPerm, setLoopbackPerm] = useState<LoopbackPermissionState>('unknown');
+  const [showLocalAccessGuide, setShowLocalAccessGuide] = useState(false);
+  const pendingLocalActionRef = useRef<'launch' | 'check' | 'retry-sep' | null>(null);
   const launchPollTimerRef = useRef<number | null>(null);
   const [track, setTrack] = useState<SeparatedTrack | null>(null);
   const [stemControls, setStemControls] = useState<Record<StemId, StemControlState>>(
@@ -179,6 +187,15 @@ export default function App() {
         return null;
       }
       if (!silent) {
+        if (isLocalServerUrl(targetUrl)) {
+          const perm = await queryLoopbackPermissionState();
+          setLoopbackPerm(perm);
+          if (perm === 'denied') {
+            pendingLocalActionRef.current = 'check';
+            setShowLocalAccessGuide(true);
+            return null;
+          }
+        }
         setServerChecking(true);
         setLocalLaunchHint(null);
       }
@@ -186,6 +203,14 @@ export default function App() {
         const res = await checkRemoteServerHealth(targetUrl, silent ? 1500 : 8000);
         if (!silent || res.ok) {
           setServerHealth(res);
+        }
+        if (!silent && !res.ok && isLocalServerUrl(targetUrl)) {
+          const afterPerm = await queryLoopbackPermissionState();
+          setLoopbackPerm(afterPerm);
+          if (afterPerm === 'denied') {
+            pendingLocalActionRef.current = 'check';
+            setShowLocalAccessGuide(true);
+          }
         }
         return res;
       } finally {
@@ -206,7 +231,7 @@ export default function App() {
     [stopLaunchPolling]
   );
 
-  const handleLaunchLocalServer = useCallback(() => {
+  const executeLaunchLocalServer = useCallback(() => {
     stopLaunchPolling();
     setLocalLaunchHint(null);
 
@@ -231,6 +256,15 @@ export default function App() {
         stopLaunchPolling();
         setServerHealth(res);
         setLocalLaunchHint(null);
+        setShowLocalAccessGuide(false);
+        return;
+      }
+      const perm = await queryLoopbackPermissionState();
+      setLoopbackPerm(perm);
+      if (perm === 'denied') {
+        stopLaunchPolling();
+        pendingLocalActionRef.current = 'launch';
+        setShowLocalAccessGuide(true);
         return;
       }
       if (attempts >= maxAttempts) {
@@ -250,6 +284,19 @@ export default function App() {
     }, 1500);
   }, [stopLaunchPolling]);
 
+  const handleLaunchLocalServer = useCallback(() => {
+    void (async () => {
+      const perm = await queryLoopbackPermissionState();
+      setLoopbackPerm(perm);
+      if (perm === 'prompt' || perm === 'denied') {
+        pendingLocalActionRef.current = 'launch';
+        setShowLocalAccessGuide(true);
+        return;
+      }
+      executeLaunchLocalServer();
+    })();
+  }, [executeLaunchLocalServer]);
+
   const handleShutdownLocalServer = useCallback(async () => {
     stopLaunchPolling();
     const targetUrl = serverConfig.url || DEFAULT_LOCAL_SERVER_URL;
@@ -261,20 +308,41 @@ export default function App() {
   }, [serverConfig.url, serverConfig.apiKey, stopLaunchPolling]);
 
   // Auto-check saved AI server OR silently detect an already-running http://localhost:8000 on startup
+  // (respects Chrome 142+ Local Network Access permission so users aren't ambushed with a popup on page load)
   useEffect(() => {
     const initial = getSavedServerConfig();
-    if (initial.url) {
-      void handleCheckServer(initial.url, isLocalServerUrl(initial.url));
-    } else {
-      void checkRemoteServerHealth(DEFAULT_LOCAL_SERVER_URL, 1200).then((res) => {
-        if (res.ok) {
-          setServerConfig({ url: DEFAULT_LOCAL_SERVER_URL, apiKey: '' });
-          saveServerConfig(DEFAULT_LOCAL_SERVER_URL, '');
-          setServerHealth(res);
-          setSeparationEngine('server');
+    void (async () => {
+      const perm = await queryLoopbackPermissionState();
+      setLoopbackPerm(perm);
+      if (initial.url) {
+        if (isLocalServerUrl(initial.url) && perm === 'denied') {
+          setServerHealth({
+            ok: false,
+            device: 'unknown',
+            cuda: false,
+            gpuName: null,
+            loadedModels: [],
+            latencyMs: 0,
+            error: LOOPBACK_DENIED_MESSAGE,
+          });
+          return;
         }
-      });
-    }
+        if (isLocalServerUrl(initial.url) && perm === 'prompt') {
+          // Wait for explicit user click ("Verifica" / "Avvia Server Locale") to show guided modal cleanly
+          return;
+        }
+        void handleCheckServer(initial.url, isLocalServerUrl(initial.url));
+      } else if (perm === 'granted' || perm === 'unknown') {
+        void checkRemoteServerHealth(DEFAULT_LOCAL_SERVER_URL, 1200).then((res) => {
+          if (res.ok) {
+            setServerConfig({ url: DEFAULT_LOCAL_SERVER_URL, apiKey: '' });
+            saveServerConfig(DEFAULT_LOCAL_SERVER_URL, '');
+            setServerHealth(res);
+            setSeparationEngine('server');
+          }
+        });
+      }
+    })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -396,6 +464,17 @@ export default function App() {
       engine.pause();
       setIsPlaying(false);
       setErrorMessage(null);
+
+      // Before sending audio to localhost, guide non-technical users cleanly if Chrome hasn't granted loopback access yet
+      if (engineType === 'server' && isLocalServerUrl(serverConfig.url)) {
+        const perm = await queryLoopbackPermissionState();
+        setLoopbackPerm(perm);
+        if (perm === 'prompt' || perm === 'denied') {
+          pendingLocalActionRef.current = 'retry-sep';
+          setShowLocalAccessGuide(true);
+          return;
+        }
+      }
 
       try {
         const ctx = engine.ensureContext();
@@ -629,6 +708,89 @@ export default function App() {
     setSavedSourceInfo(null);
     void clearSavedSourceBackup();
   }, []);
+
+  // Auto-detect when the user toggles Chrome's "Accesso alla rete locale" switch -> auto-close modal & resume!
+  useEffect(() => {
+    let cleanup = () => {};
+    void watchLoopbackPermission((nextState) => {
+      setLoopbackPerm(nextState);
+      if (nextState === 'granted') {
+        setShowLocalAccessGuide(false);
+        const pending = pendingLocalActionRef.current;
+        pendingLocalActionRef.current = null;
+        if (pending === 'launch') {
+          executeLaunchLocalServer();
+        } else if (pending === 'retry-sep') {
+          void handleCheckServer(serverConfig.url || DEFAULT_LOCAL_SERVER_URL, true);
+          void handleRetrySeparation();
+        } else {
+          void handleCheckServer(serverConfig.url || DEFAULT_LOCAL_SERVER_URL, false);
+        }
+      }
+    }).then((fn) => {
+      cleanup = fn;
+    });
+    return () => cleanup();
+  }, [
+    executeLaunchLocalServer,
+    handleCheckServer,
+    handleRetrySeparation,
+    serverConfig.url,
+  ]);
+
+  const handleModalRequestAndConnect = useCallback(async () => {
+    const targetUrl = serverConfig.url || DEFAULT_LOCAL_SERVER_URL;
+    setServerChecking(true);
+    try {
+      // Triggering /health directly inside the click gesture opens Chrome's native "Consenti / Blocca" prompt
+      const res = await checkRemoteServerHealth(targetUrl, 4000);
+      const perm = await queryLoopbackPermissionState();
+      setLoopbackPerm(perm);
+
+      if (perm === 'denied') {
+        // Still blocked in Chrome settings: keep the visual 2-click guide open
+        setServerHealth(res);
+        return;
+      }
+
+      setShowLocalAccessGuide(false);
+      const pending = pendingLocalActionRef.current;
+      pendingLocalActionRef.current = null;
+
+      if (res.ok) {
+        setServerHealth(res);
+        if (pending === 'retry-sep') {
+          void handleRetrySeparation();
+        }
+      } else if (pending === 'launch') {
+        executeLaunchLocalServer();
+      } else {
+        setServerHealth(res);
+      }
+    } finally {
+      setServerChecking(false);
+    }
+  }, [
+    executeLaunchLocalServer,
+    handleRetrySeparation,
+    serverConfig.url,
+  ]);
+
+  const handleModalSwitchToBrowserEngine = useCallback(() => {
+    setShowLocalAccessGuide(false);
+    const pending = pendingLocalActionRef.current;
+    pendingLocalActionRef.current = null;
+    setSeparationEngine('cascade-fast');
+    setErrorMessage(null);
+    if (pending === 'retry-sep' && cachedSourceRef.current) {
+      void runSeparation(
+        cachedSourceRef.current,
+        separationMode,
+        'cascade-fast',
+        stage1Profile
+      );
+    }
+  }, [runSeparation, separationMode, stage1Profile]);
 
   // Decode & separate any uploaded file or downloaded audio ArrayBuffer
   const processArrayBuffer = useCallback(
@@ -1464,6 +1626,18 @@ export default function App() {
           <span>100% lato client · Compatibile con GitHub Pages</span>
         </div>
       </footer>
+
+      <LocalAccessGuideModal
+        isOpen={showLocalAccessGuide}
+        permissionState={loopbackPerm}
+        checking={serverChecking}
+        onRequestPermissionAndConnect={() => void handleModalRequestAndConnect()}
+        onSwitchToBrowserEngine={handleModalSwitchToBrowserEngine}
+        onClose={() => {
+          setShowLocalAccessGuide(false);
+          pendingLocalActionRef.current = null;
+        }}
+      />
     </div>
   );
 }

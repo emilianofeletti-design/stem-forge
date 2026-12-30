@@ -36,6 +36,73 @@ export interface RemoteServerHealth {
   error?: string;
 }
 
+export type LoopbackPermissionState = 'granted' | 'prompt' | 'denied' | 'unknown';
+
+export const LOOPBACK_DENIED_MESSAGE =
+  'Chrome/Edge sta bloccando l’accesso a localhost:8000 (Accesso alla rete locale negato). Clicca l’icona impostazioni a sinistra dell’indirizzo del sito nella barra in alto → attiva "Accesso alla rete locale" (o "App sul dispositivo") su Consenti → ricarica la pagina.';
+
+export async function queryLoopbackPermissionState(): Promise<LoopbackPermissionState> {
+  if (typeof navigator === 'undefined' || !navigator.permissions?.query) {
+    return 'unknown';
+  }
+  for (const name of ['loopback-network', 'local-network-access'] as const) {
+    try {
+      const status = await navigator.permissions.query({
+        name: name as PermissionName,
+      });
+      if (
+        status.state === 'granted' ||
+        status.state === 'prompt' ||
+        status.state === 'denied'
+      ) {
+        return status.state;
+      }
+    } catch {
+      // Browser does not recognize this permission name -> try next
+    }
+  }
+  return 'unknown';
+}
+
+export async function watchLoopbackPermission(
+  onChange: (state: LoopbackPermissionState) => void
+): Promise<() => void> {
+  if (typeof navigator === 'undefined' || !navigator.permissions?.query) {
+    return () => {};
+  }
+  for (const name of ['loopback-network', 'local-network-access'] as const) {
+    try {
+      const status = await navigator.permissions.query({
+        name: name as PermissionName,
+      });
+      const handler = () => {
+        if (
+          status.state === 'granted' ||
+          status.state === 'prompt' ||
+          status.state === 'denied'
+        ) {
+          onChange(status.state);
+        }
+      };
+      status.addEventListener('change', handler);
+      return () => status.removeEventListener('change', handler);
+    } catch {
+      // Try next permission name
+    }
+  }
+  return () => {};
+}
+
+function withLoopbackFetchInit(url: string, init: RequestInit): RequestInit {
+  if (isLocalServerUrl(url)) {
+    return {
+      ...init,
+      targetAddressSpace: 'loopback',
+    } as RequestInit;
+  }
+  return init;
+}
+
 export function isLocalServerUrl(rawUrl: string): boolean {
   const normalized = normalizeServerUrl(rawUrl);
   if (!normalized) return false;
@@ -138,10 +205,13 @@ export async function checkRemoteServerHealth(
   const t0 = performance.now();
 
   try {
-    const res = await fetch(`${base}/health`, {
-      method: 'GET',
-      signal: controller.signal,
-    });
+    const res = await fetch(
+      `${base}/health`,
+      withLoopbackFetchInit(base, {
+        method: 'GET',
+        signal: controller.signal,
+      })
+    );
     const latencyMs = Math.round(performance.now() - t0);
     if (!res.ok) {
       return {
@@ -198,6 +268,9 @@ export async function checkRemoteServerHealth(
   } catch (err) {
     const latencyMs = Math.round(performance.now() - t0);
     const isTimeout = err instanceof DOMException && err.name === 'AbortError';
+    const perm = !isTimeout && isLocalServerUrl(base)
+      ? await queryLoopbackPermissionState()
+      : 'unknown';
     return {
       ok: false,
       device: 'unknown',
@@ -207,7 +280,9 @@ export async function checkRemoteServerHealth(
       latencyMs,
       error: isTimeout
         ? 'Timeout connessione: il server GPU potrebbe essere in avvio a freddo, riprova tra qualche secondo.'
-        : 'Server non raggiungibile. Se usi il PC locale clicca "Avvia Server Locale" oppure verifica URL e CORS.',
+        : perm === 'denied'
+          ? LOOPBACK_DENIED_MESSAGE
+          : 'Server non raggiungibile. Se usi il PC locale clicca "Avvia Server Locale" oppure verifica che Chrome consenta "Accesso alla rete locale".',
     };
   } finally {
     window.clearTimeout(timer);
@@ -220,10 +295,13 @@ export async function sendServerHeartbeat(rawUrl: string): Promise<boolean> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 4000);
   try {
-    const res = await fetch(`${base}/heartbeat`, {
-      method: 'POST',
-      signal: controller.signal,
-    });
+    const res = await fetch(
+      `${base}/heartbeat`,
+      withLoopbackFetchInit(base, {
+        method: 'POST',
+        signal: controller.signal,
+      })
+    );
     return res.ok;
   } catch {
     return false;
@@ -484,13 +562,23 @@ function postFormWithUploadProgress<T>(
 
     xhr.onerror = () => {
       cleanup();
-      debugLog('error', `Errore rete XHR verso ${endpointUrl}`, {
-        readyState: xhr.readyState,
-        status: xhr.status,
-      });
-      reject(
-        new Error('Connessione al server AI interrotta. Verifica che il server sia attivo.')
-      );
+      void (async () => {
+        const perm = isLocalServerUrl(endpointUrl)
+          ? await queryLoopbackPermissionState()
+          : 'unknown';
+        debugLog('error', `Errore rete XHR verso ${endpointUrl}`, {
+          readyState: xhr.readyState,
+          status: xhr.status,
+          loopbackPermission: perm,
+        });
+        reject(
+          new Error(
+            perm === 'denied'
+              ? LOOPBACK_DENIED_MESSAGE
+              : 'Connessione al server AI interrotta. Verifica che il server sia attivo e che Chrome consenta "Accesso alla rete locale".'
+          )
+        );
+      })();
     };
 
     xhr.ontimeout = () => {
@@ -845,6 +933,20 @@ export async function separateViaRemoteServer(
           });
         })
       );
+
+      // Immediately free temporary WAV files on the user's server disk now that stems are in RAM
+      if (response.jobId) {
+        const delHeaders: Record<string, string> = {};
+        if (apiKey.trim()) {
+          delHeaders.Authorization = `Bearer ${apiKey.trim()}`;
+        }
+        void fetch(`${base}/api/jobs/${response.jobId}`, {
+          method: 'DELETE',
+          headers: delHeaders,
+        }).catch(() => {
+          // Ignore on older servers; TTL/shutdown cleanup will handle it
+        });
+      }
 
       const refBuf =
         decodedMap.vocals ||
