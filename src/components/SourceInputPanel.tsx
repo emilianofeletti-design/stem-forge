@@ -10,6 +10,7 @@ import {
   Mic,
   Power,
   Radio,
+  RotateCcw,
   Server,
   Settings2,
   Sparkles,
@@ -46,10 +47,12 @@ import {
   type LocalInstallerOs,
 } from '../audio/localLauncher';
 import {
+  fetchYouTubeAudioViaLocalServer,
   isLocalServerUrl,
   type RemotePipeline,
   type RemoteServerHealth,
 } from '../audio/remoteBackend';
+import type { SavedSourceMeta } from '../audio/sourceBackup';
 
 interface SourceInputPanelProps {
   separationMode: SeparationMode;
@@ -71,6 +74,11 @@ interface SourceInputPanelProps {
   onLaunchLocalServer: () => void;
   onShutdownLocalServer: () => void;
   separationProgress: SeparationProgress | null;
+  savedSourceInfo: SavedSourceMeta | null;
+  hasActiveTrack: boolean;
+  onRetrySeparation: () => void;
+  onDownloadSavedSource: () => void;
+  onDiscardSavedSource: () => void;
   errorMessage: string | null;
   onDismissError: () => void;
   onCancelSeparation: () => void;
@@ -136,6 +144,11 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
   onLaunchLocalServer,
   onShutdownLocalServer,
   separationProgress,
+  savedSourceInfo,
+  hasActiveTrack,
+  onRetrySeparation,
+  onDownloadSavedSource,
+  onDiscardSavedSource,
   errorMessage,
   onDismissError,
   onCancelSeparation,
@@ -363,6 +376,32 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
           thumbnailUrl: meta.thumbnailUrl,
         });
         return;
+      }
+
+      // 1b. If the user's local Server AI is online (has yt-dlp built in!), download original stereo audio in ~3s!
+      if (serverHealth?.ok && serverUrl.trim()) {
+        try {
+          setYtStatusText('Download diretto audio da YouTube tramite il tuo Server AI locale...');
+          const meta = await metaPromise;
+          setYtMeta(meta);
+          const audioData = await fetchYouTubeAudioViaLocalServer(
+            serverUrl,
+            serverApiKey,
+            meta.url
+          );
+          setYtStatusText(null);
+          onProcessArrayBuffer(audioData, {
+            title: meta.title,
+            artist: `${meta.author} · YouTube`,
+            sourceType: 'youtube',
+            sourceUrl: meta.url,
+            thumbnailUrl: meta.thumbnailUrl,
+          });
+          return;
+        } catch {
+          // Older local server without /api/youtube-audio or yt-dlp blocked -> fall through cleanly
+          setYtStatusText('Estrazione audio da YouTube...');
+        }
       }
 
       // 2. Try direct extraction via /api/youtube-audio
@@ -1144,7 +1183,22 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                         : 'text-[#94A3B8] hover:text-white'
                     }`}
                   >
-                    Cascata Veloce (HTDemucs)
+                    Cascata Veloce (2-Pass)
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={serverPipeline === 'htdemucs'}
+                    disabled={isBusy}
+                    onClick={() => onChangeServerPipeline('htdemucs')}
+                    title="Singolo passaggio HTDemucs 6-stem: circa 2x piu veloce sui PC senza GPU NVIDIA"
+                    className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      serverPipeline === 'htdemucs'
+                        ? 'bg-[#0EA5E9]/25 text-[#BAE6FD] ring-1 ring-[#0EA5E9]/45'
+                        : 'text-[#94A3B8] hover:text-white'
+                    }`}
+                  >
+                    1-Pass CPU (2×)
                   </button>
                 </div>
               </div>
@@ -1548,6 +1602,54 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                 })`,
               }}
             />
+          </div>
+        </div>
+      )}
+
+      {/* Saved Source Audio Recovery Bar (never lose a long YouTube/mic recording!) */}
+      {savedSourceInfo && !isBusy && (!hasActiveTrack || Boolean(combinedError)) && (
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#10B981]/35 bg-[#10B981]/10 px-4 py-3 text-xs">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <FileAudio className="h-4 w-4 shrink-0 text-[#34D399]" />
+            <div className="min-w-0">
+              <div className="truncate font-medium text-[#ECFDF5]">
+                Audio salvato pronto: {savedSourceInfo.title}
+              </div>
+              <div className="text-[11px] text-[#A7F3D0]/85">
+                Durata{' '}
+                {String(Math.floor(savedSourceInfo.duration / 60)).padStart(2, '0')}:
+                {String(Math.floor(savedSourceInfo.duration % 60)).padStart(2, '0')} ·
+                Conservato nel browser: puoi riprovare la separazione o scaricare il WAV senza rifare il play.
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onRetrySeparation}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#10B981] px-3 text-xs font-semibold text-[#062016] transition-colors hover:bg-[#34D399] whitespace-nowrap shrink-0"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Riprova separazione
+            </button>
+            <button
+              type="button"
+              onClick={onDownloadSavedSource}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#10B981]/40 bg-[#0D0F12]/60 px-3 text-xs font-medium text-[#D1FAE5] transition-colors hover:bg-[#0D0F12] whitespace-nowrap shrink-0"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Salva WAV sul PC
+            </button>
+            <button
+              type="button"
+              onClick={onDiscardSavedSource}
+              aria-label="Rimuovi audio temporaneo salvato"
+              title="Rimuovi backup temporaneo"
+              className="text-[#A7F3D0]/70 hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
           </div>
         </div>
       )}

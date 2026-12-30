@@ -38,7 +38,19 @@ import {
   type RemoteServerHealth,
 } from './audio/remoteBackend';
 import { extractPeaks, separateAudioBuffer } from './audio/stemSeparator';
-import { renderAndDownloadWav } from './audio/wavExporter';
+import {
+  clearSavedSourceBackup,
+  getSavedSourceBackupMeta,
+  getSavedSourceBackupWavBlob,
+  loadSavedSourceBackup,
+  saveSourceBackup,
+  type SavedSourceMeta,
+} from './audio/sourceBackup';
+import {
+  encodeAudioBufferToWav,
+  renderAndDownloadWav,
+  triggerBlobDownload,
+} from './audio/wavExporter';
 import { SourceInputPanel } from './components/SourceInputPanel';
 import { TransportBar, formatTimecode } from './components/TransportBar';
 import { WaveformCanvas } from './components/WaveformCanvas';
@@ -110,9 +122,21 @@ export default function App() {
 
   const [separationProgress, setSeparationProgress] =
     useState<SeparationProgress | null>(null);
+  const separationBusyRef = useRef(false);
+  separationBusyRef.current = Boolean(separationProgress);
+  const [savedSourceInfo, setSavedSourceInfo] = useState<SavedSourceMeta | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [includeFxInExport, setIncludeFxInExport] = useState(true);
   const [exportingTarget, setExportingTarget] = useState<'mix' | 'click' | StemId | null>(null);
+
+  // Restore metadata of the last captured/uploaded audio saved in OPFS (survives reloads/timeouts)
+  useEffect(() => {
+    void getSavedSourceBackupMeta().then((meta) => {
+      if (meta) {
+        setSavedSourceInfo((prev) => prev ?? meta);
+      }
+    });
+  }, []);
 
   // Sync audio graph whenever controls, master FX, or click settings change
   useEffect(() => {
@@ -264,7 +288,8 @@ export default function App() {
 
     const hbTimer = window.setInterval(() => {
       void sendServerHeartbeat(targetUrl).then((alive) => {
-        if (!alive) {
+        // Do not flip server offline mid-separation on CPU-bound older servers
+        if (!alive && !separationBusyRef.current) {
           setServerHealth(null);
         }
       });
@@ -430,7 +455,7 @@ export default function App() {
               : 'Errore durante la separazione delle tracce.';
           setErrorMessage(
             engineType === 'server'
-              ? `${msg} Verifica che il server GPU sia attivo oppure passa a un motore locale ("Cascata Veloce" / "DSP").`
+              ? `${msg} Il tuo audio registrato/caricato è ancora al sicuro qui sotto: puoi cliccare "Riprova separazione" (anche in modalità "1-Pass CPU") o salvarlo in WAV senza rifare il play.`
               : engineType !== 'fast'
                 ? `${msg} Puoi riprovare, passare all'altro modello AI, usare "Server AI (GPU)" oppure scegliere "DSP" per una separazione immediata offline.`
                 : msg
@@ -520,10 +545,79 @@ export default function App() {
         thumbnailUrl: meta.thumbnailUrl,
       };
       cachedSourceRef.current = cached;
+      setSavedSourceInfo({
+        ...meta,
+        duration: decoded.duration,
+        savedAt: Date.now(),
+      });
+      // Persist raw stereo WAV in browser OPFS so long captures are never lost on timeout/reload
+      void saveSourceBackup(decoded, meta);
       await runSeparation(cached, separationMode, separationEngine);
     },
     [runSeparation, separationMode, separationEngine]
   );
+
+  const handleRetrySeparation = useCallback(async () => {
+    setErrorMessage(null);
+    if (cachedSourceRef.current) {
+      await runSeparation(
+        cachedSourceRef.current,
+        separationMode,
+        separationEngine,
+        stage1Profile
+      );
+      return;
+    }
+    setSeparationProgress({
+      stage: 'decoding',
+      label: 'Ripristino audio salvato in memoria locale...',
+      percent: 5,
+    });
+    try {
+      const ctx = engine.ensureContext();
+      const restored = await loadSavedSourceBackup(ctx);
+      if (!restored) {
+        setSeparationProgress(null);
+        setSavedSourceInfo(null);
+        setErrorMessage('Backup audio non trovato. Carica o registra nuovamente il brano.');
+        return;
+      }
+      const cached: CachedAudioSource = {
+        buffer: restored.buffer,
+        title: restored.meta.title,
+        artist: restored.meta.artist,
+        sourceType: restored.meta.sourceType,
+        sourceUrl: restored.meta.sourceUrl,
+        thumbnailUrl: restored.meta.thumbnailUrl,
+      };
+      cachedSourceRef.current = cached;
+      await runSeparation(cached, separationMode, separationEngine, stage1Profile);
+    } catch {
+      setSeparationProgress(null);
+      setErrorMessage('Impossibile ripristinare il backup audio salvato.');
+    }
+  }, [engine, runSeparation, separationMode, separationEngine, stage1Profile]);
+
+  const handleDownloadSavedSourceWav = useCallback(async () => {
+    if (cachedSourceRef.current) {
+      const blob = encodeAudioBufferToWav(cachedSourceRef.current.buffer);
+      const safeName =
+        cachedSourceRef.current.title.replace(/[^\w\s-]/g, '').trim() || 'audio-registrato';
+      triggerBlobDownload(blob, `${safeName}.wav`);
+      return;
+    }
+    const backup = await getSavedSourceBackupWavBlob();
+    if (backup) {
+      const safeName = backup.title.replace(/[^\w\s-]/g, '').trim() || 'audio-registrato';
+      triggerBlobDownload(backup.blob, `${safeName}.wav`);
+    }
+  }, []);
+
+  const handleDiscardSavedSource = useCallback(() => {
+    cachedSourceRef.current = null;
+    setSavedSourceInfo(null);
+    void clearSavedSourceBackup();
+  }, []);
 
   // Decode & separate any uploaded file or downloaded audio ArrayBuffer
   const processArrayBuffer = useCallback(
@@ -928,6 +1022,11 @@ export default function App() {
           onLaunchLocalServer={handleLaunchLocalServer}
           onShutdownLocalServer={() => void handleShutdownLocalServer()}
           separationProgress={separationProgress}
+          savedSourceInfo={savedSourceInfo}
+          hasActiveTrack={Boolean(track)}
+          onRetrySeparation={() => void handleRetrySeparation()}
+          onDownloadSavedSource={() => void handleDownloadSavedSourceWav()}
+          onDiscardSavedSource={handleDiscardSavedSource}
           errorMessage={errorMessage}
           onDismissError={() => setErrorMessage(null)}
           onCancelSeparation={() => {

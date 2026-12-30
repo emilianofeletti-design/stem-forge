@@ -287,14 +287,7 @@ function sumAudioBuffers(
   return out;
 }
 
-function postSeparateWithUploadProgress(
-  endpointUrl: string,
-  formData: FormData,
-  apiKey: string,
-  signal: AbortSignal | undefined,
-  onUploadProgress: (fraction: number) => void,
-  onProcessingStart: () => void
-): Promise<{
+interface RemoteSeparatePayload {
   jobId: string;
   sampleRate: number;
   duration: number;
@@ -303,15 +296,102 @@ function postSeparateWithUploadProgress(
   gpuName: string | null;
   pipeline: string;
   stems: Record<string, string>;
-}> {
+}
+
+interface RemoteJobStatusPayload {
+  jobId: string;
+  status: 'queued' | 'running' | 'done' | 'error';
+  stage?: string;
+  stageLabel?: string;
+  percent?: number;
+  elapsedSec?: number;
+  device?: string;
+  gpuName?: string | null;
+  result?: RemoteSeparatePayload | null;
+  error?: string | null;
+}
+
+class HttpStatusError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function formatElapsed(totalSeconds: number): string {
+  const s = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(s / 60);
+  const secs = s % 60;
+  return mins > 0 ? `${mins}m ${String(secs).padStart(2, '0')}s` : `${secs}s`;
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Separazione annullata', 'AbortError'));
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      cleanup();
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      cleanup();
+      reject(new DOMException('Separazione annullata', 'AbortError'));
+    };
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export async function fetchYouTubeAudioViaLocalServer(
+  rawServerUrl: string,
+  apiKey: string,
+  youtubeUrl: string,
+  signal?: AbortSignal
+): Promise<ArrayBuffer> {
+  const base = normalizeServerUrl(rawServerUrl);
+  if (!isValidServerUrl(base)) {
+    throw new Error('URL server locale non valido.');
+  }
+  const form = new FormData();
+  form.append('url', youtubeUrl);
+  const headers: Record<string, string> = {};
+  if (apiKey.trim()) {
+    headers.Authorization = `Bearer ${apiKey.trim()}`;
+  }
+  const res = await fetch(`${base}/api/youtube-audio`, {
+    method: 'POST',
+    headers,
+    body: form,
+    signal,
+  });
+  if (!res.ok) {
+    throw new HttpStatusError(`Server yt-dlp HTTP ${res.status}`, res.status);
+  }
+  return await res.arrayBuffer();
+}
+
+function postFormWithUploadProgress<T>(
+  endpointUrl: string,
+  formData: FormData,
+  apiKey: string,
+  signal: AbortSignal | undefined,
+  onUploadProgress: (fraction: number) => void,
+  onUploadComplete: () => void
+): Promise<T> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', endpointUrl, true);
     if (apiKey.trim()) {
       xhr.setRequestHeader('Authorization', `Bearer ${apiKey.trim()}`);
     }
-    // Allow generous timeout for long tracks / cold GPU start
-    xhr.timeout = 10 * 60 * 1000;
+    // No artificial 10-minute cutoff: CPU-only PCs need 10-25+ min for 8-minute tracks!
+    xhr.timeout = 0;
 
     const onAbort = () => xhr.abort();
     if (signal) {
@@ -331,20 +411,20 @@ function postSeparateWithUploadProgress(
         const frac = Math.min(1, ev.loaded / ev.total);
         onUploadProgress(frac);
         if (frac >= 0.999) {
-          onProcessingStart();
+          onUploadComplete();
         }
       }
     };
 
     xhr.upload.onload = () => {
-      onProcessingStart();
+      onUploadComplete();
     };
 
     xhr.onload = () => {
       cleanup();
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
-          resolve(JSON.parse(xhr.responseText));
+          resolve(JSON.parse(xhr.responseText) as T);
         } catch {
           reject(new Error('Risposta JSON non valida dal server AI.'));
         }
@@ -360,13 +440,13 @@ function postSeparateWithUploadProgress(
       if (xhr.status === 401) {
         detail = 'API key del server AI mancante o non valida.';
       }
-      reject(new Error(detail));
+      reject(new HttpStatusError(detail, xhr.status));
     };
 
     xhr.onerror = () => {
       cleanup();
       reject(
-        new Error('Connessione al server AI interrotta. Verifica URL, rete e CORS.')
+        new Error('Connessione al server AI interrotta. Verifica che il server sia attivo.')
       );
     };
 
@@ -382,6 +462,114 @@ function postSeparateWithUploadProgress(
 
     xhr.send(formData);
   });
+}
+
+async function pollAsyncJobUntilDone(
+  base: string,
+  jobId: string,
+  apiKey: string,
+  signal: AbortSignal | undefined,
+  onProgress: SeparateOptions['onProgress']
+): Promise<RemoteSeparatePayload> {
+  const headers: Record<string, string> = {};
+  if (apiKey.trim()) {
+    headers.Authorization = `Bearer ${apiKey.trim()}`;
+  }
+
+  let consecutiveErrors = 0;
+  let lastPct = 20;
+  const startedAt = Date.now();
+
+  while (true) {
+    await sleepWithAbort(2000, signal);
+
+    try {
+      const controller = new AbortController();
+      const onOuterAbort = () => controller.abort();
+      signal?.addEventListener('abort', onOuterAbort, { once: true });
+      const fetchTimer = window.setTimeout(() => controller.abort(), 12000);
+
+      let res: Response;
+      try {
+        res = await fetch(`${base}/api/jobs/${jobId}`, {
+          method: 'GET',
+          headers,
+          signal: controller.signal,
+        });
+      } finally {
+        window.clearTimeout(fetchTimer);
+        signal?.removeEventListener('abort', onOuterAbort);
+      }
+
+      if (signal?.aborted) {
+        throw new DOMException('Separazione annullata', 'AbortError');
+      }
+
+      if (res.status === 404) {
+        throw new Error(
+          'Il job sul server è scaduto o il server è stato riavviato durante la separazione.'
+        );
+      }
+      if (!res.ok) {
+        throw new Error(`Errore stato job HTTP ${res.status}`);
+      }
+
+      const data = (await res.json()) as RemoteJobStatusPayload;
+      consecutiveErrors = 0;
+
+      if (data.status === 'done' && data.result) {
+        return data.result;
+      }
+      if (data.status === 'error') {
+        throw new Error(data.error || 'Errore durante la separazione sul server.');
+      }
+
+      const elapsed =
+        typeof data.elapsedSec === 'number'
+          ? data.elapsedSec
+          : (Date.now() - startedAt) / 1000;
+      const serverPct = typeof data.percent === 'number' ? data.percent : lastPct;
+      // Gently advance visual bar within current stage without ever hitting 100 early
+      lastPct = Math.min(
+        74,
+        Math.max(serverPct, Math.min(serverPct + 14, lastPct + 0.35))
+      );
+      const isCpu = data.device === 'cpu';
+      const stageText =
+        data.stageLabel || 'Elaborazione stem sul server AI...';
+
+      onProgress?.({
+        stage: 'separating',
+        label: `${stageText} (${formatElapsed(elapsed)}${isCpu ? ' · CPU' : ''})`,
+        percent: Math.round(lastPct),
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError' && signal?.aborted) {
+        throw err;
+      }
+      // Fatal server-side errors should surface immediately
+      if (
+        err instanceof Error &&
+        (err.message.includes('scaduto') ||
+          err.message.includes('Errore durante la separazione') ||
+          err.message.includes('Errore separazione server'))
+      ) {
+        throw err;
+      }
+      consecutiveErrors += 1;
+      if (consecutiveErrors >= 20) {
+        throw new Error(
+          'Il server AI non risponde più da oltre 40 secondi. Verifica che sia ancora acceso.'
+        );
+      }
+      const elapsed = (Date.now() - startedAt) / 1000;
+      onProgress?.({
+        stage: 'separating',
+        label: `Server occupato al 100% — in attesa di risposta (${formatElapsed(elapsed)})...`,
+        percent: Math.round(lastPct),
+      });
+    }
+  }
 }
 
 export interface RemoteSeparateOptions extends SeparateOptions {
@@ -431,14 +619,16 @@ export async function separateViaRemoteServer(
     });
 
     const wavBlob = encodeAudioBufferToWav(sourceBuffer);
-    const formData = new FormData();
-    formData.append('file', wavBlob, 'audio.wav');
-    // Always request 6 stems once so switching 4 / 6 / 8 / 10 stems later is instant!
-    formData.append('mode', '6-stems');
-    formData.append('pipeline', pipeline);
+    const makeFormData = () => {
+      const fd = new FormData();
+      fd.append('file', wavBlob, 'audio.wav');
+      // Always request 6 stems once so switching 4 / 6 / 8 / 10 stems later is instant!
+      fd.append('mode', '6-stems');
+      fd.append('pipeline', pipeline);
+      return fd;
+    };
 
     let processingTimer: number | null = null;
-    let fakePct = 28;
     const stopProcessingTicker = () => {
       if (processingTimer !== null) {
         window.clearInterval(processingTimer);
@@ -447,39 +637,86 @@ export async function separateViaRemoteServer(
     };
 
     try {
-      const response = await postSeparateWithUploadProgress(
-        `${base}/api/separate`,
-        formData,
-        apiKey,
-        signal,
-        (frac) => {
-          onProgress?.({
-            stage: 'downloading',
-            label: `Invio audio al Server AI (${Math.round(frac * 100)}%)...`,
-            percent: Math.round(8 + frac * 18),
-          });
-        },
-        () => {
-          if (processingTimer !== null) return;
-          const pipelineLabel =
-            pipeline === 'cascade-fast'
-              ? 'Cascata GPU veloce (RoFormer → HTDemucs)'
-              : 'Cascata GPU Max (BS-RoFormer ep_317 → BS-RoFormer-SW)';
-          onProgress?.({
-            stage: 'separating',
-            label: `Separazione sul server (${pipelineLabel})...`,
-            percent: 28,
-          });
-          processingTimer = window.setInterval(() => {
-            fakePct = Math.min(72, fakePct + 2);
+      let response: RemoteSeparatePayload;
+
+      // 1. Prefer non-blocking async job queue (POST /api/jobs -> poll GET /api/jobs/{id})
+      //    so long CPU separations (8+ min tracks) never hit HTTP timeouts and show real progress.
+      try {
+        const queued = await postFormWithUploadProgress<{ jobId: string }>(
+          `${base}/api/jobs`,
+          makeFormData(),
+          apiKey,
+          signal,
+          (frac) => {
+            onProgress?.({
+              stage: 'downloading',
+              label: `Invio audio al Server AI (${Math.round(frac * 100)}%)...`,
+              percent: Math.round(8 + frac * 10),
+            });
+          },
+          () => {
             onProgress?.({
               stage: 'separating',
-              label: `Modelli caldi in memoria sul server: elaborazione 6 stem...`,
-              percent: fakePct,
+              label: 'Audio ricevuto dal server: avvio separazione...',
+              percent: 19,
             });
-          }, 900);
+          }
+        );
+
+        response = await pollAsyncJobUntilDone(
+          base,
+          queued.jobId,
+          apiKey,
+          signal,
+          onProgress
+        );
+      } catch (asyncErr) {
+        // Backward compatibility: if the user's local server is still on older app.py (no /api/jobs),
+        // seamlessly fall back to /api/separate with ZERO client timeout (xhr.timeout = 0).
+        if (!(asyncErr instanceof HttpStatusError && asyncErr.status === 404)) {
+          throw asyncErr;
         }
-      );
+
+        const startedAt = Date.now();
+        let fakePct = 24;
+        const pipelineLabel =
+          pipeline === 'htdemucs'
+            ? 'HTDemucs 1-Pass CPU'
+            : pipeline === 'cascade-fast'
+              ? 'Cascata Veloce (UVR → HTDemucs)'
+              : 'Cascata Max (BS-RoFormer ×2)';
+
+        response = await postFormWithUploadProgress<RemoteSeparatePayload>(
+          `${base}/api/separate`,
+          makeFormData(),
+          apiKey,
+          signal,
+          (frac) => {
+            onProgress?.({
+              stage: 'downloading',
+              label: `Invio audio al Server AI (${Math.round(frac * 100)}%)...`,
+              percent: Math.round(8 + frac * 16),
+            });
+          },
+          () => {
+            if (processingTimer !== null) return;
+            onProgress?.({
+              stage: 'separating',
+              label: `Separazione sul server (${pipelineLabel}) — nessun timeout attivo...`,
+              percent: 24,
+            });
+            processingTimer = window.setInterval(() => {
+              const elapsedSec = (Date.now() - startedAt) / 1000;
+              fakePct = Math.min(72, fakePct + 0.5);
+              onProgress?.({
+                stage: 'separating',
+                label: `Separazione su server in corso (${pipelineLabel} · ${formatElapsed(elapsedSec)})...`,
+                percent: Math.round(fakePct),
+              });
+            }, 1500);
+          }
+        );
+      }
 
       stopProcessingTicker();
 

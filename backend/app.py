@@ -14,6 +14,7 @@ Default two-stage MVSEP/UVR5 cascade:
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import shutil
@@ -24,7 +25,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 from urllib.parse import urlparse
 
 import numpy as np
@@ -36,7 +37,7 @@ from fastapi.responses import FileResponse
 
 MODEL_DIR = Path(os.getenv("MODEL_DIR", "./models")).resolve()
 JOBS_DIR = Path(os.getenv("JOBS_DIR", "/tmp/stemforge_jobs")).resolve()
-JOB_TTL_SEC = int(os.getenv("JOB_TTL_SEC", "1800"))
+JOB_TTL_SEC = int(os.getenv("JOB_TTL_SEC", "7200"))
 PRELOAD_MODELS = os.getenv("PRELOAD_MODELS", "1") == "1"
 PRELOAD_FAST_ONLY = os.getenv("PRELOAD_FAST_ONLY", "0") == "1"
 IDLE_SHUTDOWN_SEC = int(os.getenv("IDLE_SHUTDOWN_SEC", "0"))
@@ -80,10 +81,31 @@ def _detect_device() -> Dict[str, object]:
     return {"device": "cpu", "cuda": False, "gpuName": None}
 
 
+_jobs_lock = threading.Lock()
+_jobs_state: Dict[str, Dict[str, object]] = {}
+
+
 def _cleanup_old_jobs() -> None:
     cutoff = time.time() - JOB_TTL_SEC
+    with _jobs_lock:
+        active_ids = {
+            jid
+            for jid, info in _jobs_state.items()
+            if info.get("status") in ("queued", "running")
+        }
+        stale_ids = [
+            jid
+            for jid, info in _jobs_state.items()
+            if info.get("status") not in ("queued", "running")
+            and float(info.get("updatedAt", 0.0)) < cutoff
+        ]
+        for jid in stale_ids:
+            _jobs_state.pop(jid, None)
+
     for entry in JOBS_DIR.iterdir():
         try:
+            if entry.name == "_preload" or entry.name in active_ids:
+                continue
             if entry.is_dir() and entry.stat().st_mtime < cutoff:
                 shutil.rmtree(entry, ignore_errors=True)
         except Exception:
@@ -304,15 +326,21 @@ def _reabsorb_residual(
     sf.write(str(target_path), tgt, sr, subtype="PCM_16")
 
 
+ProgressFn = Callable[[str, str, int], None]
+
+
 def _process_job(
     input_wav: Path,
     job_id: str,
     pipeline: str,
     mode: str,
+    on_progress: Optional[ProgressFn] = None,
+    already_counted: bool = False,
 ) -> Dict[str, object]:
-    manager.begin_job()
+    if not already_counted:
+        manager.begin_job()
     try:
-        return _process_job_inner(input_wav, job_id, pipeline, mode)
+        return _process_job_inner(input_wav, job_id, pipeline, mode, on_progress)
     finally:
         manager.end_job()
 
@@ -322,7 +350,13 @@ def _process_job_inner(
     job_id: str,
     pipeline: str,
     mode: str,
+    on_progress: Optional[ProgressFn] = None,
 ) -> Dict[str, object]:
+    def report(stage: str, label: str, percent: int) -> None:
+        manager.touch()
+        if on_progress is not None:
+            on_progress(stage, label, percent)
+
     t0 = time.perf_counter()
     job_dir = JOBS_DIR / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -338,6 +372,11 @@ def _process_job_inner(
     final_paths: Dict[str, Path] = {}
 
     if is_cascade:
+        report(
+            "stage1_separating",
+            f"Stadio 1/2: estrazione Voce e Strumentale ({STAGE1_MODEL})...",
+            22,
+        )
         # Stage 1: Clean dedicated vocal / instrumental split
         s1_files = manager.run_separate(STAGE1_MODEL, input_wav, stage1_dir)
         s1_map: Dict[str, Path] = {}
@@ -353,6 +392,11 @@ def _process_job_inner(
                 status_code=500, detail="Stadio 1 non ha generato Voce e Strumentale."
             )
 
+        report(
+            "stage2_separating",
+            f"Stadio 2/2: separazione 6 strumenti ({stage2_model})...",
+            56,
+        )
         # Stage 2: Split ONLY the vocal-free instrumental!
         s2_files = manager.run_separate(stage2_model, inst_path, stage2_dir)
         s2_map: Dict[str, Path] = {}
@@ -361,6 +405,7 @@ def _process_job_inner(
             if key:
                 s2_map[key] = p
 
+        report("finalizing", "Ricomposizione stem e normalizzazione...", 84)
         # Keep Stage 1 pure vocals; reabsorb Stage 2 false-positive vocal harmonics into guitar/other
         shutil.copy2(vocals_path, final_dir / "vocals.wav")
         final_paths["vocals"] = final_dir / "vocals.wav"
@@ -377,8 +422,14 @@ def _process_job_inner(
             if "other" in final_paths:
                 _reabsorb_residual(final_paths["other"], s2_map["vocals"], 0.28)
     else:
+        report(
+            "stage2_separating",
+            f"Separazione 6 stem passaggio singolo ({stage2_model})...",
+            30,
+        )
         # Single-pass 6-stem separation
         s2_files = manager.run_separate(stage2_model, input_wav, stage2_dir)
+        report("finalizing", "Salvataggio stem audio...", 84)
         for p in s2_files:
             key = _classify_stem_name(p.name)
             if key in ALLOWED_STEMS:
@@ -471,6 +522,155 @@ def shutdown_local(request: Request) -> Dict[str, object]:
     return {"ok": True, "message": "Spegnimento del server locale in corso."}
 
 
+def _update_job_state(job_id: str, **updates: object) -> None:
+    with _jobs_lock:
+        entry = _jobs_state.get(job_id)
+        if entry is not None:
+            entry.update(updates)
+            entry["updatedAt"] = time.time()
+
+
+def _run_async_job_worker(
+    input_path: Path, job_id: str, job_dir: Path, pipeline: str, mode: str
+) -> None:
+    def on_progress(stage: str, label: str, percent: int) -> None:
+        _update_job_state(
+            job_id,
+            status="running",
+            stage=stage,
+            stageLabel=label,
+            percent=percent,
+        )
+
+    try:
+        _update_job_state(
+            job_id,
+            status="running",
+            stage="starting",
+            stageLabel="Preparazione modelli AI sul server...",
+            percent=18,
+        )
+        result = _process_job(
+            input_path,
+            job_id,
+            pipeline,
+            mode,
+            on_progress=on_progress,
+            already_counted=True,
+        )
+        input_path.unlink(missing_ok=True)
+        _update_job_state(
+            job_id,
+            status="done",
+            stage="done",
+            stageLabel="Separazione completata!",
+            percent=100,
+            result=result,
+            error=None,
+        )
+    except HTTPException as exc:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        _update_job_state(
+            job_id,
+            status="error",
+            stage="error",
+            stageLabel=str(exc.detail),
+            error=str(exc.detail),
+        )
+    except Exception as exc:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        _update_job_state(
+            job_id,
+            status="error",
+            stage="error",
+            stageLabel=f"Errore separazione server: {exc}",
+            error=f"Errore separazione server: {exc}",
+        )
+
+
+@app.post("/api/jobs", dependencies=[Depends(_verify_api_key)])
+async def create_separation_job(
+    file: UploadFile = File(...),
+    mode: str = Form(default="6-stems"),
+    pipeline: str = Form(default="cascade"),
+):
+    """Non-blocking async job submission: returns jobId immediately so long CPU jobs never hit HTTP timeouts."""
+    _cleanup_old_jobs()
+    if mode not in ("4-stems", "6-stems"):
+        mode = "6-stems"
+    if pipeline not in ("cascade", "cascade-fast", "roformer", "htdemucs"):
+        pipeline = "cascade"
+
+    job_id = uuid.uuid4().hex
+    job_dir = JOBS_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    safe_ext = Path(file.filename or "audio.wav").suffix.lower()
+    if safe_ext not in {".wav", ".mp3", ".flac", ".m4a", ".ogg", ".webm"}:
+        safe_ext = ".wav"
+    input_path = job_dir / f"input{safe_ext}"
+
+    try:
+        with input_path.open("wb") as out_f:
+            while chunk := await file.read(1024 * 1024):
+                out_f.write(chunk)
+    except Exception as exc:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=f"Errore salvataggio file audio: {exc}")
+
+    now = time.time()
+    with _jobs_lock:
+        _jobs_state[job_id] = {
+            "jobId": job_id,
+            "status": "queued",
+            "stage": "queued",
+            "stageLabel": "File ricevuto: avvio separazione sul server...",
+            "percent": 16,
+            "startedAt": now,
+            "updatedAt": now,
+            "device": manager.device_info["device"],
+            "gpuName": manager.device_info["gpuName"],
+            "pipeline": pipeline,
+            "result": None,
+            "error": None,
+        }
+
+    # Count job immediately so idle watchdog can never fire before thread starts
+    manager.begin_job()
+    threading.Thread(
+        target=_run_async_job_worker,
+        args=(input_path, job_id, job_dir, pipeline, mode),
+        daemon=True,
+    ).start()
+
+    return {
+        "jobId": job_id,
+        "status": "queued",
+        "device": manager.device_info["device"],
+        "gpuName": manager.device_info["gpuName"],
+    }
+
+
+@app.get("/api/jobs/{job_id}", dependencies=[Depends(_verify_api_key)])
+def get_separation_job(job_id: str) -> Dict[str, object]:
+    if not JOB_ID_RE.match(job_id):
+        raise HTTPException(status_code=400, detail="ID job non valido.")
+    manager.touch()
+    with _jobs_lock:
+        info = _jobs_state.get(job_id)
+        if info is None:
+            raise HTTPException(status_code=404, detail="Job non trovato o scaduto.")
+        snap = dict(info)
+
+    started_at = float(snap.get("startedAt", time.time()))
+    elapsed = (
+        float(snap["result"]["elapsedSec"])
+        if isinstance(snap.get("result"), dict) and "elapsedSec" in snap["result"]
+        else round(max(0.0, time.time() - started_at), 1)
+    )
+    snap["elapsedSec"] = elapsed
+    return snap
+
+
 @app.post("/api/separate", dependencies=[Depends(_verify_api_key)])
 async def separate_upload(
     file: UploadFile = File(...),
@@ -495,7 +695,8 @@ async def separate_upload(
         with input_path.open("wb") as out_f:
             while chunk := await file.read(1024 * 1024):
                 out_f.write(chunk)
-        result = _process_job(input_path, job_id, pipeline, mode)
+        # Run CPU/GPU work in a worker thread so /health and /heartbeat stay responsive!
+        result = await asyncio.to_thread(_process_job, input_path, job_id, pipeline, mode)
         input_path.unlink(missing_ok=True)
         return result
     except HTTPException:
@@ -506,8 +707,66 @@ async def separate_upload(
         raise HTTPException(status_code=500, detail=f"Errore separazione server: {exc}")
 
 
+@app.post("/api/youtube-audio", dependencies=[Depends(_verify_api_key)])
+def download_youtube_audio(url: str = Form(...)):
+    """Downloads original stereo audio via yt-dlp in seconds and returns it to the browser."""
+    _cleanup_old_jobs()
+    manager.touch()
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in ("http", "https") or parsed.netloc.lower() not in ALLOWED_YT_HOSTS:
+        raise HTTPException(status_code=400, detail="URL YouTube non valido.")
+
+    import subprocess
+
+    job_id = uuid.uuid4().hex
+    job_dir = JOBS_DIR / f"yt_{job_id}"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    out_tpl = str(job_dir / "audio.%(ext)s")
+
+    manager.begin_job()
+    try:
+        subprocess.run(
+            [
+                "yt-dlp",
+                "--no-playlist",
+                "-x",
+                "--audio-format",
+                "wav",
+                "--audio-quality",
+                "0",
+                "-o",
+                out_tpl,
+                url.strip(),
+            ],
+            check=True,
+            timeout=180,
+            capture_output=True,
+            text=True,
+        )
+        wav_path = job_dir / "audio.wav"
+        if not wav_path.exists():
+            # Fallback if ffmpeg wasn't installed and yt-dlp saved webm/m4a/opus
+            candidates = [p for p in job_dir.iterdir() if p.is_file()]
+            if not candidates:
+                raise HTTPException(status_code=500, detail="Download audio YouTube fallito.")
+            wav_path = candidates[0]
+        return FileResponse(
+            path=str(wav_path),
+            media_type="audio/wav" if wav_path.suffix.lower() == ".wav" else "application/octet-stream",
+            filename=wav_path.name,
+        )
+    except HTTPException:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
+    except Exception as exc:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=f"Errore download YouTube locale: {exc}")
+    finally:
+        manager.end_job()
+
+
 @app.post("/api/youtube", dependencies=[Depends(_verify_api_key)])
-def separate_youtube(
+async def separate_youtube(
     url: str = Form(...),
     mode: str = Form(default="6-stems"),
     pipeline: str = Form(default="cascade"),
@@ -526,7 +785,8 @@ def separate_youtube(
     out_tpl = str(job_dir / "yt.%(ext)s")
 
     try:
-        subprocess.run(
+        await asyncio.to_thread(
+            subprocess.run,
             [
                 "yt-dlp",
                 "--no-playlist",
@@ -547,7 +807,7 @@ def separate_youtube(
         input_wav = job_dir / "yt.wav"
         if not input_wav.exists():
             raise HTTPException(status_code=500, detail="Download audio YouTube fallito.")
-        result = _process_job(input_wav, job_id, pipeline, mode)
+        result = await asyncio.to_thread(_process_job, input_wav, job_id, pipeline, mode)
         input_wav.unlink(missing_ok=True)
         return result
     except HTTPException:
