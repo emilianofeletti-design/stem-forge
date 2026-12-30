@@ -85,10 +85,10 @@ def _detect_device() -> Dict[str, object]:
             }
         if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
             return {"device": "mps", "cuda": False, "gpuName": "Apple Silicon MPS"}
-        # Maximize multi-core throughput on CPU-only PCs
+        # Ensure PyTorch uses multiple cores on CPU-only PCs without oversubscribing HT threads
         try:
-            cpu_threads = max(1, os.cpu_count() or 4)
-            torch.set_num_threads(cpu_threads)
+            if torch.get_num_threads() < 2:
+                torch.set_num_threads(max(1, (os.cpu_count() or 4) // 2))
         except Exception:
             pass
     except Exception:
@@ -128,28 +128,34 @@ def _cleanup_old_jobs() -> None:
 
 
 def _make_separator(output_dir: Path, is_cpu: bool = True) -> Separator:
-    kwargs: Dict[str, object] = {
+    base_kwargs: Dict[str, object] = {
         "model_file_dir": str(MODEL_DIR),
         "output_dir": str(output_dir),
         "output_format": "WAV",
         "normalization_threshold": 0.98,
     }
+    kwargs = dict(base_kwargs)
     # On CPU, Demucs shifts=1 runs ~2x faster than default shifts=2 (single pass instead of double inference)
-    # with virtually identical musical quality; keep shifts=2 on GPU where it only adds ~2 seconds.
+    # while keeping all required keys (such as segment_size="Default") intact.
     try:
         sig = inspect.signature(Separator.__init__)
-        if "demucs_params" in sig.parameters:
+        param = sig.parameters.get("demucs_params")
+        if param is not None:
             default_shifts = 1 if is_cpu else 2
             shifts = max(1, int(os.getenv("DEMUCS_SHIFTS", str(default_shifts))))
-            kwargs["demucs_params"] = {
-                "shifts": shifts,
-                "overlap": 0.25,
-                "segments_enabled": True,
-            }
+            dp = dict(param.default) if isinstance(param.default, dict) else {}
+            dp.setdefault("segment_size", "Default")
+            dp.setdefault("overlap", 0.25)
+            dp.setdefault("segments_enabled", True)
+            dp["shifts"] = shifts
+            kwargs["demucs_params"] = dp
     except Exception:
         pass
-    sep = Separator(**kwargs)
-    return sep
+    try:
+        return Separator(**kwargs)
+    except Exception as exc:
+        print(f"[StemForge] Separator demucs_params fallback ({exc}); using defaults.", flush=True)
+        return Separator(**base_kwargs)
 
 
 class HotModelManager:
@@ -364,7 +370,7 @@ async def lifespan(_app: FastAPI):
     _purge_all_temp_jobs()
 
 
-app = FastAPI(title="StemForge AI Server", version="1.2.3", lifespan=lifespan)
+app = FastAPI(title="StemForge AI Server", version="1.2.4", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,

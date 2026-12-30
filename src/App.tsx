@@ -252,7 +252,7 @@ export default function App() {
     triggerStemForgeProtocolStart();
 
     let attempts = 0;
-    const maxAttempts = 24; // ~36 seconds window for cold local startup
+    const maxAttempts = 40; // ~60 seconds window for cold local startup (PyTorch import)
     const pollOnce = async () => {
       attempts += 1;
       const res = await checkRemoteServerHealth(nextUrl, 1400);
