@@ -1,4 +1,5 @@
 import { encodeAudioBufferToWav } from './wavExporter';
+import { decodeWavFast } from './wavDecoder';
 
 export interface SavedSourceMeta {
   title: string;
@@ -28,13 +29,14 @@ async function getBackupDir(create: boolean): Promise<FileSystemDirectoryHandle 
 
 export async function saveSourceBackup(
   buffer: AudioBuffer,
-  meta: Omit<SavedSourceMeta, 'duration' | 'savedAt'>
+  meta: Omit<SavedSourceMeta, 'duration' | 'savedAt'>,
+  preEncodedWav?: Blob
 ): Promise<boolean> {
   try {
     const dir = await getBackupDir(true);
     if (!dir) return false;
 
-    const wavBlob = encodeAudioBufferToWav(buffer);
+    const wavBlob = preEncodedWav ?? encodeAudioBufferToWav(buffer);
     const wavHandle = await dir.getFileHandle(WAV_FILE_NAME, { create: true });
     const wavStream = await wavHandle.createWritable();
     await wavStream.write(wavBlob);
@@ -76,7 +78,7 @@ export async function getSavedSourceBackupMeta(): Promise<SavedSourceMeta | null
 
 export async function loadSavedSourceBackup(
   audioCtx: BaseAudioContext
-): Promise<{ buffer: AudioBuffer; meta: SavedSourceMeta } | null> {
+): Promise<{ buffer: AudioBuffer; meta: SavedSourceMeta; wavBlob: Blob } | null> {
   try {
     const dir = await getBackupDir(false);
     if (!dir) return null;
@@ -87,8 +89,8 @@ export async function loadSavedSourceBackup(
     const wavHandle = await dir.getFileHandle(WAV_FILE_NAME);
     const wavFile = await wavHandle.getFile();
     const bytes = await wavFile.arrayBuffer();
-    const buffer = await audioCtx.decodeAudioData(bytes.slice(0));
-    return { buffer, meta };
+    const buffer = await decodeWavFast(audioCtx, bytes);
+    return { buffer, meta, wavBlob: wavFile };
   } catch {
     return null;
   }

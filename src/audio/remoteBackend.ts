@@ -332,11 +332,14 @@ export async function shutdownLocalServer(
     if (apiKey.trim()) {
       headers.Authorization = `Bearer ${apiKey.trim()}`;
     }
-    const res = await fetch(`${base}/api/shutdown`, {
-      method: 'POST',
-      headers,
-      signal: controller.signal,
-    });
+    const res = await fetch(
+      `${base}/api/shutdown`,
+      withLoopbackFetchInit(base, {
+        method: 'POST',
+        headers,
+        signal: controller.signal,
+      })
+    );
     return res.ok;
   } catch {
     return false;
@@ -474,7 +477,7 @@ export async function fetchYouTubeAudioViaLocalServer(
   apiKey: string,
   youtubeUrl: string,
   signal?: AbortSignal
-): Promise<ArrayBuffer> {
+): Promise<{ buffer: ArrayBuffer; ext: string; mimeType: string }> {
   const base = normalizeServerUrl(rawServerUrl);
   if (!isValidServerUrl(base)) {
     throw new Error('URL server locale non valido.');
@@ -485,29 +488,50 @@ export async function fetchYouTubeAudioViaLocalServer(
   if (apiKey.trim()) {
     headers.Authorization = `Bearer ${apiKey.trim()}`;
   }
-  const res = await fetch(`${base}/api/youtube-audio`, {
-    method: 'POST',
-    headers,
-    body: form,
-    signal,
-  });
+  const res = await fetch(
+    `${base}/api/youtube-audio`,
+    withLoopbackFetchInit(base, {
+      method: 'POST',
+      headers,
+      body: form,
+      signal,
+    })
+  );
   if (!res.ok) {
     throw new HttpStatusError(`Server yt-dlp HTTP ${res.status}`, res.status);
   }
-  return await res.arrayBuffer();
+  const mimeType = res.headers.get('content-type') || 'audio/mp4';
+  const headerExt = (res.headers.get('x-audio-ext') || '').trim().toLowerCase();
+  const ext =
+    headerExt ||
+    (mimeType.includes('wav')
+      ? '.wav'
+      : mimeType.includes('webm')
+        ? '.webm'
+        : mimeType.includes('ogg')
+          ? '.ogg'
+          : mimeType.includes('mpeg')
+            ? '.mp3'
+            : '.m4a');
+  const buffer = await res.arrayBuffer();
+  return { buffer, ext, mimeType };
 }
 
-function postFormWithUploadProgress<T>(
+function postBodyWithUploadProgress<T>(
   endpointUrl: string,
-  formData: FormData,
+  body: FormData | Blob,
   apiKey: string,
   signal: AbortSignal | undefined,
   onUploadProgress: (fraction: number) => void,
-  onUploadComplete: () => void
+  onUploadComplete: () => void,
+  contentType?: string
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', endpointUrl, true);
+    if (contentType) {
+      xhr.setRequestHeader('Content-Type', contentType);
+    }
     if (apiKey.trim()) {
       xhr.setRequestHeader('Authorization', `Bearer ${apiKey.trim()}`);
     }
@@ -600,7 +624,7 @@ function postFormWithUploadProgress<T>(
       reject(new DOMException('Separazione annullata', 'AbortError'));
     };
 
-    xhr.send(formData);
+    xhr.send(body);
   });
 }
 
@@ -750,7 +774,22 @@ export interface RemoteSeparateOptions extends SeparateOptions {
   serverUrl: string;
   apiKey?: string;
   pipeline?: RemotePipeline;
+  /** Optional compact original file/blob (e.g. MP3/M4A/FLAC or pre-encoded WAV) to avoid re-encoding 80 MB WAV! */
+  sourceFile?: Blob;
+  /** Extension matching sourceFile (e.g. '.mp3', '.m4a', '.wav'). */
+  sourceExt?: string;
 }
+
+const VALID_UPLOAD_EXTS = new Set([
+  '.wav',
+  '.mp3',
+  '.flac',
+  '.m4a',
+  '.ogg',
+  '.webm',
+  '.opus',
+  '.aac',
+]);
 
 export async function separateViaRemoteServer(
   sourceBuffer: AudioBuffer,
@@ -764,6 +803,8 @@ export async function separateViaRemoteServer(
     mode,
     onProgress,
     signal,
+    sourceFile,
+    sourceExt,
   } = options;
 
   const base = normalizeServerUrl(serverUrl);
@@ -789,13 +830,35 @@ export async function separateViaRemoteServer(
       percent: 78,
     });
   } else {
-    onProgress?.({
-      stage: 'analyzing',
-      label: 'Codifica audio stereo WAV per invio al Server AI...',
-      percent: 6,
-    });
+    const normalizedExt = sourceExt
+      ? (sourceExt.startsWith('.') ? sourceExt : `.${sourceExt}`).toLowerCase()
+      : '.wav';
+    const canReuseOriginal = Boolean(sourceFile && sourceFile.size > 0 && VALID_UPLOAD_EXTS.has(normalizedExt));
 
-    const wavBlob = encodeAudioBufferToWav(sourceBuffer);
+    let uploadBlob: Blob;
+    let uploadExt: string;
+
+    if (canReuseOriginal && sourceFile) {
+      uploadBlob = sourceFile;
+      uploadExt = normalizedExt;
+      onProgress?.({
+        stage: 'downloading',
+        label: `Invio audio diretto al Server AI (${(uploadBlob.size / (1024 * 1024)).toFixed(1)} MB)...`,
+        percent: 8,
+      });
+    } else {
+      onProgress?.({
+        stage: 'analyzing',
+        label: 'Preparazione flusso audio per il Server AI...',
+        percent: 6,
+      });
+      // Yield 1 tick so progress UI paints immediately before fast Int16Array WAV encoding
+      await sleepWithAbort(0, signal);
+      uploadBlob = encodeAudioBufferToWav(sourceBuffer);
+      uploadExt = '.wav';
+    }
+
+    const uploadSizeMB = Number((uploadBlob.size / (1024 * 1024)).toFixed(2));
     debugLog('info', 'Avvio separazione Server AI', {
       serverUrl: base,
       pipeline,
@@ -804,11 +867,14 @@ export async function separateViaRemoteServer(
       durationSec: Number(sourceBuffer.duration.toFixed(2)),
       sampleRate: sourceBuffer.sampleRate,
       channels: sourceBuffer.numberOfChannels,
-      wavSizeMB: Number((wavBlob.size / (1024 * 1024)).toFixed(2)),
+      payloadExt: uploadExt,
+      payloadSizeMB: uploadSizeMB,
+      reusedOriginalBlob: canReuseOriginal,
     });
+
     const makeFormData = () => {
       const fd = new FormData();
-      fd.append('file', wavBlob, 'audio.wav');
+      fd.append('file', uploadBlob, `audio${uploadExt}`);
       // Download only 4 stems when 4-stems is selected (saves ~33% transfer & browser RAM on 8-min songs)
       fd.append('mode', serverMode);
       fd.append('pipeline', pipeline);
@@ -826,33 +892,64 @@ export async function separateViaRemoteServer(
     try {
       let response: RemoteSeparatePayload;
 
-      // 1. Prefer non-blocking async job queue (POST /api/jobs -> poll GET /api/jobs/{id})
-      //    so long CPU separations (8+ min tracks) never hit HTTP timeouts and show real progress.
+      // 1. Prefer ultra-fast raw binary streaming (POST /api/jobs/raw) which skips python-multipart & %TEMP% spooling!
+      //    Automatically falls back to multipart POST /api/jobs on older local servers, and POST /api/separate on legacy servers.
+      const tUploadStart = performance.now();
+      const rawQuery = new URLSearchParams({
+        mode: serverMode,
+        pipeline,
+        ext: uploadExt,
+      }).toString();
+
+      const onUploadProg = (frac: number) => {
+        onProgress?.({
+          stage: 'downloading',
+          label: `Invio audio al Server AI (${Math.round(frac * 100)}% · ${uploadSizeMB} MB)...`,
+          percent: Math.round(8 + frac * 10),
+        });
+      };
+      const onUploadDone = () => {
+        onProgress?.({
+          stage: 'separating',
+          label: 'Audio ricevuto dal server: avvio separazione...',
+          percent: 19,
+        });
+      };
+
       try {
-        const queued = await postFormWithUploadProgress<{ jobId: string }>(
-          `${base}/api/jobs`,
-          makeFormData(),
-          apiKey,
-          signal,
-          (frac) => {
-            onProgress?.({
-              stage: 'downloading',
-              label: `Invio audio al Server AI (${Math.round(frac * 100)}%)...`,
-              percent: Math.round(8 + frac * 10),
-            });
-          },
-          () => {
-            onProgress?.({
-              stage: 'separating',
-              label: 'Audio ricevuto dal server: avvio separazione...',
-              percent: 19,
-            });
+        let queued: { jobId: string };
+        let uploadMethod: 'raw' | 'multipart' = 'raw';
+
+        try {
+          queued = await postBodyWithUploadProgress<{ jobId: string }>(
+            `${base}/api/jobs/raw?${rawQuery}`,
+            uploadBlob,
+            apiKey,
+            signal,
+            onUploadProg,
+            onUploadDone,
+            'application/octet-stream'
+          );
+        } catch (rawErr) {
+          if (!(rawErr instanceof HttpStatusError && (rawErr.status === 404 || rawErr.status === 405))) {
+            throw rawErr;
           }
-        );
+          uploadMethod = 'multipart';
+          queued = await postBodyWithUploadProgress<{ jobId: string }>(
+            `${base}/api/jobs`,
+            makeFormData(),
+            apiKey,
+            signal,
+            onUploadProg,
+            onUploadDone
+          );
+        }
 
         debugLog('info', `Job asincrono accodato (${queued.jobId})`, {
           jobId: queued.jobId,
-          endpoint: `${base}/api/jobs`,
+          uploadMethod,
+          payloadSizeMB: uploadSizeMB,
+          uploadMs: Math.round(performance.now() - tUploadStart),
         });
 
         response = await pollAsyncJobUntilDone(
@@ -881,7 +978,7 @@ export async function separateViaRemoteServer(
               ? 'Cascata Veloce (UVR → HTDemucs)'
               : 'Cascata Max (BS-RoFormer ×2)';
 
-        response = await postFormWithUploadProgress<RemoteSeparatePayload>(
+        response = await postBodyWithUploadProgress<RemoteSeparatePayload>(
           `${base}/api/separate`,
           makeFormData(),
           apiKey,

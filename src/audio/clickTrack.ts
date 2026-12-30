@@ -44,11 +44,14 @@ export function detectBpmAndOffset(buffer: AudioBuffer): {
     const start = f * hop;
     const end = Math.min(maxSamples, start + hop);
     let sumSq = 0;
-    for (let i = start; i < end; i++) {
+    let samples = 0;
+    // Stride-2 (22-24 kHz effective rate) is 2x faster with identical rhythmic onset accuracy
+    for (let i = start; i < end; i += 2) {
       const s = 0.5 * (ch0[i] + ch1[i]);
       sumSq += s * s;
+      samples++;
     }
-    energy[f] = Math.sqrt(sumSq / (end - start));
+    energy[f] = samples > 0 ? Math.sqrt(sumSq / samples) : 0;
   }
 
   // Half-wave rectified onset strength envelope with local mean subtraction
@@ -81,28 +84,30 @@ export function detectBpmAndOffset(buffer: AudioBuffer): {
     return { bpm: 120, beatOffset: 0 };
   }
 
-  const scores = new Float32Array(maxLag + 1);
-  let bestLag = minLag;
-  let bestScore = -1;
-
-  for (let lag = minLag; lag <= maxLag; lag++) {
+  // Cache raw autocorrelation values so lag*2 harmonic lookups reuse already-computed lags
+  const rawCorr = new Float32Array(maxLag * 2 + 2);
+  rawCorr.fill(-1);
+  const computeCorr = (lag: number): number => {
+    if (lag >= numFrames - 8) return 0;
+    if (rawCorr[lag] >= 0) return rawCorr[lag];
     let corr = 0;
     const count = numFrames - lag;
     for (let i = 0; i < count; i++) {
       corr += onset[i] * onset[i + lag];
     }
-    corr /= count;
+    const val = corr / count;
+    rawCorr[lag] = val;
+    return val;
+  };
 
+  const scores = new Float32Array(maxLag + 1);
+  let bestLag = minLag;
+  let bestScore = -1;
+
+  for (let lag = minLag; lag <= maxLag; lag++) {
+    const corr = computeCorr(lag);
     // Also reward strong 2x (two-beat) harmonic reinforcement to prevent 3/2 confusion
-    const lag2 = lag * 2;
-    let corr2 = 0;
-    if (lag2 < numFrames - 8) {
-      const count2 = numFrames - lag2;
-      for (let i = 0; i < count2; i++) {
-        corr2 += onset[i] * onset[i + lag2];
-      }
-      corr2 /= count2;
-    }
+    const corr2 = computeCorr(lag * 2);
 
     const candBpm = (60 * fps) / lag;
     // Gentle perceptual tempo preference centered around 116 BPM

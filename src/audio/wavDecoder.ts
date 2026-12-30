@@ -133,17 +133,30 @@ function tryParsePcmWav(
   }
 
   if (isFloat32) {
-    let pos = dataOffset;
-    if (numChannels === 2 && ch1) {
-      for (let i = 0; i < numFrames; i++) {
-        ch0[i] = view.getFloat32(pos, true);
-        ch1[i] = view.getFloat32(pos + 4, true);
-        pos += 8;
+    const isLittleEndian = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+    if (isLittleEndian && (dataOffset & 3) === 0) {
+      const f32 = new Float32Array(arrayBuffer, dataOffset, numFrames * numChannels);
+      if (numChannels === 2 && ch1) {
+        for (let i = 0, j = 0; i < numFrames; i++, j += 2) {
+          ch0[i] = f32[j];
+          ch1[i] = f32[j + 1];
+        }
+      } else {
+        ch0.set(f32);
       }
     } else {
-      for (let i = 0; i < numFrames; i++) {
-        ch0[i] = view.getFloat32(pos, true);
-        pos += 4;
+      let pos = dataOffset;
+      if (numChannels === 2 && ch1) {
+        for (let i = 0; i < numFrames; i++) {
+          ch0[i] = view.getFloat32(pos, true);
+          ch1[i] = view.getFloat32(pos + 4, true);
+          pos += 8;
+        }
+      } else {
+        for (let i = 0; i < numFrames; i++) {
+          ch0[i] = view.getFloat32(pos, true);
+          pos += 4;
+        }
       }
     }
     return buffer;

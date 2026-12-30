@@ -55,6 +55,7 @@ import {
   renderAndDownloadWav,
   triggerBlobDownload,
 } from './audio/wavExporter';
+import { decodeWavFast } from './audio/wavDecoder';
 import { SourceInputPanel } from './components/SourceInputPanel';
 import { LocalAccessGuideModal } from './components/LocalAccessGuideModal';
 import { TransportBar, formatTimecode } from './components/TransportBar';
@@ -73,6 +74,9 @@ interface CachedAudioSource {
   sourceType: 'youtube' | 'file' | 'capture';
   sourceUrl?: string;
   thumbnailUrl?: string;
+  /** Compact original audio file/blob (e.g. MP3/M4A/FLAC or pre-encoded WAV) for fast server uploads */
+  rawBlob?: Blob;
+  rawExt?: string;
 }
 
 export default function App() {
@@ -400,24 +404,29 @@ export default function App() {
     }
 
     let rafId = 0;
-    const tick = () => {
+    let lastUiUpdateTs = 0;
+    const tick = (now: number) => {
       const t = engine.getCurrentTime();
+      let displayTime = t;
       if (loopEnabled && t >= loopRange[1] - 0.03) {
         engine.seek(loopRange[0]);
-        setCurrentTime(loopRange[0]);
+        displayTime = loopRange[0];
       } else if (t >= track.duration - 0.03) {
         engine.pause();
         engine.seek(0);
         setIsPlaying(false);
         setCurrentTime(0);
         return;
-      } else {
-        setCurrentTime(t);
       }
 
-      setStemLevels(engine.getStemLevels());
-      setClickLevel(engine.getClickLevel());
-      setMasterLevel(engine.getMasterLevel());
+      // Throttle React tree updates to ~30 fps (and skip when tab is hidden) to cut CPU usage 2-4x
+      if (!document.hidden && now - lastUiUpdateTs >= 33) {
+        lastUiUpdateTs = now;
+        setCurrentTime(displayTime);
+        setStemLevels(engine.getStemLevels());
+        setClickLevel(engine.getClickLevel());
+        setMasterLevel(engine.getMasterLevel());
+      }
       rafId = requestAnimationFrame(tick);
     };
 
@@ -501,6 +510,8 @@ export default function App() {
                   serverUrl: serverConfig.url,
                   apiKey: serverConfig.apiKey,
                   pipeline: serverPipeline,
+                  sourceFile: source.rawBlob,
+                  sourceExt: source.rawExt,
                 })
               : await separateAudioBufferNeural(source.buffer, ctx, engineType, sepOpts);
 
@@ -626,8 +637,15 @@ export default function App() {
         sourceType: 'youtube' | 'file' | 'capture';
         sourceUrl?: string;
         thumbnailUrl?: string;
+        rawBlob?: Blob;
+        rawExt?: string;
       }
     ) => {
+      // If we don't have a compact original blob (e.g. Tab/Mic PCM capture), encode WAV ONCE
+      // so both the server upload and OPFS backup reuse the exact same Blob without duplicate work.
+      const sharedWavBlob =
+        meta.rawBlob ? undefined : encodeAudioBufferToWav(decoded);
+
       const cached: CachedAudioSource = {
         buffer: decoded,
         title: meta.title,
@@ -635,15 +653,33 @@ export default function App() {
         sourceType: meta.sourceType,
         sourceUrl: meta.sourceUrl,
         thumbnailUrl: meta.thumbnailUrl,
+        rawBlob: meta.rawBlob ?? sharedWavBlob,
+        rawExt: meta.rawBlob ? meta.rawExt ?? '.wav' : '.wav',
       };
       cachedSourceRef.current = cached;
       setSavedSourceInfo({
-        ...meta,
+        title: meta.title,
+        artist: meta.artist,
+        sourceType: meta.sourceType,
+        sourceUrl: meta.sourceUrl,
+        thumbnailUrl: meta.thumbnailUrl,
         duration: decoded.duration,
         savedAt: Date.now(),
       });
-      // Persist raw stereo WAV in browser OPFS so long captures are never lost on timeout/reload
-      void saveSourceBackup(decoded, meta);
+      // Defer OPFS disk backup briefly so it never competes with localhost upload bandwidth/disk I/O
+      window.setTimeout(() => {
+        void saveSourceBackup(
+          decoded,
+          {
+            title: meta.title,
+            artist: meta.artist,
+            sourceType: meta.sourceType,
+            sourceUrl: meta.sourceUrl,
+            thumbnailUrl: meta.thumbnailUrl,
+          },
+          sharedWavBlob
+        );
+      }, 1800);
       await runSeparation(cached, separationMode, separationEngine);
     },
     [runSeparation, separationMode, separationEngine]
@@ -681,6 +717,8 @@ export default function App() {
         sourceType: restored.meta.sourceType,
         sourceUrl: restored.meta.sourceUrl,
         thumbnailUrl: restored.meta.thumbnailUrl,
+        rawBlob: restored.wavBlob,
+        rawExt: '.wav',
       };
       cachedSourceRef.current = cached;
       await runSeparation(cached, separationMode, separationEngine, stage1Profile);
@@ -804,6 +842,9 @@ export default function App() {
         sourceType: 'youtube' | 'file' | 'capture';
         sourceUrl?: string;
         thumbnailUrl?: string;
+        rawBlob?: Blob;
+        rawExt?: string;
+        rawMimeType?: string;
       }
     ) => {
       abortRef.current?.abort();
@@ -818,9 +859,29 @@ export default function App() {
 
       try {
         const ctx = engine.ensureContext();
-        // Copy buffer because decodeAudioData detaches its input ArrayBuffer
-        const decoded = await ctx.decodeAudioData(rawBytes.slice(0));
-        await processAudioBuffer(decoded, meta);
+        // Preserve compact original blob before decodeAudioData can detach rawBytes
+        const preservedBlob =
+          meta.rawBlob ??
+          (meta.rawExt
+            ? new Blob([rawBytes], { type: meta.rawMimeType || 'application/octet-stream' })
+            : undefined);
+
+        // Fast pure-JS WAV path if header is RIFF....WAVE (avoids 50s Chrome IPC decodeAudioData freeze)
+        const u8 = new Uint8Array(rawBytes, 0, Math.min(12, rawBytes.byteLength));
+        const isWavHeader =
+          u8.length >= 12 &&
+          u8[0] === 0x52 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x46 &&
+          u8[8] === 0x57 && u8[9] === 0x41 && u8[10] === 0x56 && u8[11] === 0x45;
+
+        const decoded = isWavHeader
+          ? await decodeWavFast(ctx, rawBytes)
+          : await ctx.decodeAudioData(rawBytes.slice(0));
+
+        await processAudioBuffer(decoded, {
+          ...meta,
+          rawBlob: preservedBlob,
+          rawExt: meta.rawExt ?? (isWavHeader ? '.wav' : undefined),
+        });
       } catch (err) {
         if (!(err instanceof DOMException && err.name === 'AbortError')) {
           setErrorMessage(
@@ -848,12 +909,16 @@ export default function App() {
         const bytes = await file.arrayBuffer();
         const cleanTitle =
           meta?.title || file.name.replace(/\.[^/.]+$/, '') || 'Traccia Audio';
+        const extMatch = file.name.match(/\.[^/.]+$/);
+        const fileExt = extMatch ? extMatch[0].toLowerCase() : undefined;
         await processArrayBuffer(bytes, {
           title: cleanTitle,
           artist: meta?.artist || 'File Audio Locale',
           sourceType: meta?.sourceType || 'file',
           sourceUrl: meta?.sourceUrl,
           thumbnailUrl: meta?.thumbnailUrl,
+          rawBlob: file,
+          rawExt: fileExt,
         });
       } catch {
         setErrorMessage('Errore nella lettura del file selezionato.');

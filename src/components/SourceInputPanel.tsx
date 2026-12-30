@@ -101,6 +101,8 @@ interface SourceInputPanelProps {
       sourceType: 'youtube' | 'file' | 'capture';
       sourceUrl?: string;
       thumbnailUrl?: string;
+      rawExt?: string;
+      rawMimeType?: string;
     }
   ) => void;
   onProcessAudioBuffer: (
@@ -387,18 +389,20 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
           setYtStatusText('Download diretto audio da YouTube tramite il tuo Server AI locale...');
           const meta = await metaPromise;
           setYtMeta(meta);
-          const audioData = await fetchYouTubeAudioViaLocalServer(
+          const downloaded = await fetchYouTubeAudioViaLocalServer(
             serverUrl,
             serverApiKey,
             meta.url
           );
           setYtStatusText(null);
-          onProcessArrayBuffer(audioData, {
+          onProcessArrayBuffer(downloaded.buffer, {
             title: meta.title,
             artist: `${meta.author} · YouTube`,
             sourceType: 'youtube',
             sourceUrl: meta.url,
             thumbnailUrl: meta.thumbnailUrl,
+            rawExt: downloaded.ext,
+            rawMimeType: downloaded.mimeType,
           });
           return;
         } catch {
