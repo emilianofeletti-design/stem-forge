@@ -22,6 +22,7 @@ import signal
 import socket
 import threading
 import time
+import traceback
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -164,6 +165,12 @@ class HotModelManager:
             self._instances[model_filename] = sep
         else:
             sep.output_dir = str(output_dir)
+        # Critical: python-audio-separator copies output_dir into model_instance at load_model() time!
+        # Without updating model_instance.output_dir too, preloaded models write into jobs/_preload/.
+        model_inst = getattr(sep, "model_instance", None)
+        if model_inst is not None:
+            if hasattr(model_inst, "output_dir"):
+                model_inst.output_dir = str(output_dir)
         return sep
 
     def preload(self, models: List[str]) -> None:
@@ -189,14 +196,56 @@ class HotModelManager:
         with self._lock:
             sep = self.get_or_load(model_filename, out_dir)
             rel_files = sep.separate(str(input_path))
+            model_inst = getattr(sep, "model_instance", None)
+            inst_out_dir = (
+                Path(str(getattr(model_inst, "output_dir", out_dir)))
+                if model_inst is not None
+                else out_dir
+            )
+            sep_out_dir = Path(str(getattr(sep, "output_dir", out_dir)))
         self.touch()
+
+        search_dirs: List[Path] = []
+        for d in (out_dir, sep_out_dir, inst_out_dir, JOBS_DIR / "_preload", Path.cwd()):
+            try:
+                rd = d.resolve()
+                if rd not in search_dirs:
+                    search_dirs.append(rd)
+            except Exception:
+                pass
+
         paths: List[Path] = []
-        for f in rel_files:
-            p = Path(f)
-            if not p.is_absolute():
-                p = out_dir / p
-            if p.exists():
-                paths.append(p)
+        for f in rel_files or []:
+            raw = Path(f)
+            found: Optional[Path] = None
+            if raw.is_absolute() and raw.exists():
+                found = raw
+            else:
+                for base_dir in search_dirs:
+                    cand = base_dir / raw.name
+                    if cand.exists():
+                        found = cand
+                        break
+                    cand_rel = base_dir / raw
+                    if cand_rel.exists():
+                        found = cand_rel
+                        break
+            if found is not None:
+                # Ensure file lives inside this job's out_dir so concurrent/cleanup ops stay isolated
+                target = out_dir / found.name
+                if found.resolve() != target.resolve():
+                    shutil.move(str(found), str(target))
+                    found = target
+                paths.append(found)
+
+        if not paths:
+            # Final fallback: pick up any WAVs written directly into out_dir
+            paths = sorted(p for p in out_dir.glob("*.wav") if p.is_file())
+
+        print(
+            f"[StemForge] run_separate({model_filename}) raw={rel_files} -> resolved={[p.name for p in paths]}",
+            flush=True,
+        )
         return paths
 
 
@@ -297,10 +346,18 @@ def _verify_api_key(authorization: Optional[str] = Header(default=None)) -> None
 
 def _classify_stem_name(filename: str) -> Optional[str]:
     lower = filename.lower()
-    if "(vocals)" in lower or lower.endswith("_vocals.wav"):
-        return "vocals"
-    if "(instrumental)" in lower or "(no vocals)" in lower or lower.endswith("_instrumental.wav"):
+    if (
+        "(instrumental)" in lower
+        or "(no vocals)" in lower
+        or "(no_vocals)" in lower
+        or "(inst)" in lower
+        or "(accompaniment)" in lower
+        or lower.endswith("_instrumental.wav")
+        or lower.endswith("_no_vocals.wav")
+    ):
         return "instrumental"
+    if "(vocals)" in lower or "(vocal)" in lower or lower.endswith("_vocals.wav"):
+        return "vocals"
     if "(drums)" in lower or lower.endswith("_drums.wav"):
         return "drums"
     if "(bass)" in lower or lower.endswith("_bass.wav"):
@@ -386,10 +443,15 @@ def _process_job_inner(
                 s1_map[key] = p
 
         vocals_path = s1_map.get("vocals")
-        inst_path = s1_map.get("instrumental")
+        inst_path = s1_map.get("instrumental") or s1_map.get("other")
         if not vocals_path or not inst_path:
+            found_names = [p.name for p in s1_files]
             raise HTTPException(
-                status_code=500, detail="Stadio 1 non ha generato Voce e Strumentale."
+                status_code=500,
+                detail=(
+                    f"Stadio 1 non ha generato Voce e Strumentale "
+                    f"(modello={STAGE1_MODEL}, file trovati={found_names})."
+                ),
             )
 
         report(
@@ -436,6 +498,15 @@ def _process_job_inner(
                 dst = final_dir / f"{key}.wav"
                 shutil.copy2(p, dst)
                 final_paths[key] = dst
+        if not final_paths:
+            found_names = [p.name for p in s2_files]
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    f"Nessuno stem audio generato dal modello {stage2_model} "
+                    f"(file trovati={found_names})."
+                ),
+            )
 
     # Fold 6 -> 4 stems cleanly when caller requested 4-stems
     if mode == "4-stems" and "other" in final_paths:
@@ -569,6 +640,7 @@ def _run_async_job_worker(
             error=None,
         )
     except HTTPException as exc:
+        print(f"[StemForge] Job {job_id} HTTPException: {exc.detail}", flush=True)
         shutil.rmtree(job_dir, ignore_errors=True)
         _update_job_state(
             job_id,
@@ -576,8 +648,11 @@ def _run_async_job_worker(
             stage="error",
             stageLabel=str(exc.detail),
             error=str(exc.detail),
+            errorTrace=traceback.format_exc(),
         )
     except Exception as exc:
+        tb = traceback.format_exc()
+        print(f"[StemForge] Job {job_id} Exception: {exc}\n{tb}", flush=True)
         shutil.rmtree(job_dir, ignore_errors=True)
         _update_job_state(
             job_id,
@@ -585,6 +660,7 @@ def _run_async_job_worker(
             stage="error",
             stageLabel=f"Errore separazione server: {exc}",
             error=f"Errore separazione server: {exc}",
+            errorTrace=tb,
         )
 
 

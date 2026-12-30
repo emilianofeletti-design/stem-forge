@@ -453,6 +453,17 @@ export default function App() {
             err instanceof Error && err.message
               ? err.message
               : 'Errore durante la separazione delle tracce.';
+          console.error('[StemForge Debug] Errore separazione:', {
+            engine: engineType,
+            mode,
+            serverUrl: engineType === 'server' ? serverConfig.url : undefined,
+            serverPipeline: engineType === 'server' ? serverPipeline : undefined,
+            serverHealth: engineType === 'server' ? serverHealth : undefined,
+            sourceTitle: source.title,
+            sourceDurationSec: Number(source.buffer.duration.toFixed(2)),
+            message: msg,
+            error: err,
+          });
           setErrorMessage(
             engineType === 'server'
               ? `${msg} Il tuo audio registrato/caricato è ancora al sicuro qui sotto: puoi cliccare "Riprova separazione" (anche in modalità "1-Pass CPU") o salvarlo in WAV senza rifare il play.`

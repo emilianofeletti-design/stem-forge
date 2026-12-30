@@ -309,6 +309,40 @@ interface RemoteJobStatusPayload {
   gpuName?: string | null;
   result?: RemoteSeparatePayload | null;
   error?: string | null;
+  errorTrace?: string | null;
+}
+
+function debugLog(
+  level: 'info' | 'warn' | 'error',
+  event: string,
+  payload?: Record<string, unknown>
+): void {
+  const entry = {
+    ts: new Date().toISOString(),
+    level,
+    event,
+    ...(payload ?? {}),
+  };
+  try {
+    const win = window as unknown as { __STEMFORGE_DEBUG__?: unknown[] };
+    if (!Array.isArray(win.__STEMFORGE_DEBUG__)) {
+      win.__STEMFORGE_DEBUG__ = [];
+    }
+    win.__STEMFORGE_DEBUG__.push(entry);
+    if (win.__STEMFORGE_DEBUG__.length > 100) {
+      win.__STEMFORGE_DEBUG__.shift();
+    }
+  } catch {
+    // Ignore
+  }
+  const prefix = `[StemForge Debug] ${event}`;
+  if (level === 'error') {
+    console.error(prefix, payload ?? '');
+  } else if (level === 'warn') {
+    console.warn(prefix, payload ?? '');
+  } else {
+    console.info(prefix, payload ?? '');
+  }
 }
 
 class HttpStatusError extends Error {
@@ -440,11 +474,20 @@ function postFormWithUploadProgress<T>(
       if (xhr.status === 401) {
         detail = 'API key del server AI mancante o non valida.';
       }
+      debugLog('error', `HTTP ${xhr.status} da ${endpointUrl}`, {
+        status: xhr.status,
+        detail,
+        rawResponse: xhr.responseText?.slice(0, 1500),
+      });
       reject(new HttpStatusError(detail, xhr.status));
     };
 
     xhr.onerror = () => {
       cleanup();
+      debugLog('error', `Errore rete XHR verso ${endpointUrl}`, {
+        readyState: xhr.readyState,
+        status: xhr.status,
+      });
       reject(
         new Error('Connessione al server AI interrotta. Verifica che il server sia attivo.')
       );
@@ -478,6 +521,7 @@ async function pollAsyncJobUntilDone(
 
   let consecutiveErrors = 0;
   let lastPct = 20;
+  let lastLoggedStage = '';
   const startedAt = Date.now();
 
   while (true) {
@@ -506,6 +550,7 @@ async function pollAsyncJobUntilDone(
       }
 
       if (res.status === 404) {
+        debugLog('error', `Job ${jobId} non trovato (404)`, { jobId, base });
         throw new Error(
           'Il job sul server è scaduto o il server è stato riavviato durante la separazione.'
         );
@@ -517,10 +562,39 @@ async function pollAsyncJobUntilDone(
       const data = (await res.json()) as RemoteJobStatusPayload;
       consecutiveErrors = 0;
 
+      if (data.stage && data.stage !== lastLoggedStage) {
+        lastLoggedStage = data.stage;
+        debugLog('info', `Server stage -> ${data.stage}`, {
+          jobId,
+          status: data.status,
+          stageLabel: data.stageLabel,
+          device: data.device,
+          gpuName: data.gpuName,
+          elapsedSec: data.elapsedSec,
+        });
+      }
+
       if (data.status === 'done' && data.result) {
+        debugLog('info', `Job ${jobId} completato`, {
+          elapsedSec: data.result.elapsedSec,
+          device: data.result.device,
+          gpuName: data.result.gpuName,
+          pipeline: data.result.pipeline,
+          stems: Object.keys(data.result.stems),
+        });
         return data.result;
       }
       if (data.status === 'error') {
+        debugLog('error', `Job ${jobId} fallito sul server`, {
+          error: data.error,
+          stage: data.stage,
+          device: data.device,
+          elapsedSec: data.elapsedSec,
+          errorTrace: data.errorTrace || '(nessun traceback — aggiorna il server locale)',
+        });
+        if (data.errorTrace) {
+          console.error(`[StemForge Debug] Server Python Traceback:\n${data.errorTrace}`);
+        }
         throw new Error(data.error || 'Errore durante la separazione sul server.');
       }
 
@@ -619,6 +693,15 @@ export async function separateViaRemoteServer(
     });
 
     const wavBlob = encodeAudioBufferToWav(sourceBuffer);
+    debugLog('info', 'Avvio separazione Server AI', {
+      serverUrl: base,
+      pipeline,
+      requestedMode: mode,
+      durationSec: Number(sourceBuffer.duration.toFixed(2)),
+      sampleRate: sourceBuffer.sampleRate,
+      channels: sourceBuffer.numberOfChannels,
+      wavSizeMB: Number((wavBlob.size / (1024 * 1024)).toFixed(2)),
+    });
     const makeFormData = () => {
       const fd = new FormData();
       fd.append('file', wavBlob, 'audio.wav');
@@ -663,6 +746,11 @@ export async function separateViaRemoteServer(
           }
         );
 
+        debugLog('info', `Job asincrono accodato (${queued.jobId})`, {
+          jobId: queued.jobId,
+          endpoint: `${base}/api/jobs`,
+        });
+
         response = await pollAsyncJobUntilDone(
           base,
           queued.jobId,
@@ -676,6 +764,9 @@ export async function separateViaRemoteServer(
         if (!(asyncErr instanceof HttpStatusError && asyncErr.status === 404)) {
           throw asyncErr;
         }
+        debugLog('warn', 'Server locale senza /api/jobs (versione precedente): uso /api/separate senza timeout', {
+          serverUrl: base,
+        });
 
         const startedAt = Date.now();
         let fakePct = 24;
