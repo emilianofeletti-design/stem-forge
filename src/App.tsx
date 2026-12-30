@@ -641,11 +641,6 @@ export default function App() {
         rawExt?: string;
       }
     ) => {
-      // If we don't have a compact original blob (e.g. Tab/Mic PCM capture), encode WAV ONCE
-      // so both the server upload and OPFS backup reuse the exact same Blob without duplicate work.
-      const sharedWavBlob =
-        meta.rawBlob ? undefined : encodeAudioBufferToWav(decoded);
-
       const cached: CachedAudioSource = {
         buffer: decoded,
         title: meta.title,
@@ -653,8 +648,8 @@ export default function App() {
         sourceType: meta.sourceType,
         sourceUrl: meta.sourceUrl,
         thumbnailUrl: meta.thumbnailUrl,
-        rawBlob: meta.rawBlob ?? sharedWavBlob,
-        rawExt: meta.rawBlob ? meta.rawExt ?? '.wav' : '.wav',
+        rawBlob: meta.rawBlob,
+        rawExt: meta.rawExt,
       };
       cachedSourceRef.current = cached;
       setSavedSourceInfo({
@@ -666,7 +661,7 @@ export default function App() {
         duration: decoded.duration,
         savedAt: Date.now(),
       });
-      // Defer OPFS disk backup briefly so it never competes with localhost upload bandwidth/disk I/O
+      // Defer compact OPFS backup briefly so it never competes with initial server upload
       window.setTimeout(() => {
         void saveSourceBackup(
           decoded,
@@ -677,9 +672,10 @@ export default function App() {
             sourceUrl: meta.sourceUrl,
             thumbnailUrl: meta.thumbnailUrl,
           },
-          sharedWavBlob
+          meta.rawBlob,
+          meta.rawExt
         );
-      }, 1800);
+      }, 2000);
       await runSeparation(cached, separationMode, separationEngine);
     },
     [runSeparation, separationMode, separationEngine]
@@ -717,8 +713,8 @@ export default function App() {
         sourceType: restored.meta.sourceType,
         sourceUrl: restored.meta.sourceUrl,
         thumbnailUrl: restored.meta.thumbnailUrl,
-        rawBlob: restored.wavBlob,
-        rawExt: '.wav',
+        rawBlob: restored.rawBlob,
+        rawExt: restored.rawExt,
       };
       cachedSourceRef.current = cached;
       await runSeparation(cached, separationMode, separationEngine, stage1Profile);
@@ -736,12 +732,12 @@ export default function App() {
       triggerBlobDownload(blob, `${safeName}.wav`);
       return;
     }
-    const backup = await getSavedSourceBackupWavBlob();
+    const backup = await getSavedSourceBackupWavBlob(engine.ensureContext());
     if (backup) {
       const safeName = backup.title.replace(/[^\w\s-]/g, '').trim() || 'audio-registrato';
       triggerBlobDownload(backup.blob, `${safeName}.wav`);
     }
-  }, []);
+  }, [engine]);
 
   const handleDiscardSavedSource = useCallback(() => {
     cachedSourceRef.current = null;

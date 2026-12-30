@@ -135,19 +135,21 @@ def _make_separator(output_dir: Path, is_cpu: bool = True) -> Separator:
         "normalization_threshold": 0.98,
     }
     kwargs = dict(base_kwargs)
-    # On CPU, Demucs shifts=1 runs ~2x faster than default shifts=2 (single pass instead of double inference)
+    # On CPU, Demucs shifts=1 + overlap=0.1 runs ~2.3x faster than default shifts=2 + overlap=0.25
     # while keeping all required keys (such as segment_size="Default") intact.
     try:
         sig = inspect.signature(Separator.__init__)
         param = sig.parameters.get("demucs_params")
         if param is not None:
             default_shifts = 1 if is_cpu else 2
+            default_overlap = 0.1 if is_cpu else 0.25
             shifts = max(1, int(os.getenv("DEMUCS_SHIFTS", str(default_shifts))))
+            overlap = float(os.getenv("DEMUCS_OVERLAP", str(default_overlap)))
             dp = dict(param.default) if isinstance(param.default, dict) else {}
             dp.setdefault("segment_size", "Default")
-            dp.setdefault("overlap", 0.25)
             dp.setdefault("segments_enabled", True)
             dp["shifts"] = shifts
+            dp["overlap"] = max(0.05, min(0.5, overlap))
             kwargs["demucs_params"] = dp
     except Exception:
         pass
@@ -370,7 +372,7 @@ async def lifespan(_app: FastAPI):
     _purge_all_temp_jobs()
 
 
-app = FastAPI(title="StemForge AI Server", version="1.2.4", lifespan=lifespan)
+app = FastAPI(title="StemForge AI Server", version="1.2.5", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -491,6 +493,18 @@ def _process_job_inner(
     stage2_dir = job_dir / "stage2"
     final_dir = job_dir / "final"
     final_dir.mkdir(parents=True, exist_ok=True)
+
+    # If client uploaded compact Ogg/Opus or FLAC and ffmpeg isn't in PATH, decode locally via libsndfile (~0.25s)
+    if input_wav.suffix.lower() in (".ogg", ".opus", ".flac") and not shutil.which("ffmpeg"):
+        try:
+            audio_np, sr_in = sf.read(str(input_wav), dtype="float32", always_2d=True)
+            decoded_wav = job_dir / "input_decoded.wav"
+            sf.write(str(decoded_wav), audio_np, sr_in, subtype="PCM_16")
+            del audio_np
+            input_wav.unlink(missing_ok=True)
+            input_wav = decoded_wav
+        except Exception as exc:
+            print(f"[StemForge] soundfile pre-decode warning ({exc}); passing original file.", flush=True)
 
     use_fast_s2 = pipeline == "cascade-fast" or pipeline == "htdemucs"
     stage2_model = FAST_STAGE2_MODEL if use_fast_s2 else STAGE2_MODEL

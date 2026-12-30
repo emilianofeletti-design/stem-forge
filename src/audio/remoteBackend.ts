@@ -13,6 +13,7 @@ import {
 } from './stemSeparator';
 import { encodeAudioBufferToWav } from './wavExporter';
 import { decodeWavFast } from './wavDecoder';
+import { encodeAudioBufferToOggOpus } from './opusEncoder';
 
 export const SERVER_URL_STORAGE_KEY = 'stemforge_ai_server_url';
 export const SERVER_KEY_STORAGE_KEY = 'stemforge_ai_server_key';
@@ -833,29 +834,48 @@ export async function separateViaRemoteServer(
     const normalizedExt = sourceExt
       ? (sourceExt.startsWith('.') ? sourceExt : `.${sourceExt}`).toLowerCase()
       : '.wav';
-    const canReuseOriginal = Boolean(sourceFile && sourceFile.size > 0 && VALID_UPLOAD_EXTS.has(normalizedExt));
+    const isAlreadyCompactCompressed =
+      Boolean(sourceFile && sourceFile.size > 0 && VALID_UPLOAD_EXTS.has(normalizedExt)) &&
+      normalizedExt !== '.wav' &&
+      normalizedExt !== '.flac';
+    const isSmallWav =
+      Boolean(sourceFile && sourceFile.size > 0 && sourceFile.size <= 12 * 1024 * 1024) &&
+      normalizedExt === '.wav';
 
     let uploadBlob: Blob;
     let uploadExt: string;
+    let encodeMs = 0;
 
-    if (canReuseOriginal && sourceFile) {
+    if ((isAlreadyCompactCompressed || isSmallWav) && sourceFile) {
       uploadBlob = sourceFile;
       uploadExt = normalizedExt;
       onProgress?.({
         stage: 'downloading',
-        label: `Invio audio diretto al Server AI (${(uploadBlob.size / (1024 * 1024)).toFixed(1)} MB)...`,
+        label: `Invio audio compatto al Server AI (${(uploadBlob.size / (1024 * 1024)).toFixed(1)} MB)...`,
         percent: 8,
       });
     } else {
       onProgress?.({
         stage: 'analyzing',
-        label: 'Preparazione flusso audio per il Server AI...',
+        label: 'Compressione rapida Opus (192 kbps) per invio 8× più veloce...',
         percent: 6,
       });
-      // Yield 1 tick so progress UI paints immediately before fast Int16Array WAV encoding
       await sleepWithAbort(0, signal);
-      uploadBlob = encodeAudioBufferToWav(sourceBuffer);
-      uploadExt = '.wav';
+
+      const compressed = await encodeAudioBufferToOggOpus(sourceBuffer, 192_000, signal);
+      if (compressed && compressed.blob.size > 0) {
+        uploadBlob = compressed.blob;
+        uploadExt = compressed.ext;
+        encodeMs = compressed.encodeMs;
+      } else if (sourceFile && sourceFile.size > 0 && VALID_UPLOAD_EXTS.has(normalizedExt)) {
+        uploadBlob = sourceFile;
+        uploadExt = normalizedExt;
+      } else {
+        const tWav = performance.now();
+        uploadBlob = encodeAudioBufferToWav(sourceBuffer);
+        uploadExt = '.wav';
+        encodeMs = Math.round(performance.now() - tWav);
+      }
     }
 
     const uploadSizeMB = Number((uploadBlob.size / (1024 * 1024)).toFixed(2));
@@ -869,7 +889,8 @@ export async function separateViaRemoteServer(
       channels: sourceBuffer.numberOfChannels,
       payloadExt: uploadExt,
       payloadSizeMB: uploadSizeMB,
-      reusedOriginalBlob: canReuseOriginal,
+      encodeMs,
+      reusedOriginalBlob: isAlreadyCompactCompressed || isSmallWav,
     });
 
     const makeFormData = () => {
