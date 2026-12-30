@@ -60,6 +60,7 @@ STAGE2_MODEL = os.getenv("STAGE2_MODEL", "BS-Roformer-SW.ckpt")
 FAST_STAGE2_MODEL = os.getenv("FAST_STAGE2_MODEL", "htdemucs_6s.yaml")
 
 ALLOWED_STEMS = {"vocals", "drums", "bass", "guitar", "piano", "other"}
+DOWNLOADABLE_STEMS = ALLOWED_STEMS | {"other_4s"}
 ALLOWED_YT_HOSTS = {
     "youtube.com",
     "www.youtube.com",
@@ -73,7 +74,22 @@ MODEL_DIR.mkdir(parents=True, exist_ok=True)
 JOBS_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def _detect_directml() -> tuple[bool, Optional[str]]:
+    try:
+        import onnxruntime as ort
+
+        providers = ort.get_available_providers()
+        if "DmlExecutionProvider" in providers:
+            return True, "DmlExecutionProvider"
+        if providers:
+            return False, providers[0]
+    except Exception:
+        pass
+    return False, None
+
+
 def _detect_device() -> Dict[str, object]:
+    has_dml, onnx_provider = _detect_directml()
     try:
         import torch
 
@@ -81,10 +97,18 @@ def _detect_device() -> Dict[str, object]:
             return {
                 "device": "cuda",
                 "cuda": True,
+                "directml": False,
+                "onnxProvider": onnx_provider or "CUDAExecutionProvider",
                 "gpuName": torch.cuda.get_device_name(0),
             }
         if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-            return {"device": "mps", "cuda": False, "gpuName": "Apple Silicon MPS"}
+            return {
+                "device": "mps",
+                "cuda": False,
+                "directml": False,
+                "onnxProvider": onnx_provider,
+                "gpuName": "Apple Silicon MPS",
+            }
         # Ensure PyTorch uses multiple cores on CPU-only PCs without oversubscribing HT threads
         try:
             if torch.get_num_threads() < 2:
@@ -93,7 +117,13 @@ def _detect_device() -> Dict[str, object]:
             pass
     except Exception:
         pass
-    return {"device": "cpu", "cuda": False, "gpuName": None}
+    return {
+        "device": "cpu",
+        "cuda": False,
+        "directml": has_dml,
+        "onnxProvider": onnx_provider,
+        "gpuName": "GPU Windows (DirectML)" if has_dml else None,
+    }
 
 
 _jobs_lock = threading.Lock()
@@ -127,7 +157,9 @@ def _cleanup_old_jobs() -> None:
             pass
 
 
-def _make_separator(output_dir: Path, is_cpu: bool = True) -> Separator:
+def _make_separator(
+    output_dir: Path, is_cpu: bool = True, use_directml: bool = False
+) -> Separator:
     base_kwargs: Dict[str, object] = {
         "model_file_dir": str(MODEL_DIR),
         "output_dir": str(output_dir),
@@ -137,6 +169,7 @@ def _make_separator(output_dir: Path, is_cpu: bool = True) -> Separator:
     kwargs = dict(base_kwargs)
     # On CPU, Demucs shifts=1 + overlap=0.1 runs ~2.3x faster than default shifts=2 + overlap=0.25
     # while keeping all required keys (such as segment_size="Default") intact.
+    # On Windows integrated/AMD/Intel GPUs, pass use_directml=True so ONNX models run on DirectML.
     try:
         sig = inspect.signature(Separator.__init__)
         param = sig.parameters.get("demucs_params")
@@ -151,11 +184,19 @@ def _make_separator(output_dir: Path, is_cpu: bool = True) -> Separator:
             dp["shifts"] = shifts
             dp["overlap"] = max(0.05, min(0.5, overlap))
             kwargs["demucs_params"] = dp
+        if use_directml and "use_directml" in sig.parameters:
+            kwargs["use_directml"] = True
     except Exception:
         pass
     try:
         return Separator(**kwargs)
     except Exception as exc:
+        if kwargs.pop("use_directml", None):
+            print(f"[StemForge] DirectML init fallback ({exc}); retrying on CPU.", flush=True)
+            try:
+                return Separator(**kwargs)
+            except Exception:
+                pass
         print(f"[StemForge] Separator demucs_params fallback ({exc}); using defaults.", flush=True)
         return Separator(**base_kwargs)
 
@@ -202,7 +243,11 @@ class HotModelManager:
             if self.device_info.get("device") == "cpu" and self._instances:
                 self._instances.clear()
                 gc.collect()
-            sep = _make_separator(output_dir, is_cpu=(self.device_info.get("device") == "cpu"))
+            sep = _make_separator(
+                output_dir,
+                is_cpu=(self.device_info.get("device") == "cpu"),
+                use_directml=bool(self.device_info.get("directml")),
+            )
             sep.load_model(model_filename=model_filename)
             self._instances[model_filename] = sep
         else:
@@ -372,7 +417,7 @@ async def lifespan(_app: FastAPI):
     _purge_all_temp_jobs()
 
 
-app = FastAPI(title="StemForge AI Server", version="1.2.5", lifespan=lifespan)
+app = FastAPI(title="StemForge Local AI Engine", version="1.2.7", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -609,19 +654,38 @@ def _process_job_inner(
                 ),
             )
 
-    # Fold 6 -> 4 stems cleanly when caller requested 4-stems
+    # Fold 6 -> 4 stems cleanly into other_4s.wav while keeping guitar/piano/other
+    # so upgrading 4 -> 6/8/10 stems happens in <0.5s with ZERO re-upload and ZERO re-separation!
+    extra_six_stems: Dict[str, str] = {}
+    stems_urls: Dict[str, str] = {}
+
     if mode == "4-stems" and "other" in final_paths:
-        other_audio, sr = sf.read(str(final_paths["other"]), dtype="float32", always_2d=True)
-        for extra in ("guitar", "piano"):
-            if extra in final_paths:
-                ex_audio, _ = sf.read(str(final_paths[extra]), dtype="float32", always_2d=True)
-                n = min(len(other_audio), len(ex_audio))
-                other_audio[:n] = np.clip(other_audio[:n] + ex_audio[:n], -1.0, 1.0)
-                del ex_audio
-                final_paths[extra].unlink(missing_ok=True)
-                del final_paths[extra]
-        sf.write(str(final_paths["other"]), other_audio, sr, subtype="PCM_16")
-        del other_audio
+        has_extra = any(k in final_paths for k in ("guitar", "piano"))
+        if has_extra:
+            other_audio, sr = sf.read(str(final_paths["other"]), dtype="float32", always_2d=True)
+            for extra in ("guitar", "piano"):
+                if extra in final_paths:
+                    ex_audio, _ = sf.read(str(final_paths[extra]), dtype="float32", always_2d=True)
+                    n = min(len(other_audio), len(ex_audio))
+                    other_audio[:n] = np.clip(other_audio[:n] + ex_audio[:n], -1.0, 1.0)
+                    del ex_audio
+            other_4s_path = final_dir / "other_4s.wav"
+            sf.write(str(other_4s_path), other_audio, sr, subtype="PCM_16")
+            del other_audio
+
+            for k in ("vocals", "drums", "bass"):
+                if k in final_paths:
+                    stems_urls[k] = f"/api/jobs/{job_id}/{k}.wav"
+            stems_urls["other"] = f"/api/jobs/{job_id}/other_4s.wav"
+
+            extra_six_stems["other"] = f"/api/jobs/{job_id}/other.wav"
+            for extra in ("guitar", "piano"):
+                if extra in final_paths:
+                    extra_six_stems[extra] = f"/api/jobs/{job_id}/{extra}.wav"
+        else:
+            stems_urls = {k: f"/api/jobs/{job_id}/{k}.wav" for k in final_paths}
+    else:
+        stems_urls = {k: f"/api/jobs/{job_id}/{k}.wav" for k in final_paths}
 
     # Read actual sample rate from vocals stem
     ref_path = final_paths.get("vocals") or next(iter(final_paths.values()))
@@ -631,7 +695,7 @@ def _process_job_inner(
     shutil.rmtree(stage1_dir, ignore_errors=True)
     shutil.rmtree(stage2_dir, ignore_errors=True)
 
-    return {
+    payload: Dict[str, object] = {
         "jobId": job_id,
         "sampleRate": info.samplerate,
         "duration": round(info.duration, 3),
@@ -639,8 +703,11 @@ def _process_job_inner(
         "device": manager.device_info["device"],
         "gpuName": manager.device_info["gpuName"],
         "pipeline": pipeline,
-        "stems": {k: f"/api/jobs/{job_id}/{k}.wav" for k in final_paths},
+        "stems": stems_urls,
     }
+    if extra_six_stems:
+        payload["extraSixStems"] = extra_six_stems
+    return payload
 
 
 @app.get("/health")
@@ -650,6 +717,8 @@ def health() -> Dict[str, object]:
         "status": "ok",
         "device": manager.device_info["device"],
         "cuda": manager.device_info["cuda"],
+        "directml": bool(manager.device_info.get("directml", False)),
+        "onnxProvider": manager.device_info.get("onnxProvider"),
         "gpuName": manager.device_info["gpuName"],
         "loadedModels": manager.loaded_models,
         "preloading": manager.preloading,
@@ -767,9 +836,32 @@ def _run_async_job_worker(
         )
 
 
+def _purge_finished_jobs_except(keep_job_id: str) -> None:
+    """Deletes previous finished job folders when a new song starts so disk never accumulates."""
+    with _jobs_lock:
+        active_ids = {
+            jid
+            for jid, info in _jobs_state.items()
+            if jid == keep_job_id or info.get("status") in ("queued", "running")
+        }
+        old_ids = [jid for jid in list(_jobs_state.keys()) if jid not in active_ids]
+        for jid in old_ids:
+            _jobs_state.pop(jid, None)
+
+    for entry in JOBS_DIR.iterdir():
+        try:
+            if entry.name == "_preload" or entry.name in active_ids:
+                continue
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+        except Exception:
+            pass
+
+
 def _enqueue_job(
     input_path: Path, job_id: str, job_dir: Path, pipeline: str, mode: str
 ) -> Dict[str, object]:
+    _purge_finished_jobs_except(job_id)
     now = time.time()
     with _jobs_lock:
         _jobs_state[job_id] = {
@@ -1073,7 +1165,7 @@ async def separate_youtube(
 @app.get("/api/jobs/{job_id}/{stem}.wav")
 def download_stem(job_id: str, stem: str):
     manager.touch()
-    if not JOB_ID_RE.match(job_id) or stem not in ALLOWED_STEMS:
+    if not JOB_ID_RE.match(job_id) or stem not in DOWNLOADABLE_STEMS:
         raise HTTPException(status_code=400, detail="Parametri non validi.")
     wav_path = (JOBS_DIR / job_id / "final" / f"{stem}.wav").resolve()
     if not wav_path.is_file() or JOBS_DIR not in wav_path.parents:

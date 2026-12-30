@@ -10,7 +10,9 @@ import {
   Mic,
   Power,
   Radio,
+  RefreshCw,
   RotateCcw,
+  Scissors,
   Server,
   Settings2,
   Sparkles,
@@ -47,8 +49,8 @@ import {
   type LocalInstallerOs,
 } from '../audio/localLauncher';
 import {
+  DEFAULT_LOCAL_SERVER_URL,
   fetchYouTubeAudioViaLocalServer,
-  isLocalServerUrl,
   type RemotePipeline,
   type RemoteServerHealth,
 } from '../audio/remoteBackend';
@@ -61,22 +63,23 @@ interface SourceInputPanelProps {
   onChangeSeparationEngine: (engine: SeparationEngine) => void;
   stage1Profile: Stage1Profile;
   onChangeStage1Profile: (profile: Stage1Profile) => void;
-  serverUrl: string;
-  serverApiKey: string;
+  trimBeforeSeparate: boolean;
+  onChangeTrimBeforeSeparate: (trim: boolean) => void;
   serverPipeline: RemotePipeline;
   serverHealth: RemoteServerHealth | null;
   serverChecking: boolean;
   localLaunching: boolean;
   localLaunchHint: string | null;
-  onUpdateServerConfig: (url: string, apiKey: string) => void;
   onChangeServerPipeline: (pipeline: RemotePipeline) => void;
   onCheckServer: () => void;
   onLaunchLocalServer: () => void;
   onShutdownLocalServer: () => void;
+  onClearLocalServerConfig: () => void;
   separationProgress: SeparationProgress | null;
   savedSourceInfo: SavedSourceMeta | null;
   hasActiveTrack: boolean;
   onRetrySeparation: () => void;
+  onOpenTrimSavedSource: () => void;
   onDownloadSavedSource: () => void;
   onDiscardSavedSource: () => void;
   errorMessage: string | null;
@@ -133,22 +136,23 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
   onChangeSeparationEngine,
   stage1Profile,
   onChangeStage1Profile,
-  serverUrl,
-  serverApiKey,
+  trimBeforeSeparate,
+  onChangeTrimBeforeSeparate,
   serverPipeline,
   serverHealth,
   serverChecking,
   localLaunching,
   localLaunchHint,
-  onUpdateServerConfig,
   onChangeServerPipeline,
   onCheckServer,
   onLaunchLocalServer,
   onShutdownLocalServer,
+  onClearLocalServerConfig,
   separationProgress,
   savedSourceInfo,
   hasActiveTrack,
   onRetrySeparation,
+  onOpenTrimSavedSource,
   onDownloadSavedSource,
   onDiscardSavedSource,
   errorMessage,
@@ -383,15 +387,15 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
         return;
       }
 
-      // 1b. If the user's local Server AI is online (has yt-dlp built in!), download original stereo audio in ~3s!
-      if (serverHealth?.ok && serverUrl.trim()) {
+      // 1b. If the user's local PC engine is online (has yt-dlp built in!), download original stereo audio in ~3s!
+      if (serverHealth?.ok) {
         try {
-          setYtStatusText('Download diretto audio da YouTube tramite il tuo Server AI locale...');
+          setYtStatusText('Download diretto audio da YouTube tramite PC Locale...');
           const meta = await metaPromise;
           setYtMeta(meta);
           const downloaded = await fetchYouTubeAudioViaLocalServer(
-            serverUrl,
-            serverApiKey,
+            DEFAULT_LOCAL_SERVER_URL,
+            '',
             meta.url
           );
           setYtStatusText(null);
@@ -406,7 +410,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
           });
           return;
         } catch {
-          // Older local server without /api/youtube-audio or yt-dlp blocked -> fall through cleanly
+          // Older local engine without /api/youtube-audio or yt-dlp blocked -> fall through cleanly
           setYtStatusText('Estrazione audio da YouTube...');
         }
       }
@@ -749,6 +753,47 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                 );
               })}
             </div>
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs font-medium text-[#CBD5E1] whitespace-nowrap shrink-0">
+                Tratto:
+              </span>
+              <div
+                role="radiogroup"
+                aria-label="Scegli se separare il brano intero o ritagliare prima un tratto"
+                className="flex items-center gap-1 rounded-md bg-[#0B0D10] p-0.5"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={!trimBeforeSeparate}
+                  disabled={isBusy}
+                  onClick={() => onChangeTrimBeforeSeparate(false)}
+                  className={`rounded px-2 py-1 text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                    !trimBeforeSeparate
+                      ? 'bg-[#22262E] text-white'
+                      : 'text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  Intero
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={trimBeforeSeparate}
+                  disabled={isBusy}
+                  onClick={() => onChangeTrimBeforeSeparate(true)}
+                  title="Scegli Inizio e Fine del tratto prima di avviare la separazione (molto più veloce sui brani lunghi)"
+                  className={`inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                    trimBeforeSeparate
+                      ? 'bg-[#E85D2A]/25 text-[#FBD3C2] ring-1 ring-[#E85D2A]/60'
+                      : 'text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  <Scissors className="h-3 w-3" />
+                  Taglia prima
+                </button>
+              </div>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -766,7 +811,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                 aria-checked={separationEngine === 'server'}
                 disabled={isBusy}
                 onClick={() => onChangeSeparationEngine('server')}
-                title="Modelli caldi in VRAM/RAM sul tuo server GPU (Modal L4 / Docker / RunPod): 0 download nel browser, ~10-15s a brano"
+                title="Motore AI sul tuo PC (CPU multi-core, GPU Windows DirectML o NVIDIA CUDA): zero download nel browser, nessun server esterno"
                 className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
                   separationEngine === 'server'
                     ? 'bg-[#10B981]/25 text-[#A7F3D0] ring-1 ring-[#10B981]/60'
@@ -774,11 +819,11 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                 }`}
               >
                 <Server className="h-3.5 w-3.5" />
-                Server AI (GPU)
+                PC Locale (AI)
                 {serverHealth?.ok && (
                   <span
                     className="h-1.5 w-1.5 rounded-full bg-[#34D399]"
-                    aria-label="Server connesso"
+                    aria-label="PC Locale attivo"
                   />
                 )}
               </button>
@@ -915,31 +960,47 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
           </div>
         )}
 
-        {/* Inline Server AI (PC Locale On-Demand + Server Cloud GPU) */}
+        {/* Inline Local PC AI Engine (1-Click On-Demand, Zero Cloud Servers) */}
         {separationEngine === 'server' && (
           <div className="flex flex-col gap-3 border-t border-white/[0.06] pt-2.5">
-            {/* Row 1: On-Demand Local PC Server (Zero PowerShell, Zero Auto-Start, Auto-Shutdown) */}
+            {/* Row 1: On-Demand Local PC Engine (Zero PowerShell, Zero Auto-Start, Auto-Shutdown) */}
             <div className="flex flex-col gap-2 rounded-md border border-white/[0.07] bg-[#0B0D10] p-3 lg:flex-row lg:items-center lg:justify-between">
               <div className="flex flex-wrap items-center gap-2">
-                {!(serverHealth?.ok && (serverHealth.localMode || isLocalServerUrl(serverUrl))) ? (
-                  <button
-                    type="button"
-                    disabled={localLaunching || isBusy}
-                    onClick={onLaunchLocalServer}
-                    className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#10B981] px-3 text-xs font-semibold text-[#052E16] transition-colors hover:bg-[#34D399] disabled:opacity-60 whitespace-nowrap shrink-0"
-                  >
-                    {localLaunching ? (
-                      <>
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        Avvio Server Locale...
-                      </>
-                    ) : (
-                      <>
-                        <Power className="h-3.5 w-3.5" />
-                        Avvia Server Locale
-                      </>
-                    )}
-                  </button>
+                {!serverHealth?.ok ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={localLaunching || isBusy}
+                      onClick={onLaunchLocalServer}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#10B981] px-3 text-xs font-semibold text-[#052E16] transition-colors hover:bg-[#34D399] disabled:opacity-60 whitespace-nowrap shrink-0"
+                    >
+                      {localLaunching ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          Avvio PC Locale...
+                        </>
+                      ) : (
+                        <>
+                          <Power className="h-3.5 w-3.5" />
+                          Avvia PC Locale
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={serverChecking || localLaunching}
+                      onClick={onCheckServer}
+                      title="Controlla se il motore AI locale è già attivo sul tuo computer"
+                      className="inline-flex h-8 items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#181C22] px-2.5 text-[11px] font-medium text-[#E2E8F0] transition-colors hover:border-[#10B981]/50 hover:text-white disabled:opacity-50 whitespace-nowrap shrink-0"
+                    >
+                      {serverChecking ? (
+                        <Loader2 className="h-3 w-3 animate-spin text-[#34D399]" />
+                      ) : (
+                        <RefreshCw className="h-3 w-3 text-[#94A3B8]" />
+                      )}
+                      Verifica
+                    </button>
+                  </>
                 ) : (
                   <>
                     <span className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#10B981]/15 px-2.5 text-xs font-medium text-[#6EE7B7] ring-1 ring-[#10B981]/40 whitespace-nowrap shrink-0">
@@ -953,7 +1014,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                         type="button"
                         disabled={isBusy}
                         onClick={onShutdownLocalServer}
-                        title="Spegni subito il server locale per liberare RAM/GPU (altrimenti si spegne da solo 10 min dopo la chiusura)"
+                        title="Spegni subito il motore locale per liberare RAM/GPU (altrimenti si spegne da solo 20 min dopo la chiusura)"
                         className="inline-flex h-8 items-center gap-1 rounded-md border border-white/[0.1] bg-[#14171C] px-2.5 text-[11px] font-medium text-[#CBD5E1] transition-colors hover:border-white/25 hover:text-white disabled:opacity-50 whitespace-nowrap shrink-0"
                       >
                         <Power className="h-3 w-3" />
@@ -964,7 +1025,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                 )}
 
                 <span className="text-[11px] text-[#8A94A3]">
-                  Nessun avvio automatico sul PC · si accende solo qui e si spegne da solo dopo 10 min.
+                  Gira solo sul tuo PC · nessun avvio automatico · si spegne da solo dopo 20 min.
                 </span>
               </div>
 
@@ -975,7 +1036,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => downloadStandaloneLocalInstaller(detectedOs)}
-                  title="Scarica un singolo file da aprire con doppio clic: configura Python, modelli e link stemforge:// una sola volta"
+                  title="Scarica un singolo file da aprire con doppio clic: configura Python, DirectML/CUDA e link stemforge:// una sola volta"
                   className="inline-flex h-8 items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#181C22] px-2.5 text-[11px] font-medium text-[#E2E8F0] transition-colors hover:border-[#10B981]/50 hover:text-white whitespace-nowrap shrink-0"
                 >
                   <Download className="h-3.5 w-3.5 text-[#34D399]" />
@@ -1001,7 +1062,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                     setShowUninstallPanel((v) => !v);
                     setShowAllOsInstallers(false);
                   }}
-                  title="Scarica lo script per rimuovere completamente server locale, protocollo stemforge:// e tutti i modelli AI dal disco"
+                  title="Scarica lo script per rimuovere completamente motore locale, protocollo stemforge:// e tutti i modelli AI dal disco"
                   className={`inline-flex h-8 items-center gap-1 rounded-md px-2 text-[11px] transition-colors whitespace-nowrap shrink-0 ${
                     showUninstallPanel
                       ? 'bg-[#DC2626]/20 text-[#FCA5A5]'
@@ -1052,14 +1113,14 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
               <div className="flex flex-col gap-2 rounded-md border border-[#DC2626]/30 bg-[#DC2626]/[0.07] px-3 py-2.5 text-[11px] text-[#FECACA]">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span>
-                    Rimozione completa con doppio clic: arresta il server, elimina il protocollo <code className="text-white">stemforge://</code>, l’ambiente Python e <strong>tutti i modelli AI scaricati</strong>.
+                    Rimozione completa con doppio clic: arresta il motore locale, elimina il protocollo <code className="text-white">stemforge://</code>, l’ambiente Python e <strong>tutti i modelli AI scaricati</strong>.
                   </span>
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => {
                         downloadStandaloneLocalUninstaller('windows');
-                        if (isLocalServerUrl(serverUrl)) onUpdateServerConfig('', '');
+                        onClearLocalServerConfig();
                       }}
                       className="inline-flex items-center gap-1 rounded border border-[#DC2626]/40 bg-[#14171C] px-2.5 py-1 text-[11px] font-medium text-[#FCA5A5] hover:border-[#EF4444] hover:text-white whitespace-nowrap shrink-0"
                     >
@@ -1070,7 +1131,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                       type="button"
                       onClick={() => {
                         downloadStandaloneLocalUninstaller('mac');
-                        if (isLocalServerUrl(serverUrl)) onUpdateServerConfig('', '');
+                        onClearLocalServerConfig();
                       }}
                       className="inline-flex items-center gap-1 rounded border border-[#DC2626]/40 bg-[#14171C] px-2.5 py-1 text-[11px] font-medium text-[#FCA5A5] hover:border-[#EF4444] hover:text-white whitespace-nowrap shrink-0"
                     >
@@ -1081,7 +1142,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                       type="button"
                       onClick={() => {
                         downloadStandaloneLocalUninstaller('linux');
-                        if (isLocalServerUrl(serverUrl)) onUpdateServerConfig('', '');
+                        onClearLocalServerConfig();
                       }}
                       className="inline-flex items-center gap-1 rounded border border-[#DC2626]/40 bg-[#14171C] px-2.5 py-1 text-[11px] font-medium text-[#FCA5A5] hover:border-[#EF4444] hover:text-white whitespace-nowrap shrink-0"
                     >
@@ -1118,56 +1179,14 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
               </div>
             )}
 
-            {/* Row 2: Server URL (localhost:8000 or Cloud GPU Modal / Docker) */}
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (!serverChecking && serverUrl.trim()) onCheckServer();
-              }}
-              className="grid grid-cols-1 gap-2 md:grid-cols-[1fr_200px_auto]"
-            >
-              <input
-                type="url"
-                inputMode="url"
-                value={serverUrl}
-                onChange={(e) => onUpdateServerConfig(e.target.value, serverApiKey)}
-                placeholder="http://localhost:8000 oppure URL cloud (es. https://...modal.run)"
-                aria-label="URL Server AI"
-                className="h-9 w-full rounded-md border border-white/[0.1] bg-[#0B0D10] px-3 font-mono text-xs text-[#F8FAFC] placeholder-[#64748B] focus:border-[#10B981] focus:outline-none"
-              />
-              <input
-                type="password"
-                autoComplete="off"
-                value={serverApiKey}
-                onChange={(e) => onUpdateServerConfig(serverUrl, e.target.value)}
-                placeholder="API Key (opzionale)"
-                aria-label="API Key Server AI opzionale"
-                className="h-9 w-full rounded-md border border-white/[0.1] bg-[#0B0D10] px-3 font-mono text-xs text-[#F8FAFC] placeholder-[#64748B] focus:border-[#10B981] focus:outline-none"
-              />
-              <button
-                type="submit"
-                disabled={serverChecking || !serverUrl.trim()}
-                className="inline-flex h-9 items-center justify-center gap-1.5 rounded-md border border-white/[0.12] bg-[#181C22] px-3.5 text-xs font-medium text-[#E2E8F0] transition-colors hover:border-[#10B981]/50 hover:text-white disabled:opacity-50 whitespace-nowrap shrink-0"
-              >
-                {serverChecking ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#34D399]" />
-                    Verifica...
-                  </>
-                ) : (
-                  'Verifica'
-                )}
-              </button>
-            </form>
-
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="font-medium text-[#CBD5E1] whitespace-nowrap shrink-0">
-                  Pipeline server:
+                  Pipeline PC locale:
                 </span>
                 <div
                   role="radiogroup"
-                  aria-label="Pipeline AI sul server"
+                  aria-label="Pipeline AI sul PC locale"
                   className="flex items-center gap-1 rounded-md bg-[#0B0D10] p-0.5"
                 >
                   <button
@@ -1190,6 +1209,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                     aria-checked={serverPipeline === 'cascade-fast'}
                     disabled={isBusy}
                     onClick={() => onChangeServerPipeline('cascade-fast')}
+                    title="2 passaggi: Voce UVR (accelerata DirectML su Windows) + HTDemucs strumenti"
                     className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
                       serverPipeline === 'cascade-fast'
                         ? 'bg-[#22262E] text-white ring-1 ring-white/20'
@@ -1204,7 +1224,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                     aria-checked={serverPipeline === 'htdemucs'}
                     disabled={isBusy}
                     onClick={() => onChangeServerPipeline('htdemucs')}
-                    title="Singolo passaggio HTDemucs 6-stem: circa 2x piu veloce sui PC senza GPU NVIDIA"
+                    title="Singolo passaggio HTDemucs 6-stem: circa 2x più veloce sui PC senza GPU NVIDIA"
                     className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
                       serverPipeline === 'htdemucs'
                         ? 'bg-[#0EA5E9]/25 text-[#BAE6FD] ring-1 ring-[#0EA5E9]/45'
@@ -1219,7 +1239,11 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
               <div className="text-right">
                 {serverHealth?.ok ? (
                   <span className="font-mono text-[#6EE7B7]">
-                    {serverHealth.cuda ? 'CUDA' : serverHealth.device.toUpperCase()}
+                    {serverHealth.cuda
+                      ? 'CUDA'
+                      : serverHealth.directml
+                        ? 'DIRECTML'
+                        : serverHealth.device.toUpperCase()}
                     {serverHealth.gpuName ? ` · ${serverHealth.gpuName}` : ''}
                     {serverHealth.preloading
                       ? ' · caricamento modelli...'
@@ -1229,7 +1253,7 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
                   <span className="text-[#FCA5A5]">{serverHealth.error}</span>
                 ) : (
                   <span className="text-[#7E8898]">
-                    Cloud serverless GPU: <code className="text-[#CBD5E1]">modal deploy backend/modal_app.py</code>
+                    Elaborazione 100% sul tuo computer · nessun server esterno
                   </span>
                 )}
               </div>
@@ -1240,14 +1264,14 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.05] pt-2 text-[11px] text-[#8A94A3]">
           <span>
             {activeModeCfg.description}
-            {separationMode === '4-stems' && ' · predefinito (risepara in 6/8/10 stem dopo)'}
+            {separationMode === '4-stems' && ' · predefinito (espandi a 6/8/10 stem istantaneamente dopo)'}
           </span>
           <div className="flex flex-wrap items-center gap-2">
             <span>
               {separationEngine === 'server'
                 ? serverHealth?.ok
-                  ? `Server AI attivo (${serverHealth.gpuName || serverHealth.device.toUpperCase()}) · zero download nel browser`
-                  : 'Incolla l’URL del server deployato da /backend/ per separare in ~10–15s su GPU'
+                  ? `PC Locale attivo (${serverHealth.gpuName || serverHealth.device.toUpperCase()}) · zero download nel browser`
+                  : 'Clicca "Avvia PC Locale" (o installalo una sola volta con il file qui sopra)'
                 : separationEngine === 'cascade-fast' || separationEngine === 'cascade'
                   ? (() => {
                       const s1Ready =
@@ -1645,6 +1669,15 @@ export const SourceInputPanel: React.FC<SourceInputPanelProps> = ({
             >
               <RotateCcw className="h-3.5 w-3.5" />
               Riprova separazione
+            </button>
+            <button
+              type="button"
+              onClick={onOpenTrimSavedSource}
+              title="Scegli Inizio e Fine per separare solo la parte che ti serve"
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#E85D2A]/50 bg-[#E85D2A]/15 px-3 text-xs font-semibold text-[#FBD3C2] transition-colors hover:bg-[#E85D2A]/25 whitespace-nowrap shrink-0"
+            >
+              <Scissors className="h-3.5 w-3.5" />
+              Taglia tratto
             </button>
             <button
               type="button"

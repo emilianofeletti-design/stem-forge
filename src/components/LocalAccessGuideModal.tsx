@@ -85,7 +85,7 @@ export const LocalAccessGuideModal: React.FC<LocalAccessGuideModalProps> = ({
         {!isDenied ? (
           <div className="mt-5 flex flex-col gap-4">
             <p className="text-sm leading-relaxed text-[#CBD5E1]">
-              Per usare il server installato sul tuo computer, il browser chiede una
+              Per usare il motore AI installato sul tuo computer, il browser chiede una
               conferma di sicurezza la prima volta.
             </p>
 
@@ -179,7 +179,7 @@ export const LocalAccessGuideModal: React.FC<LocalAccessGuideModalProps> = ({
             onClick={onSwitchToBrowserEngine}
             className="inline-flex h-10 items-center justify-center rounded-lg border border-white/[0.1] bg-[#181C22] px-3.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-white/20 hover:text-white"
           >
-            Usa motore nel browser (senza server)
+            Usa motore nel browser (solo browser)
           </button>
 
           <button

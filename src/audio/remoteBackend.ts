@@ -25,6 +25,8 @@ export interface RemoteServerHealth {
   ok: boolean;
   device: string;
   cuda: boolean;
+  directml?: boolean;
+  onnxProvider?: string | null;
   gpuName: string | null;
   loadedModels: string[];
   preloading?: boolean;
@@ -126,6 +128,12 @@ interface RemoteSixStems {
   gpuName: string | null;
   elapsedSec: number;
   hasSixStems: boolean;
+  jobId?: string;
+  extraSixStemUrls?: {
+    guitar?: string;
+    piano?: string;
+    other?: string;
+  };
   stems: {
     vocals: AudioBuffer;
     drums: AudioBuffer;
@@ -165,9 +173,15 @@ export function isValidServerUrl(raw: string): boolean {
 
 export function getSavedServerConfig(): { url: string; apiKey: string } {
   try {
+    const saved = localStorage.getItem(SERVER_URL_STORAGE_KEY) || '';
+    if (saved && !isLocalServerUrl(saved)) {
+      localStorage.removeItem(SERVER_URL_STORAGE_KEY);
+      localStorage.removeItem(SERVER_KEY_STORAGE_KEY);
+      return { url: '', apiKey: '' };
+    }
     return {
-      url: localStorage.getItem(SERVER_URL_STORAGE_KEY) || '',
-      apiKey: localStorage.getItem(SERVER_KEY_STORAGE_KEY) || '',
+      url: saved,
+      apiKey: '',
     };
   } catch {
     return { url: '', apiKey: '' };
@@ -194,19 +208,20 @@ export function saveServerConfig(url: string, apiKey: string): void {
 }
 
 export async function checkRemoteServerHealth(
-  rawUrl: string,
+  rawUrl = DEFAULT_LOCAL_SERVER_URL,
   timeoutMs = 8000
 ): Promise<RemoteServerHealth> {
-  const base = normalizeServerUrl(rawUrl);
+  const base = normalizeServerUrl(rawUrl || DEFAULT_LOCAL_SERVER_URL);
   if (!isValidServerUrl(base)) {
     return {
       ok: false,
       device: 'unknown',
       cuda: false,
+      directml: false,
       gpuName: null,
       loadedModels: [],
       latencyMs: 0,
-      error: 'Inserisci un URL valido (es. https://...modal.run oppure http://localhost:8000).',
+      error: 'Indirizzo motore locale non valido (atteso http://localhost:8000).',
     };
   }
 
@@ -228,16 +243,19 @@ export async function checkRemoteServerHealth(
         ok: false,
         device: 'unknown',
         cuda: false,
+        directml: false,
         gpuName: null,
         loadedModels: [],
         latencyMs,
-        error: `Il server ha risposto con errore HTTP ${res.status}.`,
+        error: `Il motore PC locale ha risposto con errore HTTP ${res.status}.`,
       };
     }
     const data = (await res.json()) as {
       status?: string;
       device?: string;
       cuda?: boolean;
+      directml?: boolean;
+      onnxProvider?: string | null;
       gpuName?: string | null;
       loadedModels?: string[];
       preloading?: boolean;
@@ -253,16 +271,20 @@ export async function checkRemoteServerHealth(
         ok: false,
         device: data.device || 'unknown',
         cuda: Boolean(data.cuda),
+        directml: Boolean(data.directml),
+        onnxProvider: data.onnxProvider ?? null,
         gpuName: data.gpuName ?? null,
         loadedModels: Array.isArray(data.loadedModels) ? data.loadedModels : [],
         latencyMs,
-        error: 'Risposta /health non valida dal server.',
+        error: 'Risposta /health non valida dal motore PC locale.',
       };
     }
     return {
       ok: true,
       device: data.device || 'cpu',
       cuda: Boolean(data.cuda),
+      directml: Boolean(data.directml),
+      onnxProvider: data.onnxProvider ?? null,
       gpuName: data.gpuName ?? null,
       loadedModels: Array.isArray(data.loadedModels) ? data.loadedModels : [],
       preloading: Boolean(data.preloading),
@@ -285,14 +307,15 @@ export async function checkRemoteServerHealth(
       ok: false,
       device: 'unknown',
       cuda: false,
+      directml: false,
       gpuName: null,
       loadedModels: [],
       latencyMs,
       error: isTimeout
-        ? 'Timeout connessione: il server GPU potrebbe essere in avvio a freddo, riprova tra qualche secondo.'
+        ? 'Timeout connessione: il motore PC locale si sta ancora avviando, riprova tra qualche secondo.'
         : perm === 'denied'
           ? LOOPBACK_DENIED_MESSAGE
-          : 'Server non raggiungibile. Se usi il PC locale clicca "Avvia Server Locale" oppure verifica che Chrome consenta "Accesso alla rete locale".',
+          : 'Motore PC locale spento o non raggiungibile. Clicca "Avvia PC Locale" qui sopra.',
     };
   } finally {
     window.clearTimeout(timer);
@@ -387,6 +410,7 @@ interface RemoteSeparatePayload {
   gpuName: string | null;
   pipeline: string;
   stems: Record<string, string>;
+  extraSixStems?: Record<string, string>;
 }
 
 interface RemoteJobStatusPayload {
@@ -609,7 +633,7 @@ function postBodyWithUploadProgress<T>(
           new Error(
             perm === 'denied'
               ? LOOPBACK_DENIED_MESSAGE
-              : 'Connessione al server AI interrotta. Verifica che il server sia attivo e che Chrome consenta "Accesso alla rete locale".'
+              : 'Connessione al motore PC locale interrotta. Verifica che sia attivo ("Avvia PC Locale") e che Chrome consenta "Accesso alla rete locale".'
           )
         );
       })();
@@ -792,6 +816,70 @@ const VALID_UPLOAD_EXTS = new Set([
   '.aac',
 ]);
 
+async function fetchAndDecodeStemWav(
+  audioCtx: BaseAudioContext,
+  base: string,
+  stemKey: string,
+  stemPath: string,
+  signal?: AbortSignal
+): Promise<AudioBuffer> {
+  const url = /^https?:\/\//i.test(stemPath) ? stemPath : `${base}${stemPath}`;
+  let bytes: ArrayBuffer | null = null;
+  let lastErr: unknown = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await fetch(url, withLoopbackFetchInit(url, { signal }));
+      if (!res.ok) {
+        throw new HttpStatusError(
+          `Impossibile scaricare lo stem "${stemKey}" dal server (HTTP ${res.status}).`,
+          res.status
+        );
+      }
+      bytes = await res.arrayBuffer();
+      break;
+    } catch (err) {
+      lastErr = err;
+      if (signal?.aborted) throw err;
+      if (err instanceof HttpStatusError && err.status === 404) throw err;
+      if (attempt < 3) {
+        debugLog('warn', `Retry download stem "${stemKey}" (tentativo ${attempt + 1}/3)`, {
+          url,
+        });
+        await sleepWithAbort(700, signal);
+      }
+    }
+  }
+  if (!bytes) {
+    throw lastErr instanceof Error
+      ? lastErr
+      : new Error(`Impossibile scaricare lo stem "${stemKey}" dal server.`);
+  }
+  const tDec = performance.now();
+  const decoded = await decodeWavFast(audioCtx, bytes);
+  debugLog('info', `Stem "${stemKey}" pronto`, {
+    sizeMB: Number((bytes.byteLength / (1024 * 1024)).toFixed(2)),
+    decodeMs: Math.round(performance.now() - tDec),
+  });
+  return decoded;
+}
+
+function fireAndForgetDeleteServerJob(base: string, jobId: string, apiKey: string): void {
+  if (!jobId) return;
+  const delHeaders: Record<string, string> = {};
+  if (apiKey.trim()) {
+    delHeaders.Authorization = `Bearer ${apiKey.trim()}`;
+  }
+  void fetch(
+    `${base}/api/jobs/${jobId}`,
+    withLoopbackFetchInit(base, {
+      method: 'DELETE',
+      headers: delHeaders,
+    })
+  ).catch(() => {
+    // Ignore on older servers; TTL/shutdown cleanup will handle it
+  });
+}
+
 export async function separateViaRemoteServer(
   sourceBuffer: AudioBuffer,
   audioCtx: BaseAudioContext,
@@ -808,10 +896,10 @@ export async function separateViaRemoteServer(
     sourceExt,
   } = options;
 
-  const base = normalizeServerUrl(serverUrl);
+  const base = normalizeServerUrl(serverUrl || DEFAULT_LOCAL_SERVER_URL);
   if (!isValidServerUrl(base)) {
     throw new Error(
-      'Configura prima l’URL del Server AI (GPU) nel pannello motore qui sopra.'
+      'Avvia prima il motore "PC Locale (AI)" nel pannello qui sopra.'
     );
   }
 
@@ -819,15 +907,88 @@ export async function separateViaRemoteServer(
   const serverMode: '4-stems' | '6-stems' = mode === '4-stems' ? '4-stems' : '6-stems';
   const cacheKey = `${base}|${pipeline}|${serverMode}`;
   const sixCacheKey = `${base}|${pipeline}|6-stems`;
+  const fourCacheKey = `${base}|${pipeline}|4-stems`;
 
   let trackMap = remoteTrackCache.get(sourceBuffer);
   // Reuse cached 6-stem output even when switching down to 4-stems!
   let sixResult = trackMap?.get(sixCacheKey) ?? trackMap?.get(cacheKey);
 
+  // Instant upgrade 4 -> 6/8/10 stems WITHOUT re-uploading or re-running AI:
+  // download ONLY guitar, piano, and pure 6-stem other from the already-computed server job!
+  if (!sixResult && serverMode === '6-stems') {
+    const cachedFour = trackMap?.get(fourCacheKey);
+    const extras = cachedFour?.extraSixStemUrls;
+    if (cachedFour && extras && (extras.guitar || extras.piano)) {
+      const extraEntries = (['guitar', 'piano', 'other'] as const)
+        .filter((k) => Boolean(extras[k]))
+        .map((k) => [k, extras[k]!] as const);
+      try {
+        onProgress?.({
+          stage: 'downloading',
+          label: 'Caricamento istantaneo Chitarra e Piano già separati sul server (nessun nuovo invio)...',
+          percent: 65,
+        });
+        debugLog('info', 'Upgrade 4->6 stem senza reinvio: download soli stem mancanti', {
+          jobId: cachedFour.jobId,
+          keys: extraEntries.map(([k]) => k),
+        });
+        const fetched: Partial<Record<'guitar' | 'piano' | 'other', AudioBuffer>> = {};
+        let idx = 0;
+        for (const [k, path] of extraEntries) {
+          if (signal?.aborted) {
+            throw new DOMException('Separazione annullata', 'AbortError');
+          }
+          onProgress?.({
+            stage: 'downloading',
+            label: `Download stem "${k}" già pronto (${idx + 1}/${extraEntries.length})...`,
+            percent: Math.round(68 + (idx / extraEntries.length) * 18),
+          });
+          fetched[k] = await fetchAndDecodeStemWav(audioCtx, base, k, path, signal);
+          idx += 1;
+          await sleepWithAbort(16, signal);
+        }
+
+        const makeSilent = () =>
+          audioCtx.createBuffer(2, cachedFour.stems.vocals.length, cachedFour.sampleRate);
+
+        sixResult = {
+          sampleRate: cachedFour.sampleRate,
+          device: cachedFour.device,
+          gpuName: cachedFour.gpuName,
+          elapsedSec: cachedFour.elapsedSec,
+          hasSixStems: true,
+          stems: {
+            vocals: cachedFour.stems.vocals,
+            drums: cachedFour.stems.drums,
+            bass: cachedFour.stems.bass,
+            other: fetched.other ?? cachedFour.stems.other,
+            guitar: fetched.guitar ?? makeSilent(),
+            piano: fetched.piano ?? makeSilent(),
+          },
+        };
+        trackMap?.set(sixCacheKey, sixResult);
+        // All 6 stems are now in browser RAM: free the server's temp WAVs right away!
+        if (cachedFour.jobId) {
+          fireAndForgetDeleteServerJob(base, cachedFour.jobId, apiKey);
+          cachedFour.extraSixStemUrls = undefined;
+        }
+      } catch (upgradeErr) {
+        if (upgradeErr instanceof DOMException && upgradeErr.name === 'AbortError') {
+          throw upgradeErr;
+        }
+        // Server was restarted or job expired -> fall through to run a fresh separation cleanly
+        debugLog('warn', 'Stem extra scaduti sul server: rieseguo separazione 6 stem', {
+          jobId: cachedFour.jobId,
+        });
+        cachedFour.extraSixStemUrls = undefined;
+      }
+    }
+  }
+
   if (sixResult) {
     onProgress?.({
       stage: 'finalizing',
-      label: `Riconfigurazione istantanea da stem Server AI in memoria (${activeStems.length} stem)...`,
+      label: `Riconfigurazione istantanea da stem in memoria (${activeStems.length} stem)...`,
       percent: 78,
     });
   } else {
@@ -851,7 +1012,7 @@ export async function separateViaRemoteServer(
       uploadExt = normalizedExt;
       onProgress?.({
         stage: 'downloading',
-        label: `Invio audio compatto al Server AI (${(uploadBlob.size / (1024 * 1024)).toFixed(1)} MB)...`,
+        label: `Invio audio compatto al PC Locale (${(uploadBlob.size / (1024 * 1024)).toFixed(1)} MB)...`,
         percent: 8,
       });
     } else {
@@ -925,14 +1086,14 @@ export async function separateViaRemoteServer(
       const onUploadProg = (frac: number) => {
         onProgress?.({
           stage: 'downloading',
-          label: `Invio audio al Server AI (${Math.round(frac * 100)}% · ${uploadSizeMB} MB)...`,
+          label: `Invio audio al PC Locale (${Math.round(frac * 100)}% · ${uploadSizeMB} MB)...`,
           percent: Math.round(8 + frac * 10),
         });
       };
       const onUploadDone = () => {
         onProgress?.({
           stage: 'separating',
-          label: 'Audio ricevuto dal server: avvio separazione...',
+          label: 'Audio ricevuto dal PC Locale: avvio separazione...',
           percent: 19,
         });
       };
@@ -1040,7 +1201,7 @@ export async function separateViaRemoteServer(
 
       onProgress?.({
         stage: 'downloading',
-        label: `Download stem dal server (${response.elapsedSec}s su ${response.gpuName || response.device.toUpperCase()})...`,
+        label: `Caricamento stem nel mixer (${response.elapsedSec}s su ${response.gpuName || response.device.toUpperCase()})...`,
         percent: 76,
       });
 
@@ -1057,51 +1218,13 @@ export async function separateViaRemoteServer(
           throw new DOMException('Separazione annullata', 'AbortError');
         }
         const stemPath = response.stems[key];
-        const url = /^https?:\/\//i.test(stemPath) ? stemPath : `${base}${stemPath}`;
         onProgress?.({
           stage: 'downloading',
           label: `Download stem "${key}" (${completed + 1}/${presentKeys.length})...`,
           percent: Math.round(76 + (completed / presentKeys.length) * 14),
         });
 
-        let bytes: ArrayBuffer | null = null;
-        let lastErr: unknown = null;
-        for (let attempt = 1; attempt <= 3; attempt++) {
-          try {
-            const res = await fetch(
-              url,
-              withLoopbackFetchInit(url, { signal })
-            );
-            if (!res.ok) {
-              throw new Error(
-                `Impossibile scaricare lo stem "${key}" dal server (HTTP ${res.status}).`
-              );
-            }
-            bytes = await res.arrayBuffer();
-            break;
-          } catch (err) {
-            lastErr = err;
-            if (signal?.aborted) throw err;
-            if (attempt < 3) {
-              debugLog('warn', `Retry download stem "${key}" (tentativo ${attempt + 1}/3)`, {
-                url,
-              });
-              await sleepWithAbort(700, signal);
-            }
-          }
-        }
-        if (!bytes) {
-          throw lastErr instanceof Error
-            ? lastErr
-            : new Error(`Impossibile scaricare lo stem "${key}" dal server.`);
-        }
-
-        const tDec = performance.now();
-        decodedMap[key] = await decodeWavFast(audioCtx, bytes);
-        debugLog('info', `Stem "${key}" pronto`, {
-          sizeMB: Number((bytes.byteLength / (1024 * 1024)).toFixed(2)),
-          decodeMs: Math.round(performance.now() - tDec),
-        });
+        decodedMap[key] = await fetchAndDecodeStemWav(audioCtx, base, key, stemPath, signal);
         completed += 1;
         onProgress?.({
           stage: 'downloading',
@@ -1114,23 +1237,18 @@ export async function separateViaRemoteServer(
 
       debugLog('info', 'Tutti gli stem decodificati, preparazione mixer...', {
         decodedKeys: Object.keys(decodedMap),
+        hasExtraSixStemsOnServer: Boolean(response.extraSixStems),
       });
 
-      // Immediately free temporary WAV files on the user's server disk now that stems are in RAM
-      if (response.jobId) {
-        const delHeaders: Record<string, string> = {};
-        if (apiKey.trim()) {
-          delHeaders.Authorization = `Bearer ${apiKey.trim()}`;
-        }
-        void fetch(
-          `${base}/api/jobs/${response.jobId}`,
-          withLoopbackFetchInit(base, {
-            method: 'DELETE',
-            headers: delHeaders,
-          })
-        ).catch(() => {
-          // Ignore on older servers; TTL/shutdown cleanup will handle it
-        });
+      const hasExtraSixOnServer = Boolean(
+        response.extraSixStems &&
+          (response.extraSixStems.guitar || response.extraSixStems.piano)
+      );
+
+      // Immediately free server temp WAVs once we have all 6 stems (or no extra stems are held for 4->6 upgrade).
+      // When extraSixStems is kept for instant 4->6/8/10 upgrade, the server auto-purges it on next track or shutdown!
+      if (response.jobId && !hasExtraSixOnServer) {
+        fireAndForgetDeleteServerJob(base, response.jobId, apiKey);
       }
 
       const refBuf =
@@ -1150,6 +1268,14 @@ export async function separateViaRemoteServer(
         gpuName: response.gpuName,
         elapsedSec: response.elapsedSec,
         hasSixStems,
+        jobId: response.jobId,
+        extraSixStemUrls: hasExtraSixOnServer
+          ? {
+              guitar: response.extraSixStems?.guitar,
+              piano: response.extraSixStems?.piano,
+              other: response.extraSixStems?.other,
+            }
+          : undefined,
         stems: {
           vocals: decodedMap.vocals ?? makeSilent(),
           drums: decodedMap.drums ?? makeSilent(),
@@ -1257,7 +1383,7 @@ export async function separateViaRemoteServer(
 
   onProgress?.({
     stage: 'finalizing',
-    label: `Pronto nel mixer (${sixResult.elapsedSec}s su server)`,
+    label: `Pronto nel mixer (${sixResult.elapsedSec}s su PC Locale)`,
     percent: 100,
   });
 

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Scissors } from 'lucide-react';
 import {
   ALL_STEM_IDS,
   EQ_PRESETS,
@@ -30,7 +31,6 @@ import {
   LOOPBACK_DENIED_MESSAGE,
   checkRemoteServerHealth,
   getSavedServerConfig,
-  isLocalServerUrl,
   queryLoopbackPermissionState,
   saveServerConfig,
   sendServerHeartbeat,
@@ -56,7 +56,13 @@ import {
   triggerBlobDownload,
 } from './audio/wavExporter';
 import { decodeWavFast } from './audio/wavDecoder';
+import {
+  formatShortDuration,
+  isFullAudioRange,
+  sliceAudioBuffer,
+} from './audio/audioSlice';
 import { SourceInputPanel } from './components/SourceInputPanel';
+import { AudioTrimPanel } from './components/AudioTrimPanel';
 import { LocalAccessGuideModal } from './components/LocalAccessGuideModal';
 import { TransportBar, formatTimecode } from './components/TransportBar';
 import { WaveformCanvas } from './components/WaveformCanvas';
@@ -88,16 +94,21 @@ export default function App() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  // Active audio buffer currently separated (full track or a trimmed Start->End slice)
   const cachedSourceRef = useRef<CachedAudioSource | null>(null);
+  // Always keeps the FULL un-trimmed audio so the user can re-trim any section without re-uploading
+  const fullSourceRef = useRef<CachedAudioSource | null>(null);
 
   const [separationMode, setSeparationMode] = useState<SeparationMode>('4-stems');
   const [separationEngine, setSeparationEngine] = useState<SeparationEngine>(() =>
     getSavedServerConfig().url ? 'server' : 'cascade-fast'
   );
   const [stage1Profile, setStage1Profile] = useState<Stage1Profile>('metal');
-  const [serverConfig, setServerConfig] = useState<{ url: string; apiKey: string }>(() =>
-    getSavedServerConfig()
-  );
+  const [trimBeforeSeparate, setTrimBeforeSeparate] = useState(false);
+  const [pendingTrimSource, setPendingTrimSource] = useState<{
+    source: CachedAudioSource;
+    initialRange?: [number, number];
+  } | null>(null);
   const [serverPipeline, setServerPipeline] = useState<RemotePipeline>('htdemucs');
   const [serverHealth, setServerHealth] = useState<RemoteServerHealth | null>(null);
   const [serverChecking, setServerChecking] = useState(false);
@@ -183,68 +194,54 @@ export default function App() {
     setLocalLaunching(false);
   }, []);
 
-  const handleCheckServer = useCallback(
-    async (overrideUrl?: string, silent = false) => {
-      const targetUrl = overrideUrl ?? serverConfig.url;
-      if (!targetUrl.trim()) {
-        if (!silent) setServerHealth(null);
+  const handleCheckServer = useCallback(async (silent = false) => {
+    const targetUrl = DEFAULT_LOCAL_SERVER_URL;
+    if (!silent) {
+      const perm = await queryLoopbackPermissionState();
+      setLoopbackPerm(perm);
+      if (perm === 'denied') {
+        pendingLocalActionRef.current = 'check';
+        setShowLocalAccessGuide(true);
         return null;
       }
-      if (!silent) {
-        if (isLocalServerUrl(targetUrl)) {
-          const perm = await queryLoopbackPermissionState();
-          setLoopbackPerm(perm);
-          if (perm === 'denied') {
-            pendingLocalActionRef.current = 'check';
-            setShowLocalAccessGuide(true);
-            return null;
-          }
-        }
-        setServerChecking(true);
-        setLocalLaunchHint(null);
-      }
-      try {
-        const res = await checkRemoteServerHealth(targetUrl, silent ? 1500 : 8000);
-        if (!silent || res.ok) {
-          setServerHealth(res);
-        }
-        if (!silent && !res.ok && isLocalServerUrl(targetUrl)) {
-          const afterPerm = await queryLoopbackPermissionState();
-          setLoopbackPerm(afterPerm);
-          if (afterPerm === 'denied') {
-            pendingLocalActionRef.current = 'check';
-            setShowLocalAccessGuide(true);
-          }
-        }
-        return res;
-      } finally {
-        if (!silent) setServerChecking(false);
-      }
-    },
-    [serverConfig.url]
-  );
-
-  const handleUpdateServerConfig = useCallback(
-    (url: string, apiKey: string) => {
-      stopLaunchPolling();
+      setServerChecking(true);
       setLocalLaunchHint(null);
-      setServerConfig({ url, apiKey });
-      saveServerConfig(url, apiKey);
-      setServerHealth(null);
-    },
-    [stopLaunchPolling]
-  );
+    }
+    try {
+      const res = await checkRemoteServerHealth(targetUrl, silent ? 1500 : 8000);
+      if (!silent || res.ok) {
+        setServerHealth(res);
+      }
+      if (res.ok) {
+        saveServerConfig(DEFAULT_LOCAL_SERVER_URL, '');
+      }
+      if (!silent && !res.ok) {
+        const afterPerm = await queryLoopbackPermissionState();
+        setLoopbackPerm(afterPerm);
+        if (afterPerm === 'denied') {
+          pendingLocalActionRef.current = 'check';
+          setShowLocalAccessGuide(true);
+        }
+      }
+      return res;
+    } finally {
+      if (!silent) setServerChecking(false);
+    }
+  }, []);
+
+  const handleClearLocalServerConfig = useCallback(() => {
+    stopLaunchPolling();
+    setLocalLaunchHint(null);
+    saveServerConfig('', '');
+    setServerHealth(null);
+  }, [stopLaunchPolling]);
 
   const executeLaunchLocalServer = useCallback(() => {
     stopLaunchPolling();
     setLocalLaunchHint(null);
 
     const nextUrl = DEFAULT_LOCAL_SERVER_URL;
-    setServerConfig((prev) => {
-      const updated = { ...prev, url: nextUrl };
-      saveServerConfig(updated.url, updated.apiKey);
-      return updated;
-    });
+    saveServerConfig(nextUrl, '');
     setSeparationEngine('server');
     setLocalLaunching(true);
 
@@ -275,7 +272,7 @@ export default function App() {
         stopLaunchPolling();
         setServerHealth(res);
         setLocalLaunchHint(
-          'Il server locale non ha risposto. Se è la prima volta su questo PC, scarica ed esegui l’installer una sola volta qui sotto.'
+          'Il motore PC locale non ha risposto. Se è la prima volta su questo PC, scarica ed esegui l’installer una sola volta qui sopra.'
         );
       }
     };
@@ -303,15 +300,14 @@ export default function App() {
 
   const handleShutdownLocalServer = useCallback(async () => {
     stopLaunchPolling();
-    const targetUrl = serverConfig.url || DEFAULT_LOCAL_SERVER_URL;
-    const ok = await shutdownLocalServer(targetUrl, serverConfig.apiKey);
+    const ok = await shutdownLocalServer(DEFAULT_LOCAL_SERVER_URL, '');
     if (ok) {
       setServerHealth(null);
-      setLocalLaunchHint('Server locale spento correttamente (RAM/GPU liberate).');
+      setLocalLaunchHint('Motore PC locale spento correttamente (RAM/GPU liberate).');
     }
-  }, [serverConfig.url, serverConfig.apiKey, stopLaunchPolling]);
+  }, [stopLaunchPolling]);
 
-  // Auto-check saved AI server OR silently detect an already-running http://localhost:8000 on startup
+  // Silently detect an already-running local PC engine on startup
   // (respects Chrome 142+ Local Network Access permission so users aren't ambushed with a popup on page load)
   useEffect(() => {
     const initial = getSavedServerConfig();
@@ -319,11 +315,12 @@ export default function App() {
       const perm = await queryLoopbackPermissionState();
       setLoopbackPerm(perm);
       if (initial.url) {
-        if (isLocalServerUrl(initial.url) && perm === 'denied') {
+        if (perm === 'denied') {
           setServerHealth({
             ok: false,
             device: 'unknown',
             cuda: false,
+            directml: false,
             gpuName: null,
             loadedModels: [],
             latencyMs: 0,
@@ -331,15 +328,13 @@ export default function App() {
           });
           return;
         }
-        if (isLocalServerUrl(initial.url) && perm === 'prompt') {
-          // Wait for explicit user click ("Verifica" / "Avvia Server Locale") to show guided modal cleanly
+        if (perm === 'prompt') {
           return;
         }
-        void handleCheckServer(initial.url, isLocalServerUrl(initial.url));
+        void handleCheckServer(true);
       } else if (perm === 'granted' || perm === 'unknown') {
         void checkRemoteServerHealth(DEFAULT_LOCAL_SERVER_URL, 1200).then((res) => {
           if (res.ok) {
-            setServerConfig({ url: DEFAULT_LOCAL_SERVER_URL, apiKey: '' });
             saveServerConfig(DEFAULT_LOCAL_SERVER_URL, '');
             setServerHealth(res);
             setSeparationEngine('server');
@@ -350,17 +345,11 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Keep on-demand local server awake while this StemForge tab is open (auto-shuts down 10 min after closing)
+  // Keep on-demand local PC engine awake while this StemForge tab is open (auto-shuts down 20 min after closing)
   useEffect(() => {
     if (!serverHealth?.ok) return;
-    const targetUrl = serverConfig.url;
-    if (!targetUrl) return;
-    const isLocal = Boolean(serverHealth.localMode || isLocalServerUrl(targetUrl));
-    if (!isLocal) return;
-
     const hbTimer = window.setInterval(() => {
-      void sendServerHeartbeat(targetUrl).then((alive) => {
-        // Do not flip server offline mid-separation on CPU-bound older servers
+      void sendServerHeartbeat(DEFAULT_LOCAL_SERVER_URL).then((alive) => {
         if (!alive && !separationBusyRef.current) {
           setServerHealth(null);
         }
@@ -368,7 +357,7 @@ export default function App() {
     }, 45_000);
 
     return () => window.clearInterval(hbTimer);
-  }, [serverHealth?.ok, serverHealth?.localMode, serverConfig.url]);
+  }, [serverHealth?.ok]);
 
   // Default to fast 1-Pass CPU (HTDemucs 2x) on CPU-only PCs; auto-upgrade to BS-RoFormer x2 on CUDA GPU
   const serverPipelineUserTouchedRef = useRef(false);
@@ -381,18 +370,18 @@ export default function App() {
     }
   }, [serverHealth?.ok, serverHealth?.cuda, serverHealth?.device]);
 
-  // While local server is warming up models in background, refresh /health until ready
+  // While local PC engine is warming up models in background, refresh /health until ready
   useEffect(() => {
-    if (!serverHealth?.ok || !serverHealth.preloading || !serverConfig.url) return;
+    if (!serverHealth?.ok || !serverHealth.preloading) return;
     const warmTimer = window.setInterval(() => {
-      void checkRemoteServerHealth(serverConfig.url, 2000).then((res) => {
+      void checkRemoteServerHealth(DEFAULT_LOCAL_SERVER_URL, 2000).then((res) => {
         if (res.ok) {
           setServerHealth(res);
         }
       });
     }, 2500);
     return () => window.clearInterval(warmTimer);
-  }, [serverHealth?.ok, serverHealth?.preloading, serverConfig.url]);
+  }, [serverHealth?.ok, serverHealth?.preloading]);
 
   // Real-time playback animation loop (playhead + meters + loop A-B enforcement)
   useEffect(() => {
@@ -477,7 +466,7 @@ export default function App() {
       setErrorMessage(null);
 
       // Before sending audio to localhost, guide non-technical users cleanly if Chrome hasn't granted loopback access yet
-      if (engineType === 'server' && isLocalServerUrl(serverConfig.url)) {
+      if (engineType === 'server') {
         const perm = await queryLoopbackPermissionState();
         setLoopbackPerm(perm);
         if (perm === 'prompt' || perm === 'denied') {
@@ -507,8 +496,8 @@ export default function App() {
             : engineType === 'server'
               ? await separateViaRemoteServer(source.buffer, ctx, {
                   ...sepOpts,
-                  serverUrl: serverConfig.url,
-                  apiKey: serverConfig.apiKey,
+                  serverUrl: DEFAULT_LOCAL_SERVER_URL,
+                  apiKey: '',
                   pipeline: serverPipeline,
                   sourceFile: source.rawBlob,
                   sourceExt: source.rawExt,
@@ -548,7 +537,7 @@ export default function App() {
           console.error('[StemForge Debug] Errore separazione:', {
             engine: engineType,
             mode,
-            serverUrl: engineType === 'server' ? serverConfig.url : undefined,
+            serverUrl: engineType === 'server' ? DEFAULT_LOCAL_SERVER_URL : undefined,
             serverPipeline: engineType === 'server' ? serverPipeline : undefined,
             serverHealth: engineType === 'server' ? serverHealth : undefined,
             sourceTitle: source.title,
@@ -558,9 +547,9 @@ export default function App() {
           });
           setErrorMessage(
             engineType === 'server'
-              ? `${msg} Il tuo audio registrato/caricato è ancora al sicuro qui sotto: puoi cliccare "Riprova separazione" (anche in modalità "1-Pass CPU") o salvarlo in WAV senza rifare il play.`
+              ? `${msg} Il tuo audio registrato/caricato è ancora al sicuro qui sotto: puoi cliccare "Riprova separazione", "Taglia tratto" oppure salvarlo in WAV senza rifare il play.`
               : engineType !== 'fast'
-                ? `${msg} Puoi riprovare, passare all'altro modello AI, usare "Server AI (GPU)" oppure scegliere "DSP" per una separazione immediata offline.`
+                ? `${msg} Puoi riprovare, passare a "PC Locale (AI)" oppure scegliere "DSP" per una separazione immediata offline.`
                 : msg
           );
         }
@@ -568,7 +557,7 @@ export default function App() {
         setSeparationProgress(null);
       }
     },
-    [engine, stage1Profile, serverConfig.url, serverConfig.apiKey, serverPipeline]
+    [engine, stage1Profile, serverPipeline]
   );
 
   const handleChangeSeparationMode = useCallback(
@@ -651,6 +640,7 @@ export default function App() {
         rawBlob: meta.rawBlob,
         rawExt: meta.rawExt,
       };
+      fullSourceRef.current = cached;
       cachedSourceRef.current = cached;
       setSavedSourceInfo({
         title: meta.title,
@@ -661,7 +651,7 @@ export default function App() {
         duration: decoded.duration,
         savedAt: Date.now(),
       });
-      // Defer compact OPFS backup briefly so it never competes with initial server upload
+      // Defer compact OPFS backup briefly so it never competes with initial local upload
       window.setTimeout(() => {
         void saveSourceBackup(
           decoded,
@@ -676,22 +666,22 @@ export default function App() {
           meta.rawExt
         );
       }, 2000);
+
+      if (trimBeforeSeparate && decoded.duration > 4) {
+        setSeparationProgress(null);
+        setPendingTrimSource({ source: cached });
+        return;
+      }
+
+      setPendingTrimSource(null);
       await runSeparation(cached, separationMode, separationEngine);
     },
-    [runSeparation, separationMode, separationEngine]
+    [runSeparation, separationMode, separationEngine, trimBeforeSeparate]
   );
 
-  const handleRetrySeparation = useCallback(async () => {
-    setErrorMessage(null);
-    if (cachedSourceRef.current) {
-      await runSeparation(
-        cachedSourceRef.current,
-        separationMode,
-        separationEngine,
-        stage1Profile
-      );
-      return;
-    }
+  const ensureFullSourceLoaded = useCallback(async (): Promise<CachedAudioSource | null> => {
+    if (fullSourceRef.current) return fullSourceRef.current;
+    if (cachedSourceRef.current) return cachedSourceRef.current;
     setSeparationProgress({
       stage: 'decoding',
       label: 'Ripristino audio salvato in memoria locale...',
@@ -704,7 +694,7 @@ export default function App() {
         setSeparationProgress(null);
         setSavedSourceInfo(null);
         setErrorMessage('Backup audio non trovato. Carica o registra nuovamente il brano.');
-        return;
+        return null;
       }
       const cached: CachedAudioSource = {
         buffer: restored.buffer,
@@ -716,19 +706,90 @@ export default function App() {
         rawBlob: restored.rawBlob,
         rawExt: restored.rawExt,
       };
+      fullSourceRef.current = cached;
       cachedSourceRef.current = cached;
-      await runSeparation(cached, separationMode, separationEngine, stage1Profile);
+      return cached;
     } catch {
       setSeparationProgress(null);
       setErrorMessage('Impossibile ripristinare il backup audio salvato.');
+      return null;
     }
-  }, [engine, runSeparation, separationMode, separationEngine, stage1Profile]);
+  }, [engine]);
+
+  const handleOpenTrimPanel = useCallback(async () => {
+    setErrorMessage(null);
+    engine.pause();
+    setIsPlaying(false);
+    const source = await ensureFullSourceLoaded();
+    setSeparationProgress(null);
+    if (!source) return;
+    setPendingTrimSource({ source });
+  }, [engine, ensureFullSourceLoaded]);
+
+  const handleSeparateTrimmedRange = useCallback(
+    async (startSec: number, endSec: number) => {
+      const pending = pendingTrimSource;
+      if (!pending) return;
+      const { source } = pending;
+      setPendingTrimSource(null);
+
+      if (isFullAudioRange(startSec, endSec, source.buffer.duration)) {
+        cachedSourceRef.current = source;
+        await runSeparation(source, separationMode, separationEngine, stage1Profile);
+        return;
+      }
+
+      const ctx = engine.ensureContext();
+      const slicedBuffer = sliceAudioBuffer(source.buffer, startSec, endSec, ctx);
+      const rangeTag = `${formatShortDuration(startSec)}–${formatShortDuration(endSec)}`;
+      const trimmedSource: CachedAudioSource = {
+        buffer: slicedBuffer,
+        title: `${source.title} (${rangeTag})`,
+        artist: source.artist,
+        sourceType: source.sourceType,
+        sourceUrl: source.sourceUrl,
+        thumbnailUrl: source.thumbnailUrl,
+        // Clear rawBlob so remoteBackend compresses ONLY this short slice to tiny Ogg Opus
+        rawBlob: undefined,
+        rawExt: undefined,
+      };
+      cachedSourceRef.current = trimmedSource;
+      await runSeparation(trimmedSource, separationMode, separationEngine, stage1Profile);
+    },
+    [pendingTrimSource, engine, runSeparation, separationMode, separationEngine, stage1Profile]
+  );
+
+  const handleSeparateFullPending = useCallback(async () => {
+    const pending = pendingTrimSource;
+    if (!pending) return;
+    const { source } = pending;
+    setPendingTrimSource(null);
+    cachedSourceRef.current = source;
+    await runSeparation(source, separationMode, separationEngine, stage1Profile);
+  }, [pendingTrimSource, runSeparation, separationMode, separationEngine, stage1Profile]);
+
+  const handleRetrySeparation = useCallback(async () => {
+    setErrorMessage(null);
+    if (cachedSourceRef.current) {
+      await runSeparation(
+        cachedSourceRef.current,
+        separationMode,
+        separationEngine,
+        stage1Profile
+      );
+      return;
+    }
+    const restored = await ensureFullSourceLoaded();
+    if (!restored) return;
+    await runSeparation(restored, separationMode, separationEngine, stage1Profile);
+  }, [ensureFullSourceLoaded, runSeparation, separationMode, separationEngine, stage1Profile]);
 
   const handleDownloadSavedSourceWav = useCallback(async () => {
-    if (cachedSourceRef.current) {
-      const blob = encodeAudioBufferToWav(cachedSourceRef.current.buffer);
+    const target = fullSourceRef.current ?? cachedSourceRef.current;
+    if (target) {
+      const blob = encodeAudioBufferToWav(target.buffer);
       const safeName =
-        cachedSourceRef.current.title.replace(/[^\w\s-]/g, '').trim() || 'audio-registrato';
+        target.title.replace(/[^\w\s-]/g, '').trim() || 'audio-registrato';
       triggerBlobDownload(blob, `${safeName}.wav`);
       return;
     }
@@ -740,7 +801,9 @@ export default function App() {
   }, [engine]);
 
   const handleDiscardSavedSource = useCallback(() => {
+    fullSourceRef.current = null;
     cachedSourceRef.current = null;
+    setPendingTrimSource(null);
     setSavedSourceInfo(null);
     void clearSavedSourceBackup();
   }, []);
@@ -757,29 +820,23 @@ export default function App() {
         if (pending === 'launch') {
           executeLaunchLocalServer();
         } else if (pending === 'retry-sep') {
-          void handleCheckServer(serverConfig.url || DEFAULT_LOCAL_SERVER_URL, true);
+          void handleCheckServer(true);
           void handleRetrySeparation();
         } else {
-          void handleCheckServer(serverConfig.url || DEFAULT_LOCAL_SERVER_URL, false);
+          void handleCheckServer(false);
         }
       }
     }).then((fn) => {
       cleanup = fn;
     });
     return () => cleanup();
-  }, [
-    executeLaunchLocalServer,
-    handleCheckServer,
-    handleRetrySeparation,
-    serverConfig.url,
-  ]);
+  }, [executeLaunchLocalServer, handleCheckServer, handleRetrySeparation]);
 
   const handleModalRequestAndConnect = useCallback(async () => {
-    const targetUrl = serverConfig.url || DEFAULT_LOCAL_SERVER_URL;
     setServerChecking(true);
     try {
       // Triggering /health directly inside the click gesture opens Chrome's native "Consenti / Blocca" prompt
-      const res = await checkRemoteServerHealth(targetUrl, 4000);
+      const res = await checkRemoteServerHealth(DEFAULT_LOCAL_SERVER_URL, 4000);
       const perm = await queryLoopbackPermissionState();
       setLoopbackPerm(perm);
 
@@ -794,6 +851,7 @@ export default function App() {
       pendingLocalActionRef.current = null;
 
       if (res.ok) {
+        saveServerConfig(DEFAULT_LOCAL_SERVER_URL, '');
         setServerHealth(res);
         if (pending === 'retry-sep') {
           void handleRetrySeparation();
@@ -806,11 +864,7 @@ export default function App() {
     } finally {
       setServerChecking(false);
     }
-  }, [
-    executeLaunchLocalServer,
-    handleRetrySeparation,
-    serverConfig.url,
-  ]);
+  }, [executeLaunchLocalServer, handleRetrySeparation]);
 
   const handleModalSwitchToBrowserEngine = useCallback(() => {
     setShowLocalAccessGuide(false);
@@ -1245,22 +1299,23 @@ export default function App() {
           onChangeSeparationEngine={handleChangeSeparationEngine}
           stage1Profile={stage1Profile}
           onChangeStage1Profile={handleChangeStage1Profile}
-          serverUrl={serverConfig.url}
-          serverApiKey={serverConfig.apiKey}
+          trimBeforeSeparate={trimBeforeSeparate}
+          onChangeTrimBeforeSeparate={setTrimBeforeSeparate}
           serverPipeline={serverPipeline}
           serverHealth={serverHealth}
           serverChecking={serverChecking}
           localLaunching={localLaunching}
           localLaunchHint={localLaunchHint}
-          onUpdateServerConfig={handleUpdateServerConfig}
           onChangeServerPipeline={handleChangeServerPipeline}
-          onCheckServer={() => void handleCheckServer()}
+          onCheckServer={() => void handleCheckServer(false)}
           onLaunchLocalServer={handleLaunchLocalServer}
           onShutdownLocalServer={() => void handleShutdownLocalServer()}
+          onClearLocalServerConfig={handleClearLocalServerConfig}
           separationProgress={separationProgress}
           savedSourceInfo={savedSourceInfo}
           hasActiveTrack={Boolean(track)}
           onRetrySeparation={() => void handleRetrySeparation()}
+          onOpenTrimSavedSource={() => void handleOpenTrimPanel()}
           onDownloadSavedSource={() => void handleDownloadSavedSourceWav()}
           onDiscardSavedSource={handleDiscardSavedSource}
           errorMessage={errorMessage}
@@ -1275,6 +1330,23 @@ export default function App() {
           onProcessAudioBuffer={(audioBuf, meta) => void processAudioBuffer(audioBuf, meta)}
           fileInputRef={fileInputRef}
         />
+
+        {/* Pre-Separation Audio Trim / Range Selector (Inizio -> Fine) */}
+        {pendingTrimSource && (
+          <AudioTrimPanel
+            buffer={pendingTrimSource.source.buffer}
+            title={pendingTrimSource.source.title}
+            artist={pendingTrimSource.source.artist}
+            initialRange={pendingTrimSource.initialRange}
+            isBusy={Boolean(separationProgress)}
+            ensureAudioContext={() => engine.ensureContext()}
+            onSeparateRange={(startSec, endSec) =>
+              void handleSeparateTrimmedRange(startSec, endSec)
+            }
+            onSeparateFull={() => void handleSeparateFullPending()}
+            onCancel={() => setPendingTrimSource(null)}
+          />
+        )}
 
         {/* Multi-Track Mixer & Interactive Waveforms */}
         {track ? (
@@ -1317,7 +1389,7 @@ export default function App() {
                     }`}
                   >
                     {track.engineUsed === 'server'
-                      ? `Server AI (${serverHealth?.gpuName || 'GPU'})`
+                      ? `PC Locale (${serverHealth?.gpuName || (serverHealth?.directml ? 'DirectML' : serverHealth?.device?.toUpperCase() || 'AI')})`
                       : track.engineUsed === 'cascade-fast'
                         ? `Cascata Veloce (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
                         : track.engineUsed === 'cascade'
@@ -1338,6 +1410,19 @@ export default function App() {
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">
+                {(fullSourceRef.current || savedSourceInfo) && (
+                  <button
+                    type="button"
+                    disabled={Boolean(separationProgress)}
+                    onClick={() => void handleOpenTrimPanel()}
+                    title="Seleziona un altro tratto Inizio–Fine dal brano originale e separalo in pochi secondi"
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-[#E85D2A]/40 bg-[#E85D2A]/10 px-2.5 text-[11px] font-medium text-[#FBD3C2] transition-colors hover:bg-[#E85D2A]/20 disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    <Scissors className="h-3 w-3" />
+                    Taglia tratto
+                  </button>
+                )}
+
                 <div
                   role="radiogroup"
                   aria-label="Cambia motore di separazione sul brano corrente"
@@ -1355,7 +1440,7 @@ export default function App() {
                         : 'text-[#8A94A3] hover:text-white'
                     }`}
                   >
-                    Server AI
+                    PC Locale
                   </button>
                   <button
                     type="button"
