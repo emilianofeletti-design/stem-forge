@@ -189,10 +189,8 @@ rem --- 8. Crea script di disinstallazione completa nella stessa cartella ---
 ) > "%BASE%\disinstalla-stemforge.bat"
 
 echo.
-echo [OK] Installazione completata! Avvio del server locale in background...
-wscript.exe "%BASE%\launch-hidden.vbs"
-echo.
-echo Ora torna su StemForge nel browser: il sito rilevera automaticamente
-echo http://localhost:8000 (al primo avvio scarica i modelli una sola volta).
+echo [OK] Installazione completata!
+echo Il motore AI NON e stato avviato automaticamente.
+echo Torna su StemForge nel browser e clicca "Avvia PC Locale" quando vuoi usarlo.
 echo.
 pause

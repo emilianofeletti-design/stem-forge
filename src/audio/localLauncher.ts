@@ -251,35 +251,21 @@ function buildWindowsSelfContainedBat(): string {
     ') > "%BASE%\\disinstalla-stemforge.bat"',
     '',
     'echo.',
-    'echo [INFO] Avvio del server locale e verifica connessione su http://127.0.0.1:8000...',
-    'del /q "%BASE%\\server.log" >nul 2>&1',
-    'wscript.exe "%BASE%\\launch-hidden.vbs"',
-    '',
-    'set "SERVER_OK=0"',
-    'for /L %%I in (1,1,30) do (',
-    '    curl -s -f -m 1 http://127.0.0.1:8000/health >nul 2>&1',
-    '    if !errorlevel! == 0 (',
-    '        set "SERVER_OK=1"',
-    '        goto :server_ready',
-    '    )',
-    '    timeout /t 1 /nobreak >nul',
+    'echo [INFO] Verifica dipendenze installate...',
+    '"%VENV_PY%" -c "import fastapi, uvicorn, soundfile, numpy; from audio_separator.separator import Separator" >nul 2>&1',
+    'if not %errorlevel% == 0 (',
+    '    echo [AVVISO] Alcune librerie non risultano importabili. Riprova a eseguire questo file.',
+    '    pause',
+    '    exit /b 1',
     ')',
     '',
-    ':server_ready',
+    'echo ============================================================',
+    'echo [OK] Installazione completata!',
+    'echo ============================================================',
     'echo.',
-    'if "!SERVER_OK!"=="1" goto :server_ok',
-    'echo [AVVISO] Il server non ha ancora risposto dopo 30s. Ultimi log di %BASE%\\server.log:',
-    'echo ------------------------------------------------------------',
-    'if exist "%BASE%\\server.log" "%VENV_PY%" -c "import pathlib, sys; lines=pathlib.Path(sys.argv[1]).read_text(encoding=\'utf-8\', errors=\'ignore\').splitlines(); print(\'\\n\'.join(lines[-25:]))" "%BASE%\\server.log"',
-    'if not exist "%BASE%\\server.log" echo ^(server.log non trovato: verifica antivirus o Windows Defender^)',
-    'echo ------------------------------------------------------------',
-    'echo.',
-    'pause',
-    'exit /b 0',
-    '',
-    ':server_ok',
-    'echo [OK] Motore AI locale ATTIVO e pronto su http://127.0.0.1:8000!',
-    'echo Ora torna su StemForge nel browser: il sito lo rileva subito.',
+    'echo Il motore AI NON e stato avviato automaticamente.',
+    'echo Torna su StemForge nel browser e clicca "Avvia PC Locale"',
+    'echo quando vuoi usarlo ^(e "Spegni" per chiuderlo subito^).',
     'echo.',
     'pause',
     'exit /b 0',
@@ -418,9 +404,9 @@ if [ -x "$LSREG" ]; then
 fi
 
 echo ""
-echo "[OK] Installazione completata! Avvio del server locale..."
-"$BASE/start-server.sh"
-echo "Torna su StemForge nel browser: http://localhost:8000 verra rilevato automaticamente."
+echo "[OK] Installazione completata!"
+echo "Il motore AI NON e stato avviato automaticamente."
+echo "Torna su StemForge nel browser e clicca 'Avvia PC Locale' quando vuoi usarlo."
 `;
 }
 
@@ -527,9 +513,9 @@ if command -v update-desktop-database >/dev/null 2>&1; then
 fi
 
 echo ""
-echo "[OK] Installazione completata! Avvio del server locale..."
-"$BASE/start-server.sh"
-echo "Torna su StemForge nel browser: http://localhost:8000 verra rilevato automaticamente."
+echo "[OK] Installazione completata!"
+echo "Il motore AI NON e stato avviato automaticamente."
+echo "Torna su StemForge nel browser e clicca 'Avvia PC Locale' quando vuoi usarlo."
 `;
 }
 

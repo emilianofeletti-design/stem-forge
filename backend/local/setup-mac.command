@@ -118,6 +118,6 @@ if [ -x "$LSREG" ]; then
 fi
 
 echo ""
-echo "[OK] Installazione completata! Avvio del server locale..."
-"$BASE/start-server.sh"
-echo "Torna su StemForge nel browser: http://localhost:8000 verra rilevato automaticamente."
+echo "[OK] Installazione completata!"
+echo "Il motore AI NON e stato avviato automaticamente."
+echo "Torna su StemForge nel browser e clicca 'Avvia PC Locale' quando vuoi usarlo."
