@@ -1,0 +1,193 @@
+import type { StemId, TimeSignature } from './audio';
+
+export type InstrumentProfile =
+  | 'guitar'
+  | 'bass'
+  | 'piano'
+  | 'vocals'
+  | 'drums'
+  | 'other';
+
+export type GuitarTuningId =
+  | 'standard-6'
+  | 'drop-d'
+  | 'eb-standard'
+  | 'bass-4'
+  | 'bass-5';
+
+export interface GuitarTuningSpec {
+  id: GuitarTuningId;
+  label: string;
+  /** Open string MIDI pitches from String 1 (thinnest/top line) to String N (thickest/bottom line) */
+  openMidi: number[];
+  stringNames: string[];
+  maxFret: number;
+}
+
+export const GUITAR_TUNINGS: Record<GuitarTuningId, GuitarTuningSpec> = {
+  'standard-6': {
+    id: 'standard-6',
+    label: 'Chitarra Standard (EADGBE)',
+    openMidi: [64, 59, 55, 50, 45, 40], // E4 B3 G3 D3 A2 E2
+    stringNames: ['e', 'B', 'G', 'D', 'A', 'E'],
+    maxFret: 22,
+  },
+  'drop-d': {
+    id: 'drop-d',
+    label: 'Chitarra Drop D (DADGBE)',
+    openMidi: [64, 59, 55, 50, 45, 38],
+    stringNames: ['e', 'B', 'G', 'D', 'A', 'D'],
+    maxFret: 22,
+  },
+  'eb-standard': {
+    id: 'eb-standard',
+    label: 'Chitarra Eb (-1 semitono)',
+    openMidi: [63, 58, 54, 49, 44, 39],
+    stringNames: ['eb', 'Bb', 'Gb', 'Db', 'Ab', 'Eb'],
+    maxFret: 22,
+  },
+  'bass-4': {
+    id: 'bass-4',
+    label: 'Basso 4 corde (EADG)',
+    openMidi: [43, 38, 33, 28], // G2 D2 A1 E1
+    stringNames: ['G', 'D', 'A', 'E'],
+    maxFret: 20,
+  },
+  'bass-5': {
+    id: 'bass-5',
+    label: 'Basso 5 corde (BEADG)',
+    openMidi: [43, 38, 33, 28, 23], // G2 D2 A1 E1 B0
+    stringNames: ['G', 'D', 'A', 'E', 'B'],
+    maxFret: 20,
+  },
+};
+
+export type DrumPiece = 'kick' | 'snare' | 'hihat' | 'openhat' | 'crash' | 'tom';
+
+export const DRUM_PIECE_META: Record<
+  DrumPiece,
+  { label: string; shortLabel: string; midi: number; vexKey: string; notehead?: string }
+> = {
+  kick: { label: 'Cassa', shortLabel: 'BD', midi: 36, vexKey: 'f/4' },
+  snare: { label: 'Rullante', shortLabel: 'SD', midi: 38, vexKey: 'c/5' },
+  tom: { label: 'Tom', shortLabel: 'TM', midi: 45, vexKey: 'd/5' },
+  hihat: { label: 'Hi-Hat chiuso', shortLabel: 'HH', midi: 42, vexKey: 'g/5/x2' },
+  openhat: { label: 'Hi-Hat aperto', shortLabel: 'OH', midi: 46, vexKey: 'g/5/x2' },
+  crash: { label: 'Crash / Piatti', shortLabel: 'CR', midi: 49, vexKey: 'a/5/x2' },
+};
+
+export type QuantizeGrid = 4 | 8 | 16;
+
+export type ScoreViewMode = 'both' | 'tab' | 'staff';
+
+export interface TranscribedNote {
+  id: string;
+  /** Standard MIDI pitch (21..108) or GM drum note (36, 38, 42, 45, 46, 49) */
+  midi: number;
+  startSec: number;
+  durationSec: number;
+  /** Normalized amplitude 0..1 */
+  velocity: number;
+  /** Model confidence 0..1 used for real-time sensitivity filtering */
+  confidence: number;
+  /** 1-indexed string (1 = thinnest) for guitar/bass tablature */
+  string?: number;
+  /** Fret number (0..22) for guitar/bass tablature */
+  fret?: number;
+  drumPiece?: DrumPiece;
+}
+
+export interface LyricWord {
+  id: string;
+  text: string;
+  startSec: number;
+  endSec: number;
+}
+
+export interface TranscribedTrackData {
+  id: StemId | 'mix';
+  label: string;
+  color: string;
+  instrument: InstrumentProfile;
+  engineUsed: 'basic-pitch-onnx' | 'drum-onset-dsp' | 'polyphonic-dsp' | 'manual';
+  tuningId: GuitarTuningId;
+  /** Currently visible & user-edited notes */
+  notes: TranscribedNote[];
+  /** Raw candidate pool with confidence scores for instant threshold filtering without re-running AI */
+  rawCandidateNotes: TranscribedNote[];
+}
+
+export interface TranscriptionProgress {
+  label: string;
+  percent: number;
+}
+
+export interface TranscriptionProject {
+  trackId: string;
+  title: string;
+  bpm: number;
+  timeSignature: TimeSignature;
+  beatOffsetSec: number;
+  quantize: QuantizeGrid;
+  sensitivity: number;
+  tracks: Record<string, TranscribedTrackData>;
+  lyrics: LyricWord[];
+  lyricsLanguage: string;
+  lyricsModelUsed?: string;
+}
+
+export function stemIdToInstrument(id: StemId | 'mix'): InstrumentProfile {
+  if (id === 'vocals') return 'vocals';
+  if (id === 'bass') return 'bass';
+  if (
+    id === 'guitar' ||
+    id === 'guitarL' ||
+    id === 'guitarR' ||
+    id === 'guitarLead'
+  ) {
+    return 'guitar';
+  }
+  if (id === 'drums' || id === 'kick' || id === 'snare' || id === 'hihat') {
+    return 'drums';
+  }
+  if (id === 'piano') return 'piano';
+  return 'other';
+}
+
+export function defaultTuningForInstrument(inst: InstrumentProfile): GuitarTuningId {
+  return inst === 'bass' ? 'bass-4' : 'standard-6';
+}
+
+const NOTE_NAMES_SHARP = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+
+export function midiToNoteName(midi: number): string {
+  const clamped = Math.max(0, Math.min(127, Math.round(midi)));
+  const name = NOTE_NAMES_SHARP[clamped % 12];
+  const oct = Math.floor(clamped / 12) - 1;
+  return `${name}${oct}`;
+}
+
+export function midiToVexKey(midi: number): { key: string; accidental?: string } {
+  const clamped = Math.max(21, Math.min(108, Math.round(midi)));
+  const pc = clamped % 12;
+  const oct = Math.floor(clamped / 12) - 1;
+  const map: { letter: string; acc?: string }[] = [
+    { letter: 'c' },
+    { letter: 'c', acc: '#' },
+    { letter: 'd' },
+    { letter: 'd', acc: '#' },
+    { letter: 'e' },
+    { letter: 'f' },
+    { letter: 'f', acc: '#' },
+    { letter: 'g' },
+    { letter: 'g', acc: '#' },
+    { letter: 'a' },
+    { letter: 'a', acc: '#' },
+    { letter: 'b' },
+  ];
+  const item = map[pc];
+  return {
+    key: `${item.letter}${item.acc ?? ''}/${oct}`,
+    accidental: item.acc,
+  };
+}

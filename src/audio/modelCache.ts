@@ -91,10 +91,18 @@ export async function loadOrFetchModelBytes(options: {
   url: string;
   cacheKey: string;
   expectedBytes: number;
+  minValidBytes?: number;
   onProgress?: (p: ModelDownloadProgress) => void;
   signal?: AbortSignal;
 }): Promise<Uint8Array> {
-  const { url, cacheKey, expectedBytes, onProgress, signal } = options;
+  const {
+    url,
+    cacheKey,
+    expectedBytes,
+    minValidBytes = 40_000_000,
+    onProgress,
+    signal,
+  } = options;
 
   // 1. Try OPFS cache hit first (instant local read, 0 network bytes)
   const dir = await getOpfsDir();
@@ -103,7 +111,7 @@ export async function loadOrFetchModelBytes(options: {
     if (existing) {
       try {
         const file = await existing.getFile();
-        if (file.size > 40_000_000) {
+        if (file.size >= minValidBytes) {
           onProgress?.({
             phase: 'cache-hit',
             loadedBytes: file.size,

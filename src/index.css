@@ -158,3 +158,24 @@ input[type="range"].studio-slider-silver::-moz-range-thumb {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Clean PDF / Print output for sheet music & tablature */
+@media print {
+  body * {
+    visibility: hidden;
+  }
+
+  .print-score-sheet,
+  .print-score-sheet * {
+    visibility: visible;
+  }
+
+  .print-score-sheet {
+    position: fixed;
+    inset: 0;
+    width: 100% !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    box-shadow: none !important;
+  }
+}

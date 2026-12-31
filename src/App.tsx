@@ -4,7 +4,10 @@ import {
   ChevronDown,
   Download,
   FolderOpen,
+  Layers,
   Loader2,
+  Maximize2,
+  Minimize2,
   PanelBottomClose,
   PanelBottomOpen,
   RotateCcw,
@@ -87,6 +90,7 @@ import { ClickTrackRow } from './components/ClickTrackRow';
 import { MixerConsole } from './components/MixerConsole';
 import { EffectsRack } from './components/EffectsRack';
 import { ExportPanel } from './components/ExportPanel';
+import { TranscriptionStudio } from './components/TranscriptionStudio';
 
 const ZERO_LEVELS: Record<StemId, number> = createZeroStemLevels();
 const EMPTY_PEAKS = new Float32Array(0);
@@ -147,8 +151,9 @@ export default function App() {
   const [activePresetId, setActivePresetId] = useState<string | null>('original');
   const [showSourceDrawer, setShowSourceDrawer] = useState(false);
   const [showBottomDock, setShowBottomDock] = useState(true);
-  const [dockTab, setDockTab] = useState<'mixer' | 'eq' | 'comp' | 'fx' | 'export'>('mixer');
+  const [dockTab, setDockTab] = useState<'mixer' | 'eq' | 'comp' | 'fx' | 'score' | 'export'>('mixer');
   const [dockSize, setDockSize] = useState<'compact' | 'normal' | 'tall'>('normal');
+  const [scoreFocusMode, setScoreFocusMode] = useState(true);
   const [isDraggingOnTimeline, setIsDraggingOnTimeline] = useState(false);
 
   const [isPlaying, setIsPlaying] = useState(false);
@@ -1044,6 +1049,10 @@ export default function App() {
         }
       }
 
+      if (e.defaultPrevented) {
+        return;
+      }
+
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -1467,6 +1476,8 @@ export default function App() {
   const currentDuration = track?.duration ?? 0;
   const gridIntervalSec = track ? pickTimeGridInterval(track.duration) : 0;
 
+  const isScoreMaximized = showBottomDock && dockTab === 'score' && scoreFocusMode;
+
   const dockHeightClass =
     dockTab === 'mixer'
       ? dockSize === 'compact'
@@ -1580,6 +1591,22 @@ export default function App() {
               }`}
             >
               FX &amp; EQ
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowSourceDrawer(false);
+                setShowBottomDock(true);
+                setDockTab('score');
+                setScoreFocusMode(true);
+              }}
+              className={`transition-colors whitespace-nowrap shrink-0 ${
+                showBottomDock && dockTab === 'score'
+                  ? 'text-white font-semibold'
+                  : 'hover:text-white'
+              }`}
+            >
+              Trascrizione
             </button>
             <button
               type="button"
@@ -1975,14 +2002,108 @@ export default function App() {
 
         {/* REAPER-Style Vertical Split: Upper Arrangement (TCP + Ruler + Clips) | Lower Docked Console / FX / Export */}
         <div className="flex flex-1 min-h-0 w-full flex-col lg:overflow-hidden">
-          {/* UPPER PANE: Light-Slate Multitrack Arrangement View */}
-          <section
-            aria-label="Arrangiamento tracce multitraccia"
-            onDragOver={handleTimelineDragOver}
-            onDragLeave={handleTimelineDragLeave}
-            onDrop={handleTimelineDrop}
-            className="relative flex flex-1 min-h-0 flex-col bg-[#B8BEC7] lg:overflow-y-auto"
-          >
+          {/* UPPER PANE: Miniaturized Strip when Trascrizione is Maximized, or Full Multitrack Arrangement */}
+          {isScoreMaximized ? (
+            <div
+              aria-label="Tracce multitraccia miniaturizzate"
+              className="shrink-0 flex flex-wrap items-center justify-between gap-3 border-b border-[#171A20] bg-[#262B33] px-3.5 py-1.5 text-[11px]"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="inline-flex items-center gap-1.5 font-medium text-[#D5DCE6] whitespace-nowrap">
+                  <Layers className="h-3.5 w-3.5 text-[#E85D2A]" />
+                  Tracce miniaturizzate
+                </span>
+                <div className="hidden items-center gap-1 sm:flex">
+                  {activeStems.map((id) => {
+                    const ctrl = stemControls[id];
+                    const dimmed = ctrl.muted || (anySolo && !ctrl.solo);
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => handleToggleSolo(id)}
+                        title={
+                          ctrl.solo
+                            ? `Disattiva Solo su ${ctrl.label}`
+                            : `Ascolta solo ${ctrl.label}`
+                        }
+                        className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] transition-colors ${
+                          ctrl.solo
+                            ? 'bg-[#E85D2A]/25 text-white ring-1 ring-[#E85D2A]/70'
+                            : dimmed
+                              ? 'bg-[#1B1F26] opacity-40 text-[#9BA3B0] hover:opacity-80'
+                              : 'bg-[#1B1F26] text-[#E2E8F0] hover:bg-[#2B313C]'
+                        }`}
+                      >
+                        <span
+                          className="h-1.5 w-1.5 rounded-full"
+                          style={{ backgroundColor: ctrl.color }}
+                        />
+                        {ctrl.label}
+                        {ctrl.solo && (
+                          <span className="font-mono text-[9px] font-bold text-[#FDBA74]">S</span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Interactive Mini Timeline Scrubber */}
+              {currentDuration > 0 && (
+                <div
+                  role="slider"
+                  aria-label="Posizione nel brano"
+                  aria-valuemin={0}
+                  aria-valuemax={Math.round(currentDuration)}
+                  aria-valuenow={Math.round(currentTime)}
+                  tabIndex={0}
+                  onClick={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const ratio = Math.max(
+                      0,
+                      Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))
+                    );
+                    handleSeek(ratio * currentDuration);
+                  }}
+                  className="relative hidden h-2 flex-1 min-w-[140px] max-w-[360px] cursor-pointer overflow-hidden rounded-full bg-[#15181E] md:block"
+                  title="Clicca per spostare la riproduzione"
+                >
+                  <div
+                    className="h-full bg-[#E85D2A]"
+                    style={{
+                      width: `${Math.max(0, Math.min(100, (currentTime / currentDuration) * 100))}%`,
+                    }}
+                  />
+                </div>
+              )}
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setScoreFocusMode(false)}
+                  className="inline-flex h-6 items-center gap-1 rounded border border-white/[0.14] bg-[#323844] px-2 text-[10px] font-medium text-[#E8EDF4] transition-colors hover:bg-[#414959] hover:text-white"
+                >
+                  <Minimize2 className="h-3 w-3" />
+                  Mostra tracce
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDockTab('mixer')}
+                  className="inline-flex h-6 items-center gap-1 rounded border border-white/[0.1] bg-[#1E2229] px-2 text-[10px] font-medium text-[#CBD5E1] transition-colors hover:bg-[#2F3541] hover:text-white"
+                >
+                  Torna al Mixer
+                </button>
+              </div>
+            </div>
+          ) : (
+            <section
+              aria-label="Arrangiamento tracce multitraccia"
+              onDragOver={handleTimelineDragOver}
+              onDragLeave={handleTimelineDragLeave}
+              onDrop={handleTimelineDrop}
+              className="relative flex flex-1 min-h-0 flex-col bg-[#B8BEC7] lg:overflow-y-auto"
+            >
             <ArrangementRuler
               duration={currentDuration}
               currentTime={currentTime}
@@ -2019,7 +2140,7 @@ export default function App() {
                   onSelectFx={(stemId) => {
                     setSelectedFxTarget(stemId);
                     setShowBottomDock(true);
-                    if (dockTab === 'mixer' || dockTab === 'export') {
+                    if (dockTab === 'mixer' || dockTab === 'export' || dockTab === 'score') {
                       setDockTab('eq');
                     }
                   }}
@@ -2098,13 +2219,16 @@ export default function App() {
                 </div>
               </div>
             )}
-          </section>
+            </section>
+          )}
 
-          {/* LOWER DOCK: REAPER Vertical Mixing Console (MCP) + Full-Width EQ / Comp / FX / Export */}
+          {/* LOWER DOCK: REAPER Vertical Mixing Console (MCP) + Full-Width EQ / Comp / FX / Score / Export */}
           {showBottomDock && (
             <section
               aria-label="Console Mixer e Rack Effetti"
-              className={`flex w-full shrink-0 flex-col border-t-2 border-[#171A20] bg-[#23272E] lg:overflow-hidden ${dockHeightClass}`}
+              className={`flex w-full flex-col border-t-2 border-[#171A20] bg-[#23272E] lg:overflow-hidden ${
+                isScoreMaximized ? 'flex-1 min-h-0' : `shrink-0 ${dockHeightClass}`
+              }`}
             >
               {/* REAPER-Style Bottom Docker Tab Bar */}
               <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#181B21] bg-[#262B33] px-3 py-1">
@@ -2119,6 +2243,7 @@ export default function App() {
                       { id: 'eq', label: 'EQ 6 Bande' },
                       { id: 'comp', label: 'Compressore' },
                       { id: 'fx', label: 'FX & Pitch' },
+                      { id: 'score', label: 'Trascrizione' },
                       { id: 'export', label: 'Esporta Audio' },
                     ] as const
                   ).map((tab) => {
@@ -2129,7 +2254,12 @@ export default function App() {
                         type="button"
                         role="tab"
                         aria-selected={active}
-                        onClick={() => setDockTab(tab.id)}
+                        onClick={() => {
+                          setDockTab(tab.id);
+                          if (tab.id === 'score') {
+                            setScoreFocusMode(true);
+                          }
+                        }}
                         className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
                           active
                             ? 'bg-[#464E5C] text-white'
@@ -2147,35 +2277,62 @@ export default function App() {
                     Canale: <span className="text-[#EEF2F7]">{selectedChannelLabel}</span>
                   </span>
 
-                  <div
-                    role="radiogroup"
-                    aria-label="Altezza pannello inferiore"
-                    className="hidden items-center gap-0.5 rounded bg-[#1B1F26] p-0.5 border border-black/30 lg:flex"
-                  >
-                    {(
-                      [
-                        { id: 'compact', label: 'S' },
-                        { id: 'normal', label: 'M' },
-                        { id: 'tall', label: 'L' },
-                      ] as const
-                    ).map((sz) => (
-                      <button
-                        key={sz.id}
-                        type="button"
-                        role="radio"
-                        aria-checked={dockSize === sz.id}
-                        onClick={() => setDockSize(sz.id)}
-                        title={`Altezza dock ${sz.label}`}
-                        className={`h-6 w-6 rounded font-mono text-[10px] font-semibold transition-colors ${
-                          dockSize === sz.id
-                            ? 'bg-[#464E5C] text-white'
-                            : 'text-[#9BA3B0] hover:text-white'
-                        }`}
-                      >
-                        {sz.label}
-                      </button>
-                    ))}
-                  </div>
+                  {dockTab === 'score' && (
+                    <button
+                      type="button"
+                      onClick={() => setScoreFocusMode((v) => !v)}
+                      title={
+                        scoreFocusMode
+                          ? 'Ripristina vista divisa con tracce audio sopra'
+                          : 'Espandi Trascrizione a tutto schermo'
+                      }
+                      className="inline-flex h-6 items-center gap-1 rounded border border-[#E85D2A]/50 bg-[#E85D2A]/15 px-2 text-[10px] font-semibold text-[#FFD8C7] transition-colors hover:bg-[#E85D2A]/30 hover:text-white"
+                    >
+                      {scoreFocusMode ? (
+                        <>
+                          <Minimize2 className="h-3 w-3" />
+                          Mostra tracce
+                        </>
+                      ) : (
+                        <>
+                          <Maximize2 className="h-3 w-3" />
+                          Tutto schermo
+                        </>
+                      )}
+                    </button>
+                  )}
+
+                  {!isScoreMaximized && (
+                    <div
+                      role="radiogroup"
+                      aria-label="Altezza pannello inferiore"
+                      className="hidden items-center gap-0.5 rounded bg-[#1B1F26] p-0.5 border border-black/30 lg:flex"
+                    >
+                      {(
+                        [
+                          { id: 'compact', label: 'S' },
+                          { id: 'normal', label: 'M' },
+                          { id: 'tall', label: 'L' },
+                        ] as const
+                      ).map((sz) => (
+                        <button
+                          key={sz.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={dockSize === sz.id}
+                          onClick={() => setDockSize(sz.id)}
+                          title={`Altezza dock ${sz.label}`}
+                          className={`h-6 w-6 rounded font-mono text-[10px] font-semibold transition-colors ${
+                            dockSize === sz.id
+                              ? 'bg-[#464E5C] text-white'
+                              : 'text-[#9BA3B0] hover:text-white'
+                          }`}
+                        >
+                          {sz.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
 
                   <button
                     type="button"
@@ -2241,7 +2398,43 @@ export default function App() {
                 </div>
               ) : (
                 <div className="flex-1 min-h-0 overflow-y-auto bg-[#23272E] p-3.5 lg:px-5 lg:py-3.5">
-                  {dockTab === 'export' ? (
+                  {dockTab === 'score' ? (
+                    track ? (
+                      <TranscriptionStudio
+                        track={track}
+                        stemControls={stemControls}
+                        clickSettings={clickSettings}
+                        currentTime={currentTime}
+                        isPlaying={isPlaying}
+                        ensureAudioContext={() => engine.ensureContext()}
+                        onSeek={handleSeek}
+                        isMaximized={isScoreMaximized}
+                        onToggleMaximized={() => setScoreFocusMode((v) => !v)}
+                      />
+                    ) : (
+                      <div className="flex h-full min-h-[180px] flex-col items-center justify-center gap-3 text-center">
+                        <p className="text-sm font-medium text-[#E2E8F0]">
+                          Carica e separa un brano per trascrivere spartiti, tablature chitarra/basso/batteria e testo karaoke.
+                        </p>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => fileInputRef.current?.click()}
+                            className="rounded bg-[#E85D2A] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#D45121]"
+                          >
+                            Carica file audio
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setShowSourceDrawer(true)}
+                            className="rounded border border-white/15 bg-[#343A46] px-3.5 py-1.5 text-xs font-medium text-[#E2E8F0] transition-colors hover:bg-[#434B59]"
+                          >
+                            Apri sorgente / PC Locale
+                          </button>
+                        </div>
+                      </div>
+                    )
+                  ) : dockTab === 'export' ? (
                     track ? (
                       <ExportPanel
                         docked
