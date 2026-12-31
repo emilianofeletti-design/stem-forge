@@ -71,41 +71,41 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   onApplyPreset,
 }) => {
   return (
-    <div className="flex flex-col gap-3.5 border-b border-white/[0.08] bg-[#14171C] px-4 py-3.5 sm:px-5">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+    <div className="flex flex-col gap-2 border-b border-white/[0.08] bg-[#14171C] px-3.5 py-2.5 lg:px-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         {/* Primary Playback Controls & Timecode */}
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={onRestart}
             title="Torna all'inizio"
-            className="flex h-10 w-10 items-center justify-center rounded-lg border border-white/[0.09] bg-[#1A1E25] text-[#CBD5E1] transition-colors hover:border-white/20 hover:text-white shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A]"
+            className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/[0.09] bg-[#1A1E25] text-[#CBD5E1] transition-colors hover:border-white/20 hover:text-white shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A]"
           >
-            <RotateCcw className="h-4 w-4" />
+            <RotateCcw className="h-3.5 w-3.5" />
           </button>
 
           <button
             type="button"
             onClick={onSkipBack}
             title="Indietro di 5 secondi"
-            className="flex h-10 w-10 items-center justify-center rounded-lg border border-white/[0.09] bg-[#1A1E25] text-[#CBD5E1] transition-colors hover:border-white/20 hover:text-white shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A]"
+            className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/[0.09] bg-[#1A1E25] text-[#CBD5E1] transition-colors hover:border-white/20 hover:text-white shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A]"
           >
-            <SkipBack className="h-4 w-4" />
+            <SkipBack className="h-3.5 w-3.5" />
           </button>
 
           <button
             type="button"
             onClick={onTogglePlay}
-            className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#E85D2A] px-5 text-sm font-semibold text-white transition-colors hover:bg-[#D45121] whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E85D2A]"
+            className="inline-flex h-9 items-center gap-2 rounded-lg bg-[#E85D2A] px-4 text-xs font-semibold text-white transition-colors hover:bg-[#D45121] whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E85D2A]"
           >
             {isPlaying ? (
               <>
-                <Pause className="h-4 w-4 fill-current" />
+                <Pause className="h-3.5 w-3.5 fill-current" />
                 Pausa
               </>
             ) : (
               <>
-                <Play className="h-4 w-4 fill-current" />
+                <Play className="h-3.5 w-3.5 fill-current" />
                 Riproduci
               </>
             )}
@@ -116,7 +116,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             onClick={onToggleLoop}
             aria-pressed={loopEnabled}
             title="Attiva loop sezione A–B"
-            className={`inline-flex h-10 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
+            className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
               loopEnabled
                 ? 'border-[#E85D2A] bg-[#E85D2A]/15 text-[#F6A586]'
                 : 'border-white/[0.09] bg-[#1A1E25] text-[#94A3B8] hover:border-white/20 hover:text-white'
@@ -136,7 +136,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
                 ? 'Attiva o disattiva la traccia Click sincronizzata (tasto C)'
                 : 'Genera e attiva il metronomo dalla batteria isolata (tasto C)'
             }
-            className={`inline-flex h-10 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors disabled:opacity-60 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
+            className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:opacity-60 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
               clickGenerated && clickEnabled
                 ? 'border-[#FBBF24]/70 bg-[#FBBF24]/15 text-[#FDE68A]'
                 : 'border-white/[0.09] bg-[#1A1E25] text-[#94A3B8] hover:border-white/20 hover:text-white'
@@ -155,7 +155,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             )}
           </button>
 
-          <div className="ml-1 hidden items-baseline gap-1.5 font-mono text-sm tabular-nums sm:flex">
+          <div className="ml-1 hidden items-baseline gap-1.5 rounded-md border border-white/[0.06] bg-[#0B0D10] px-2.5 py-1.5 font-mono text-xs tabular-nums sm:flex">
             <span className="font-semibold text-[#F8FAFC]">
               {formatTimecode(currentTime)}
             </span>
@@ -248,8 +248,8 @@ export const TransportBar: React.FC<TransportBarProps> = ({
       </div>
 
       {/* Quick Mix Presets Row */}
-      <div className="flex flex-wrap items-center gap-2 border-t border-white/[0.06] pt-3">
-        <span className="mr-1 text-xs text-[#7E8898]">Preset rapidi</span>
+      <div className="flex flex-wrap items-center gap-1.5 border-t border-white/[0.06] pt-2">
+        <span className="mr-1 text-[11px] text-[#7E8898]">Preset mix</span>
         {MIX_PRESETS.map((preset) => {
           const active = activePresetId === preset.id;
           return (
@@ -258,7 +258,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
               type="button"
               onClick={() => onApplyPreset(preset)}
               title={preset.description}
-              className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
+              className={`rounded border px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
                 active
                   ? 'border-[#E85D2A]/70 bg-[#E85D2A]/15 text-[#F6A586]'
                   : 'border-white/[0.08] bg-[#101318] text-[#94A3B8] hover:border-white/20 hover:text-white'

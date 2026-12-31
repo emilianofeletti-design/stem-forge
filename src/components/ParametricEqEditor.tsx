@@ -22,6 +22,7 @@ interface ParametricEqEditorProps {
   onToggleGlobalEq: (enabled: boolean) => void;
   onApplyEqPreset: (bands: EQBand[]) => void;
   onResetEq: () => void;
+  compact?: boolean;
 }
 
 const MIN_FREQ = 20;
@@ -91,6 +92,7 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
   onToggleGlobalEq,
   onApplyEqPreset,
   onResetEq,
+  compact = false,
 }) => {
   const [selectedBandId, setSelectedBandId] = useState<number>(4);
   const [draggingBandId, setDraggingBandId] = useState<number | null>(null);
@@ -98,7 +100,8 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
   const altSoloRef = useRef<boolean>(false);
   const graphWrapRef = useRef<HTMLDivElement | null>(null);
   const spectrumCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [graphSize, setGraphSize] = useState({ width: 640, height: 224 });
+  const graphHeight = compact ? 196 : 224;
+  const [graphSize, setGraphSize] = useState({ width: 460, height: graphHeight });
 
   const selectedBand =
     eq.bands.find((b) => b.id === selectedBandId) ?? eq.bands[0];
@@ -142,14 +145,14 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
     const update = () => {
       setGraphSize({
         width: Math.max(280, Math.floor(el.clientWidth)),
-        height: 224,
+        height: graphHeight,
       });
     };
     update();
     const ro = new ResizeObserver(update);
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [graphHeight]);
 
   // Compute mathematically exact combined + per-band frequency responses from Web Audio BiquadFilterNode
   const curves = useMemo(() => {
@@ -638,7 +641,11 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
       </div>
 
       {/* 6-Band Strip Selector */}
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+      <div
+        className={`grid grid-cols-2 gap-2 sm:grid-cols-3 ${
+          compact ? '' : 'lg:grid-cols-6'
+        }`}
+      >
         {eq.bands.map((band, idx) => {
           const color = BAND_COLORS[idx % BAND_COLORS.length];
           const isSelected = band.id === selectedBand.id;

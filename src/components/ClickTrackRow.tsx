@@ -138,7 +138,7 @@ export const ClickTrackRow: React.FC<ClickTrackRowProps> = ({
   const isLiveDrumMode = settings.followDrums && hasTrackedBeats;
 
   return (
-    <div className="grid grid-cols-1 gap-4 border-t border-white/[0.1] bg-[#11151C] px-4 py-4 lg:grid-cols-[290px_1fr] lg:items-start lg:gap-5">
+    <div className="grid grid-cols-1 gap-3 border-t border-white/[0.1] bg-[#11151C] px-3.5 py-3 lg:grid-cols-[264px_1fr] lg:items-start lg:gap-4">
       {/* Left Channel Strip */}
       <div className="flex flex-col gap-2.5">
         <div className="flex items-center justify-between gap-2">

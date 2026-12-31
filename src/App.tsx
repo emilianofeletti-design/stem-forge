@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Scissors } from 'lucide-react';
+import {
+  FolderOpen,
+  PanelRightClose,
+  PanelRightOpen,
+  Scissors,
+  X,
+} from 'lucide-react';
 import {
   ALL_STEM_IDS,
   EQ_PRESETS,
@@ -129,6 +135,9 @@ export default function App() {
   );
   const [selectedFxTarget, setSelectedFxTarget] = useState<'master' | StemId>('master');
   const [activePresetId, setActivePresetId] = useState<string | null>('original');
+  const [showSourceDrawer, setShowSourceDrawer] = useState(false);
+  const [showInspector, setShowInspector] = useState(true);
+  const [inspectorTab, setInspectorTab] = useState<'eq' | 'comp' | 'fx' | 'export'>('eq');
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -546,6 +555,7 @@ export default function App() {
         setCurrentTime(0);
         setLoopEnabled(false);
         setLoopRange([0, Math.min(12, separated.duration * 0.4)]);
+        setShowSourceDrawer(false);
       } catch (err) {
         if (!(err instanceof DOMException && err.name === 'AbortError')) {
           const msg =
@@ -1407,54 +1417,135 @@ export default function App() {
   };
 
   const anySolo = activeStems.some((id) => stemControls[id].solo);
+  const isDawActive = Boolean(track);
+  const sourceDrawerOpen =
+    !isDawActive || showSourceDrawer || Boolean(separationProgress) || Boolean(errorMessage);
 
   return (
-    <div className="min-h-screen bg-[#0D0F12] text-[#F1F3F5]">
+    <div
+      className={`min-h-screen bg-[#0D0F12] text-[#F1F3F5] flex flex-col ${
+        isDawActive ? 'lg:h-screen lg:overflow-hidden' : ''
+      }`}
+    >
+      {/* Keep hidden file input mounted even when Source Drawer is collapsed in DAW mode */}
+      {isDawActive && !sourceDrawerOpen && (
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="audio/*,video/*"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) {
+              void handleProcessAudioFile(file);
+            }
+            e.target.value = '';
+          }}
+        />
+      )}
+
       {/* Strictly 3-Zone Top Navigation Bar */}
-      <header className="sticky top-0 z-30 border-b border-white/[0.07] bg-[#0D0F12]/95 backdrop-blur-sm">
-        <div className="mx-auto flex max-w-[1400px] items-center justify-between gap-8 px-4 py-3.5 sm:px-6 lg:px-8">
+      <header className="sticky top-0 z-30 shrink-0 border-b border-white/[0.08] bg-[#0D0F12]/95 backdrop-blur-sm">
+        <div
+          className={`flex items-center justify-between gap-8 ${
+            isDawActive
+              ? 'w-full px-4 py-2.5 lg:px-5'
+              : 'mx-auto w-full max-w-[1320px] px-4 py-3 sm:px-6'
+          }`}
+        >
           <a
             href="#studio"
-            className="font-display text-lg font-bold tracking-tight text-[#F8FAFC] whitespace-nowrap shrink-0"
+            onClick={(e) => {
+              if (isDawActive) {
+                e.preventDefault();
+                setShowSourceDrawer(false);
+              }
+            }}
+            className="font-display text-base font-bold tracking-tight text-[#F8FAFC] whitespace-nowrap shrink-0"
           >
             StemForge
           </a>
 
           <nav
             aria-label="Navigazione principale"
-            className="hidden items-center gap-7 text-sm font-medium text-[#94A3B8] md:flex"
+            className="hidden items-center gap-7 text-xs font-medium text-[#94A3B8] md:flex"
           >
-            <a
-              href="#studio"
-              className="transition-colors hover:text-white whitespace-nowrap shrink-0"
+            <button
+              type="button"
+              onClick={() => {
+                if (isDawActive) {
+                  setShowSourceDrawer((v) => !v);
+                } else {
+                  document.getElementById('studio')?.scrollIntoView({ behavior: 'smooth' });
+                }
+              }}
+              className={`transition-colors whitespace-nowrap shrink-0 ${
+                isDawActive && showSourceDrawer ? 'text-white' : 'hover:text-white'
+              }`}
             >
-              Studio
-            </a>
-            <a
-              href="#effetti"
-              className="transition-colors hover:text-white whitespace-nowrap shrink-0"
+              Sorgente
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowSourceDrawer(false);
+                if (!isDawActive) {
+                  document.getElementById('studio')?.scrollIntoView({ behavior: 'smooth' });
+                }
+              }}
+              className={`transition-colors whitespace-nowrap shrink-0 ${
+                isDawActive && !showSourceDrawer ? 'text-white' : 'hover:text-white'
+              }`}
             >
-              Effetti
-            </a>
-            <a
-              href="#esporta"
-              className="transition-colors hover:text-white whitespace-nowrap shrink-0"
+              Mixer
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (isDawActive) {
+                  if (showInspector && inspectorTab !== 'export') {
+                    setShowInspector(false);
+                  } else {
+                    setShowInspector(true);
+                    if (inspectorTab === 'export') setInspectorTab('eq');
+                  }
+                } else {
+                  document.getElementById('effetti')?.scrollIntoView({ behavior: 'smooth' });
+                }
+              }}
+              className={`transition-colors whitespace-nowrap shrink-0 ${
+                isDawActive && showInspector && inspectorTab !== 'export'
+                  ? 'text-white'
+                  : 'hover:text-white'
+              }`}
             >
-              Esporta
-            </a>
-            <a
-              href="#dettagli"
-              className="transition-colors hover:text-white whitespace-nowrap shrink-0"
+              Ispettore FX
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (isDawActive) {
+                  setShowInspector(true);
+                  setInspectorTab('export');
+                } else {
+                  document.getElementById('dettagli')?.scrollIntoView({ behavior: 'smooth' });
+                }
+              }}
+              className={`transition-colors whitespace-nowrap shrink-0 ${
+                isDawActive && showInspector && inspectorTab === 'export'
+                  ? 'text-white'
+                  : 'hover:text-white'
+              }`}
             >
-              Come funziona
-            </a>
+              {isDawActive ? 'Esporta' : 'Come funziona'}
+            </button>
           </nav>
 
           <div className="shrink-0">
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="rounded-lg bg-[#E85D2A] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#D45121] whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E85D2A]"
+              className="rounded-lg bg-[#E85D2A] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#D45121] whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E85D2A]"
             >
               Carica file
             </button>
@@ -1462,255 +1553,222 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Studio Workspace */}
-      <main
-        id="studio"
-        className="mx-auto flex max-w-[1400px] flex-col gap-6 px-4 py-6 sm:px-6 lg:px-8"
-      >
-        {/* Source Input Hub: YouTube / File + 4/6/8/10 Stem & AI Engine Selector */}
-        <SourceInputPanel
-          separationMode={separationMode}
-          onChangeSeparationMode={handleChangeSeparationMode}
-          separationEngine={separationEngine}
-          onChangeSeparationEngine={handleChangeSeparationEngine}
-          stage1Profile={stage1Profile}
-          onChangeStage1Profile={handleChangeStage1Profile}
-          trimBeforeSeparate={trimBeforeSeparate}
-          onChangeTrimBeforeSeparate={setTrimBeforeSeparate}
-          serverPipeline={serverPipeline}
-          serverHealth={serverHealth}
-          serverChecking={serverChecking}
-          localLaunching={localLaunching}
-          localLaunchHint={localLaunchHint}
-          onChangeServerPipeline={handleChangeServerPipeline}
-          onCheckServer={() => void handleCheckServer(false)}
-          onLaunchLocalServer={handleLaunchLocalServer}
-          onShutdownLocalServer={() => void handleShutdownLocalServer()}
-          onClearLocalServerConfig={handleClearLocalServerConfig}
-          separationProgress={separationProgress}
-          savedSourceInfo={savedSourceInfo}
-          hasActiveTrack={Boolean(track)}
-          onRetrySeparation={() => void handleRetrySeparation()}
-          onOpenTrimSavedSource={() => void handleOpenTrimPanel()}
-          onDownloadSavedSource={() => void handleDownloadSavedSourceWav()}
-          onDiscardSavedSource={handleDiscardSavedSource}
-          errorMessage={errorMessage}
-          onDismissError={() => setErrorMessage(null)}
-          onCancelSeparation={() => {
-            abortRef.current?.abort();
-            setSeparationProgress(null);
-          }}
-          ensureAudioContext={() => engine.ensureContext()}
-          onProcessAudioFile={(file, meta) => void handleProcessAudioFile(file, meta)}
-          onProcessArrayBuffer={(buf, meta) => void processArrayBuffer(buf, meta)}
-          onProcessAudioBuffer={(audioBuf, meta) => void processAudioBuffer(audioBuf, meta)}
-          fileInputRef={fileInputRef}
-        />
-
-        {/* Pre-Separation Audio Trim / Range Selector (Inizio -> Fine) */}
-        {pendingTrimSource && (
-          <AudioTrimPanel
-            buffer={pendingTrimSource.source.buffer}
-            title={pendingTrimSource.source.title}
-            artist={pendingTrimSource.source.artist}
-            initialRange={pendingTrimSource.initialRange}
-            isBusy={Boolean(separationProgress)}
-            ensureAudioContext={() => engine.ensureContext()}
-            onSeparateRange={(startSec, endSec) =>
-              void handleSeparateTrimmedRange(startSec, endSec)
-            }
-            onSeparateFull={() => void handleSeparateFullPending()}
-            onCancel={() => setPendingTrimSource(null)}
-          />
-        )}
-
-        {/* Multi-Track Mixer & Interactive Waveforms */}
-        {track ? (
-          <section
-            aria-label="Mixer tracce separate"
-            className="overflow-hidden rounded-xl border border-white/[0.08] bg-[#14171C]"
-          >
-            {/* Active Track Header Metadata + Live 4/6/8/10 Mode & Engine Switcher */}
-            <div className="flex flex-col gap-3 border-b border-white/[0.07] bg-[#111419] px-4 py-3.5 lg:flex-row lg:items-center lg:justify-between sm:px-5">
+      {track ? (
+        /* Full-Viewport Edge-to-Edge Desktop DAW Workspace */
+        <main id="studio" className="flex flex-1 min-h-0 flex-col lg:overflow-hidden">
+          {/* Docked Session Strip: Track Info + Quick Source / Trim / Engine / Stem / Inspector Controls */}
+          <div className="shrink-0 flex flex-col gap-2 border-b border-white/[0.08] bg-[#111419] px-3.5 py-2 lg:flex-row lg:items-center lg:justify-between lg:px-4">
+            <div className="flex min-w-0 items-center gap-3">
               <div className="min-w-0">
-                <h2 className="truncate text-base font-semibold text-[#F8FAFC]">
-                  {track.title}
-                </h2>
-                <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#8A94A3]">
-                  <span>{track.artist}</span>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-mono tabular-nums">
-                    {formatTimecode(track.duration)}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-mono tabular-nums">
-                    {(track.sampleRate / 1000).toFixed(1)} kHz Stereo
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-mono tabular-nums text-[#CBD5E1]">
-                    {track.activeStems.length} Stem
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span
-                    className={`font-mono ${
-                      track.engineUsed === 'server'
-                        ? 'text-[#A7F3D0]'
+                <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                  <h1 className="truncate text-sm font-semibold text-[#F8FAFC]">
+                    {track.title}
+                  </h1>
+                  <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[#8A94A3]">
+                    <span>{track.artist}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums">
+                      {formatTimecode(track.duration)}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums">
+                      {(track.sampleRate / 1000).toFixed(1)} kHz
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums text-[#CBD5E1]">
+                      {track.activeStems.length} Stem
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span
+                      className={`font-mono ${
+                        track.engineUsed === 'server'
+                          ? 'text-[#A7F3D0]'
+                          : track.engineUsed === 'cascade-fast'
+                            ? 'text-[#FBD3C2]'
+                            : track.engineUsed === 'cascade'
+                              ? 'text-[#6EE7B7]'
+                              : track.engineUsed === 'htdemucs'
+                                ? 'text-[#7DD3FC]'
+                                : 'text-[#94A3B8]'
+                      }`}
+                    >
+                      {track.engineUsed === 'server'
+                        ? `PC Locale (${serverHealth?.gpuName || (serverHealth?.directml ? 'DirectML' : serverHealth?.device?.toUpperCase() || 'AI')})`
                         : track.engineUsed === 'cascade-fast'
-                          ? 'text-[#FBD3C2]'
+                          ? `Cascata Veloce (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
                           : track.engineUsed === 'cascade'
-                            ? 'text-[#6EE7B7]'
+                            ? `Cascata Max (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
                             : track.engineUsed === 'htdemucs'
-                              ? 'text-[#7DD3FC]'
-                              : 'text-[#94A3B8]'
-                    }`}
-                  >
-                    {track.engineUsed === 'server'
-                      ? `PC Locale (${serverHealth?.gpuName || (serverHealth?.directml ? 'DirectML' : serverHealth?.device?.toUpperCase() || 'AI')})`
-                      : track.engineUsed === 'cascade-fast'
-                        ? `Cascata Veloce (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
-                        : track.engineUsed === 'cascade'
-                          ? `Cascata Max (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
-                          : track.engineUsed === 'htdemucs'
-                            ? `HTDemucs (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
-                            : 'DSP Veloce'}
-                  </span>
-                  {clickGenerated && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono tabular-nums text-[#FBBF24]">
-                        {clickSettings.bpm} BPM
-                      </span>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2.5">
-                {(fullSourceRef.current || savedSourceInfo) && (
-                  <button
-                    type="button"
-                    disabled={Boolean(separationProgress)}
-                    onClick={() => void handleOpenTrimPanel()}
-                    title="Seleziona un altro tratto Inizio–Fine dal brano originale e separalo in pochi secondi"
-                    className="inline-flex h-7 items-center gap-1 rounded-md border border-[#E85D2A]/40 bg-[#E85D2A]/10 px-2.5 text-[11px] font-medium text-[#FBD3C2] transition-colors hover:bg-[#E85D2A]/20 disabled:opacity-50 whitespace-nowrap shrink-0"
-                  >
-                    <Scissors className="h-3 w-3" />
-                    Taglia tratto
-                  </button>
-                )}
-
-                <div
-                  role="radiogroup"
-                  aria-label="Cambia motore di separazione sul brano corrente"
-                  className="flex flex-wrap items-center gap-1 rounded-md bg-[#0B0D10] p-0.5"
-                >
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={track.engineUsed === 'server'}
-                    disabled={Boolean(separationProgress)}
-                    onClick={() => handleChangeSeparationEngine('server')}
-                    className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
-                      track.engineUsed === 'server'
-                        ? 'bg-[#10B981]/25 text-[#A7F3D0]'
-                        : 'text-[#8A94A3] hover:text-white'
-                    }`}
-                  >
-                    PC Locale
-                  </button>
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={track.engineUsed === 'cascade-fast'}
-                    disabled={Boolean(separationProgress)}
-                    onClick={() => handleChangeSeparationEngine('cascade-fast')}
-                    className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
-                      track.engineUsed === 'cascade-fast'
-                        ? 'bg-[#E85D2A]/25 text-[#FBD3C2]'
-                        : 'text-[#8A94A3] hover:text-white'
-                    }`}
-                  >
-                    Cascata Veloce
-                  </button>
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={track.engineUsed === 'cascade'}
-                    disabled={Boolean(separationProgress)}
-                    onClick={() => handleChangeSeparationEngine('cascade')}
-                    className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
-                      track.engineUsed === 'cascade'
-                        ? 'bg-[#10B981]/25 text-[#6EE7B7]'
-                        : 'text-[#8A94A3] hover:text-white'
-                    }`}
-                  >
-                    Cascata Max
-                  </button>
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={track.engineUsed === 'htdemucs'}
-                    disabled={Boolean(separationProgress)}
-                    onClick={() => handleChangeSeparationEngine('htdemucs')}
-                    className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
-                      track.engineUsed === 'htdemucs'
-                        ? 'bg-[#38BDF8]/20 text-[#7DD3FC]'
-                        : 'text-[#8A94A3] hover:text-white'
-                    }`}
-                  >
-                    HTDemucs
-                  </button>
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={track.engineUsed === 'fast'}
-                    disabled={Boolean(separationProgress)}
-                    onClick={() => handleChangeSeparationEngine('fast')}
-                    className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
-                      track.engineUsed === 'fast'
-                        ? 'bg-[#22262E] text-white'
-                        : 'text-[#8A94A3] hover:text-white'
-                    }`}
-                  >
-                    DSP
-                  </button>
-                </div>
-
-                <div
-                  role="radiogroup"
-                  aria-label="Cambia numero di stem sul brano corrente"
-                  className="flex items-center gap-1 rounded-md bg-[#0B0D10] p-0.5"
-                >
-                  {SEPARATION_MODE_ORDER.map((modeId) => {
-                    const cfg = SEPARATION_MODE_CONFIG[modeId];
-                    const active = track.mode === modeId;
-                    return (
-                      <button
-                        key={modeId}
-                        type="button"
-                        role="radio"
-                        aria-checked={active}
-                        disabled={Boolean(separationProgress)}
-                        onClick={() => handleChangeSeparationMode(modeId)}
-                        className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
-                          active
-                            ? 'bg-[#22262E] text-white'
-                            : 'text-[#8A94A3] hover:text-white'
-                        }`}
-                      >
-                        {cfg.shortLabel}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="hidden text-xs text-[#7E8898] xl:block">
-                  Spazio: Play · C: Click · 1–{track.activeStems.length === 10 ? '0' : track.activeStems.length}: Mute · Shift: Solo
+                              ? `HTDemucs (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
+                              : 'DSP Veloce'}
+                    </span>
+                    {clickGenerated && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums text-[#FBBF24]">
+                          {clickSettings.bpm} BPM
+                        </span>
+                      </>
+                    )}
+                  </div>
                 </div>
               </div>
             </div>
 
-            {/* Transport & Quick Presets */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowSourceDrawer((v) => !v)}
+                className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  showSourceDrawer
+                    ? 'border-[#E85D2A]/60 bg-[#E85D2A]/15 text-[#FBD3C2]'
+                    : 'border-white/[0.1] bg-[#181C22] text-[#CBD5E1] hover:border-white/20 hover:text-white'
+                }`}
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+                {showSourceDrawer ? 'Chiudi sorgente' : 'Nuovo brano'}
+              </button>
+
+              {(fullSourceRef.current || savedSourceInfo) && (
+                <button
+                  type="button"
+                  disabled={Boolean(separationProgress)}
+                  onClick={() => void handleOpenTrimPanel()}
+                  title="Seleziona un altro tratto Inizio–Fine dal brano originale e separalo in pochi secondi"
+                  className="inline-flex h-7 items-center gap-1 rounded-md border border-[#E85D2A]/40 bg-[#E85D2A]/10 px-2.5 text-[11px] font-medium text-[#FBD3C2] transition-colors hover:bg-[#E85D2A]/20 disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <Scissors className="h-3 w-3" />
+                  Taglia tratto
+                </button>
+              )}
+
+              <div
+                role="radiogroup"
+                aria-label="Cambia motore di separazione sul brano corrente"
+                className="flex flex-wrap items-center gap-0.5 rounded-md bg-[#0B0D10] p-0.5"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={track.engineUsed === 'server'}
+                  disabled={Boolean(separationProgress)}
+                  onClick={() => handleChangeSeparationEngine('server')}
+                  className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                    track.engineUsed === 'server'
+                      ? 'bg-[#10B981]/25 text-[#A7F3D0]'
+                      : 'text-[#8A94A3] hover:text-white'
+                  }`}
+                >
+                  PC Locale
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={track.engineUsed === 'cascade-fast'}
+                  disabled={Boolean(separationProgress)}
+                  onClick={() => handleChangeSeparationEngine('cascade-fast')}
+                  className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                    track.engineUsed === 'cascade-fast'
+                      ? 'bg-[#E85D2A]/25 text-[#FBD3C2]'
+                      : 'text-[#8A94A3] hover:text-white'
+                  }`}
+                >
+                  Cascata Veloce
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={track.engineUsed === 'cascade'}
+                  disabled={Boolean(separationProgress)}
+                  onClick={() => handleChangeSeparationEngine('cascade')}
+                  className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                    track.engineUsed === 'cascade'
+                      ? 'bg-[#10B981]/25 text-[#6EE7B7]'
+                      : 'text-[#8A94A3] hover:text-white'
+                  }`}
+                >
+                  Cascata Max
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={track.engineUsed === 'htdemucs'}
+                  disabled={Boolean(separationProgress)}
+                  onClick={() => handleChangeSeparationEngine('htdemucs')}
+                  className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                    track.engineUsed === 'htdemucs'
+                      ? 'bg-[#38BDF8]/20 text-[#7DD3FC]'
+                      : 'text-[#8A94A3] hover:text-white'
+                  }`}
+                >
+                  HTDemucs
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={track.engineUsed === 'fast'}
+                  disabled={Boolean(separationProgress)}
+                  onClick={() => handleChangeSeparationEngine('fast')}
+                  className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                    track.engineUsed === 'fast'
+                      ? 'bg-[#22262E] text-white'
+                      : 'text-[#8A94A3] hover:text-white'
+                  }`}
+                >
+                  DSP
+                </button>
+              </div>
+
+              <div
+                role="radiogroup"
+                aria-label="Cambia numero di stem sul brano corrente"
+                className="flex items-center gap-0.5 rounded-md bg-[#0B0D10] p-0.5"
+              >
+                {SEPARATION_MODE_ORDER.map((modeId) => {
+                  const cfg = SEPARATION_MODE_CONFIG[modeId];
+                  const active = track.mode === modeId;
+                  return (
+                    <button
+                      key={modeId}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      disabled={Boolean(separationProgress)}
+                      onClick={() => handleChangeSeparationMode(modeId)}
+                      className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                        active
+                          ? 'bg-[#22262E] text-white'
+                          : 'text-[#8A94A3] hover:text-white'
+                      }`}
+                    >
+                      {cfg.shortLabel}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowInspector((v) => !v)}
+                title={showInspector ? 'Nascondi pannello Ispettore FX' : 'Mostra pannello Ispettore FX'}
+                className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  showInspector
+                    ? 'border-white/[0.16] bg-[#22262E] text-white'
+                    : 'border-white/[0.09] bg-[#181C22] text-[#94A3B8] hover:text-white'
+                }`}
+              >
+                {showInspector ? (
+                  <PanelRightClose className="h-3.5 w-3.5" />
+                ) : (
+                  <PanelRightOpen className="h-3.5 w-3.5" />
+                )}
+                Ispettore
+              </button>
+            </div>
+          </div>
+
+          {/* Docked Transport & Quick Mix Presets */}
+          <div className="shrink-0">
             <TransportBar
               isPlaying={isPlaying}
               currentTime={currentTime}
@@ -1741,228 +1799,429 @@ export default function App() {
               }
               onApplyPreset={handleApplyPreset}
             />
+          </div>
 
-            {/* Master Overview Timeline + Optional Loop A-B Sliders */}
-            <div className="border-b border-white/[0.08] bg-[#101317] px-4 py-3 sm:px-5">
-              <div className="mb-1.5 flex items-center justify-between text-[11px] text-[#7E8898]">
-                <span>Timeline Master · Clicca o trascina per controllo preciso</span>
-                <span className="font-mono tabular-nums">
-                  {formatTimecode(currentTime)} / {formatTimecode(track.duration)}
-                </span>
+          {/* Collapsible Source Input & Pre-Separation Trim Drawer */}
+          {(sourceDrawerOpen || pendingTrimSource) && (
+            <div className="shrink-0 max-h-[55vh] overflow-y-auto border-b border-white/[0.1] bg-[#0F1216] p-3.5 lg:px-4">
+              <div className="flex flex-col gap-3">
+                {sourceDrawerOpen && (
+                  <SourceInputPanel
+                    separationMode={separationMode}
+                    onChangeSeparationMode={handleChangeSeparationMode}
+                    separationEngine={separationEngine}
+                    onChangeSeparationEngine={handleChangeSeparationEngine}
+                    stage1Profile={stage1Profile}
+                    onChangeStage1Profile={handleChangeStage1Profile}
+                    trimBeforeSeparate={trimBeforeSeparate}
+                    onChangeTrimBeforeSeparate={setTrimBeforeSeparate}
+                    serverPipeline={serverPipeline}
+                    serverHealth={serverHealth}
+                    serverChecking={serverChecking}
+                    localLaunching={localLaunching}
+                    localLaunchHint={localLaunchHint}
+                    onChangeServerPipeline={handleChangeServerPipeline}
+                    onCheckServer={() => void handleCheckServer(false)}
+                    onLaunchLocalServer={handleLaunchLocalServer}
+                    onShutdownLocalServer={() => void handleShutdownLocalServer()}
+                    onClearLocalServerConfig={handleClearLocalServerConfig}
+                    separationProgress={separationProgress}
+                    savedSourceInfo={savedSourceInfo}
+                    hasActiveTrack={Boolean(track)}
+                    onRetrySeparation={() => void handleRetrySeparation()}
+                    onOpenTrimSavedSource={() => void handleOpenTrimPanel()}
+                    onDownloadSavedSource={() => void handleDownloadSavedSourceWav()}
+                    onDiscardSavedSource={handleDiscardSavedSource}
+                    errorMessage={errorMessage}
+                    onDismissError={() => setErrorMessage(null)}
+                    onCancelSeparation={() => {
+                      abortRef.current?.abort();
+                      setSeparationProgress(null);
+                    }}
+                    ensureAudioContext={() => engine.ensureContext()}
+                    onProcessAudioFile={(file, meta) => void handleProcessAudioFile(file, meta)}
+                    onProcessArrayBuffer={(buf, meta) => void processArrayBuffer(buf, meta)}
+                    onProcessAudioBuffer={(audioBuf, meta) =>
+                      void processAudioBuffer(audioBuf, meta)
+                    }
+                    fileInputRef={fileInputRef}
+                  />
+                )}
+
+                {pendingTrimSource && (
+                  <AudioTrimPanel
+                    buffer={pendingTrimSource.source.buffer}
+                    title={pendingTrimSource.source.title}
+                    artist={pendingTrimSource.source.artist}
+                    initialRange={pendingTrimSource.initialRange}
+                    isBusy={Boolean(separationProgress)}
+                    ensureAudioContext={() => engine.ensureContext()}
+                    onSeparateRange={(startSec, endSec) =>
+                      void handleSeparateTrimmedRange(startSec, endSec)
+                    }
+                    onSeparateFull={() => void handleSeparateFullPending()}
+                    onCancel={() => setPendingTrimSource(null)}
+                  />
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* 2-Pane Split Desktop Workspace: Left = Multitrack Arrangement | Right = Docked Studio Inspector */}
+          <div className="flex flex-1 min-h-0 flex-col lg:flex-row lg:overflow-hidden">
+            {/* Left/Center Main Multitrack Arrangement (Independently Scrollable) */}
+            <section
+              aria-label="Mixer tracce separate"
+              className="flex flex-1 min-w-0 flex-col bg-[#13161B] lg:h-full lg:overflow-y-auto"
+            >
+              {/* Sticky Master Overview Timeline + Optional Loop A-B Sliders */}
+              <div className="sticky top-0 z-10 border-b border-white/[0.08] bg-[#101317]/95 px-3.5 py-2 backdrop-blur-sm">
+                <div className="mb-1 flex items-center justify-between gap-2 text-[11px] text-[#7E8898]">
+                  <span className="truncate">
+                    Timeline Master · Spazio: Play · C: Click · 1–
+                    {track.activeStems.length === 10 ? '0' : track.activeStems.length}: Mute · Shift: Solo
+                  </span>
+                  <span className="font-mono tabular-nums shrink-0 text-[#CBD5E1]">
+                    {formatTimecode(currentTime)} / {formatTimecode(track.duration)}
+                  </span>
+                </div>
+
+                <WaveformCanvas
+                  peaks={track.masterPeaks}
+                  duration={track.duration}
+                  currentTime={currentTime}
+                  color="#E2E8F0"
+                  height={34}
+                  loopRange={loopEnabled ? loopRange : null}
+                  onSeek={handleSeek}
+                  ariaLabel="Timeline master interattiva"
+                />
+
+                {loopEnabled && (
+                  <div className="mt-2.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="flex items-center gap-2.5 text-xs">
+                      <span className="w-14 font-medium text-[#CBD5E1]">Inizio A</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={Math.max(0.5, loopRange[1] - 0.5)}
+                        step={0.1}
+                        value={loopRange[0]}
+                        onChange={(e) => {
+                          const nextA = parseFloat(e.target.value);
+                          setLoopRange([nextA, loopRange[1]]);
+                        }}
+                        className="studio-slider flex-1"
+                      />
+                      <span className="w-12 text-right font-mono text-[11px] tabular-nums text-[#8A94A3]">
+                        {formatTimecode(loopRange[0])}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2.5 text-xs">
+                      <span className="w-14 font-medium text-[#CBD5E1]">Fine B</span>
+                      <input
+                        type="range"
+                        min={Math.min(track.duration - 0.2, loopRange[0] + 0.5)}
+                        max={track.duration}
+                        step={0.1}
+                        value={loopRange[1]}
+                        onChange={(e) => {
+                          const nextB = parseFloat(e.target.value);
+                          setLoopRange([loopRange[0], nextB]);
+                        }}
+                        className="studio-slider flex-1"
+                      />
+                      <span className="w-12 text-right font-mono text-[11px] tabular-nums text-[#8A94A3]">
+                        {formatTimecode(loopRange[1])}
+                      </span>
+                    </div>
+                  </div>
+                )}
               </div>
 
-              <WaveformCanvas
-                peaks={track.masterPeaks}
+              {/* Dynamic 4, 6, 8, or 10 Interactive Stem Tracks */}
+              <div className="divide-y divide-white/[0.06]">
+                {track.activeStems.map((id) => {
+                  const stemPeaks = track.peaks[id];
+                  if (!stemPeaks) return null;
+                  return (
+                    <StemTrackRow
+                      key={id}
+                      stem={stemControls[id]}
+                      peaks={stemPeaks}
+                      duration={track.duration}
+                      currentTime={currentTime}
+                      level={stemLevels[id]}
+                      anySolo={anySolo}
+                      isSelectedForFx={selectedFxTarget === id}
+                      isExporting={exportingTarget === id}
+                      loopRange={loopEnabled ? loopRange : null}
+                      onVolumeChange={handleVolumeChange}
+                      onToggleMute={handleToggleMute}
+                      onToggleSolo={handleToggleSolo}
+                      onToggleEq={handleToggleStemEq}
+                      onToggleComp={handleToggleStemComp}
+                      onToggleFx={handleToggleStemFx}
+                      onSelectFx={(stemId) => {
+                        setSelectedFxTarget(stemId);
+                        setShowInspector(true);
+                        if (inspectorTab === 'export') {
+                          setInspectorTab('eq');
+                        }
+                      }}
+                      onDownloadStem={(stemId) => void handleExport(stemId)}
+                      onSeek={handleSeek}
+                    />
+                  );
+                })}
+              </div>
+
+              {/* Dedicated Synchronized Click Track Channel Strip (On-Demand from Isolated Drums) */}
+              <ClickTrackRow
+                isGenerated={clickGenerated}
+                isGenerating={clickGenerating}
+                sourceLabel={clickSourceLabel}
+                hasTempoDrift={clickHasDrift}
+                hasTrackedBeats={trackedBeats.length >= 4}
+                settings={clickSettings}
+                detectedBpm={detectedBpm}
+                detectedOffset={detectedOffset}
+                peaks={clickPeaks}
                 duration={track.duration}
                 currentTime={currentTime}
-                color="#E2E8F0"
-                height={38}
+                level={clickLevel}
+                isExporting={exportingTarget === 'click'}
                 loopRange={loopEnabled ? loopRange : null}
+                onGenerateFromDrums={() => void generateClickFromDrums(true)}
+                onUpdate={handleUpdateClick}
+                onAlignDownbeatHere={handleAlignDownbeatHere}
+                onDownloadClick={() => void handleExport('click')}
                 onSeek={handleSeek}
-                ariaLabel="Timeline master interattiva"
               />
+            </section>
 
-              {loopEnabled && (
-                <div className="mt-3 grid grid-cols-1 gap-4 sm:grid-cols-2">
-                  <div className="flex items-center gap-3 text-xs">
-                    <span className="w-16 font-medium text-[#CBD5E1]">Inizio A</span>
-                    <input
-                      type="range"
-                      min={0}
-                      max={Math.max(0.5, loopRange[1] - 0.5)}
-                      step={0.1}
-                      value={loopRange[0]}
-                      onChange={(e) => {
-                        const nextA = parseFloat(e.target.value);
-                        setLoopRange([nextA, loopRange[1]]);
-                      }}
-                      className="studio-slider flex-1"
-                    />
-                    <span className="w-14 text-right font-mono tabular-nums text-[#8A94A3]">
-                      {formatTimecode(loopRange[0])}
-                    </span>
+            {/* Right Docked Studio Inspector (EQ | Compressore | FX & Pitch | Esporta) */}
+            {showInspector && (
+              <aside
+                aria-label="Ispettore Effetti ed Esportazione"
+                className="flex w-full shrink-0 flex-col border-t border-white/[0.08] bg-[#12151B] lg:h-full lg:w-[460px] lg:overflow-hidden lg:border-t-0 lg:border-l xl:w-[510px] 2xl:w-[550px]"
+              >
+                {/* Pinned Inspector Tabs */}
+                <div className="flex shrink-0 items-center justify-between gap-2 border-b border-white/[0.08] bg-[#0F1217] px-3 py-2">
+                  <div
+                    role="tablist"
+                    aria-label="Sezioni ispettore studio"
+                    className="flex items-center gap-1 rounded-md bg-[#0A0C10] p-0.5"
+                  >
+                    {(
+                      [
+                        { id: 'eq', label: 'EQ 6 Bande' },
+                        { id: 'comp', label: 'Compressore' },
+                        { id: 'fx', label: 'FX & Pitch' },
+                        { id: 'export', label: 'Esporta WAV' },
+                      ] as const
+                    ).map((tab) => {
+                      const active = inspectorTab === tab.id;
+                      return (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          onClick={() => setInspectorTab(tab.id)}
+                          className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                            active
+                              ? 'bg-[#22262E] text-white'
+                              : 'text-[#8A94A3] hover:text-white'
+                          }`}
+                        >
+                          {tab.label}
+                        </button>
+                      );
+                    })}
                   </div>
 
-                  <div className="flex items-center gap-3 text-xs">
-                    <span className="w-16 font-medium text-[#CBD5E1]">Fine B</span>
-                    <input
-                      type="range"
-                      min={Math.min(track.duration - 0.2, loopRange[0] + 0.5)}
-                      max={track.duration}
-                      step={0.1}
-                      value={loopRange[1]}
-                      onChange={(e) => {
-                        const nextB = parseFloat(e.target.value);
-                        setLoopRange([loopRange[0], nextB]);
-                      }}
-                      className="studio-slider flex-1"
-                    />
-                    <span className="w-14 text-right font-mono tabular-nums text-[#8A94A3]">
-                      {formatTimecode(loopRange[1])}
-                    </span>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowInspector(false)}
+                    title="Chiudi pannello ispettore"
+                    aria-label="Chiudi pannello ispettore"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#8A94A3] transition-colors hover:bg-white/[0.06] hover:text-white shrink-0"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
                 </div>
-              )}
-            </div>
 
-            {/* Dynamic 4, 6, or 8 Interactive Stem Tracks */}
-            <div className="divide-y divide-white/[0.06]">
-              {track.activeStems.map((id) => {
-                const stemPeaks = track.peaks[id];
-                if (!stemPeaks) return null;
-                return (
-                  <StemTrackRow
-                    key={id}
-                    stem={stemControls[id]}
-                    peaks={stemPeaks}
-                    duration={track.duration}
-                    currentTime={currentTime}
-                    level={stemLevels[id]}
-                    anySolo={anySolo}
-                    isSelectedForFx={selectedFxTarget === id}
-                    isExporting={exportingTarget === id}
-                    loopRange={loopEnabled ? loopRange : null}
-                    onVolumeChange={handleVolumeChange}
-                    onToggleMute={handleToggleMute}
-                    onToggleSolo={handleToggleSolo}
-                    onToggleEq={handleToggleStemEq}
-                    onToggleComp={handleToggleStemComp}
-                    onToggleFx={handleToggleStemFx}
-                    onSelectFx={(stemId) => {
-                      setSelectedFxTarget(stemId);
-                      document
-                        .getElementById('effetti')
-                        ?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-                    }}
-                    onDownloadStem={(stemId) => void handleExport(stemId)}
-                    onSeek={handleSeek}
-                  />
-                );
-              })}
-            </div>
-
-            {/* Dedicated Synchronized Click Track Channel Strip (On-Demand from Isolated Drums) */}
-            <ClickTrackRow
-              isGenerated={clickGenerated}
-              isGenerating={clickGenerating}
-              sourceLabel={clickSourceLabel}
-              hasTempoDrift={clickHasDrift}
-              hasTrackedBeats={trackedBeats.length >= 4}
-              settings={clickSettings}
-              detectedBpm={detectedBpm}
-              detectedOffset={detectedOffset}
-              peaks={clickPeaks}
-              duration={track.duration}
-              currentTime={currentTime}
-              level={clickLevel}
-              isExporting={exportingTarget === 'click'}
-              loopRange={loopEnabled ? loopRange : null}
-              onGenerateFromDrums={() => void generateClickFromDrums(true)}
-              onUpdate={handleUpdateClick}
-              onAlignDownbeatHere={handleAlignDownbeatHere}
-              onDownloadClick={() => void handleExport('click')}
-              onSeek={handleSeek}
-            />
-          </section>
-        ) : (
-          <section
-            aria-label="Nessuna traccia caricata"
-            className="flex flex-col items-center justify-center rounded-xl border border-dashed border-white/[0.1] bg-[#14171C]/60 px-6 py-14 text-center"
+                {/* Independently Scrollable Inspector Content */}
+                <div className="flex-1 min-h-0 overflow-y-auto p-3.5 lg:p-4">
+                  {inspectorTab === 'export' ? (
+                    <ExportPanel
+                      docked
+                      trackTitle={track.title}
+                      sampleRate={track.sampleRate}
+                      activeStems={track.activeStems}
+                      clickSettings={clickSettings}
+                      clickGenerated={clickGenerated}
+                      includeFx={includeFxInExport}
+                      exportingTarget={exportingTarget}
+                      stemControls={stemControls}
+                      onToggleIncludeFx={setIncludeFxInExport}
+                      onExport={(target) => void handleExport(target)}
+                    />
+                  ) : (
+                    <EffectsRack
+                      docked
+                      activeTab={inspectorTab}
+                      activeStems={activeStems}
+                      selectedTarget={selectedFxTarget}
+                      onSelectTarget={setSelectedFxTarget}
+                      stemControls={stemControls}
+                      masterFx={masterFx}
+                      engine={engine}
+                      isPlaying={isPlaying}
+                      onUpdateBand={handleUpdateEqBand}
+                      onToggleGlobalEq={handleToggleGlobalEq}
+                      onApplyEqPreset={handleApplyEqPreset}
+                      onResetCurrentEq={handleResetCurrentEq}
+                      onUpdateCompressor={handleUpdateCompressor}
+                      onResetCurrentCompressor={handleResetCurrentCompressor}
+                      onUpdateStemPan={handleUpdateStemPan}
+                      onUpdateStemReverbSend={handleUpdateStemReverbSend}
+                      onToggleStemFx={handleToggleStemFx}
+                      onUpdateReverb={handleUpdateReverb}
+                      onUpdatePitch={(patch) =>
+                        setMasterFx((prev) => ({ ...prev, ...patch }))
+                      }
+                    />
+                  )}
+                </div>
+              </aside>
+            )}
+          </div>
+        </main>
+      ) : (
+        /* Empty Import Workspace (No Track Loaded Yet) */
+        <>
+          <main
+            id="studio"
+            className="mx-auto flex w-full max-w-[1320px] flex-1 flex-col gap-6 px-4 py-6 sm:px-6"
           >
-            <h2 className="text-base font-semibold text-[#F3F5F7]">
-              Nessun brano caricato nel mixer
-            </h2>
-            <p className="mt-1.5 max-w-xl text-sm text-[#8A94A3]">
-              Incolla un link YouTube qui sopra oppure carica un file audio dal dispositivo per separare fino a 10 stem (Voce, Cassa, Rullante/Tom, Piatti, Basso, Chitarra Ritmica L, Chitarra Ritmica R, Chitarra Solista, Piano e Altri Strumenti) e generare il metronomo ad alta precisione dalla batteria isolata.
-            </p>
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="mt-5 rounded-lg bg-[#E85D2A] px-5 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#D45121] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E85D2A]"
+            <SourceInputPanel
+              separationMode={separationMode}
+              onChangeSeparationMode={handleChangeSeparationMode}
+              separationEngine={separationEngine}
+              onChangeSeparationEngine={handleChangeSeparationEngine}
+              stage1Profile={stage1Profile}
+              onChangeStage1Profile={handleChangeStage1Profile}
+              trimBeforeSeparate={trimBeforeSeparate}
+              onChangeTrimBeforeSeparate={setTrimBeforeSeparate}
+              serverPipeline={serverPipeline}
+              serverHealth={serverHealth}
+              serverChecking={serverChecking}
+              localLaunching={localLaunching}
+              localLaunchHint={localLaunchHint}
+              onChangeServerPipeline={handleChangeServerPipeline}
+              onCheckServer={() => void handleCheckServer(false)}
+              onLaunchLocalServer={handleLaunchLocalServer}
+              onShutdownLocalServer={() => void handleShutdownLocalServer()}
+              onClearLocalServerConfig={handleClearLocalServerConfig}
+              separationProgress={separationProgress}
+              savedSourceInfo={savedSourceInfo}
+              hasActiveTrack={false}
+              onRetrySeparation={() => void handleRetrySeparation()}
+              onOpenTrimSavedSource={() => void handleOpenTrimPanel()}
+              onDownloadSavedSource={() => void handleDownloadSavedSourceWav()}
+              onDiscardSavedSource={handleDiscardSavedSource}
+              errorMessage={errorMessage}
+              onDismissError={() => setErrorMessage(null)}
+              onCancelSeparation={() => {
+                abortRef.current?.abort();
+                setSeparationProgress(null);
+              }}
+              ensureAudioContext={() => engine.ensureContext()}
+              onProcessAudioFile={(file, meta) => void handleProcessAudioFile(file, meta)}
+              onProcessArrayBuffer={(buf, meta) => void processArrayBuffer(buf, meta)}
+              onProcessAudioBuffer={(audioBuf, meta) =>
+                void processAudioBuffer(audioBuf, meta)
+              }
+              fileInputRef={fileInputRef}
+            />
+
+            {pendingTrimSource && (
+              <AudioTrimPanel
+                buffer={pendingTrimSource.source.buffer}
+                title={pendingTrimSource.source.title}
+                artist={pendingTrimSource.source.artist}
+                initialRange={pendingTrimSource.initialRange}
+                isBusy={Boolean(separationProgress)}
+                ensureAudioContext={() => engine.ensureContext()}
+                onSeparateRange={(startSec, endSec) =>
+                  void handleSeparateTrimmedRange(startSec, endSec)
+                }
+                onSeparateFull={() => void handleSeparateFullPending()}
+                onCancel={() => setPendingTrimSource(null)}
+              />
+            )}
+
+            <section
+              aria-label="Nessuna traccia caricata"
+              className="flex flex-col items-center justify-center rounded-xl border border-dashed border-white/[0.1] bg-[#14171C]/60 px-6 py-12 text-center"
             >
-              Carica file audio
-            </button>
-          </section>
-        )}
+              <h2 className="text-base font-semibold text-[#F3F5F7]">
+                Nessun brano caricato nel mixer
+              </h2>
+              <p className="mt-1.5 max-w-xl text-sm text-[#8A94A3]">
+                Carica un file audio o registra una scheda per aprire la vista DAW a schermo intero con tracce multitraccia, ispettore EQ/Compressore/FX laterale e metronomo sincronizzato dalla batteria.
+              </p>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="mt-5 rounded-lg bg-[#E85D2A] px-5 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#D45121] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E85D2A]"
+              >
+                Carica file audio
+              </button>
+            </section>
 
-        {/* Customizable Audio Effects Rack (Pro 6-Band Parametric EQ + Pitch + Reverb) */}
-        <EffectsRack
-          activeStems={activeStems}
-          selectedTarget={selectedFxTarget}
-          onSelectTarget={setSelectedFxTarget}
-          stemControls={stemControls}
-          masterFx={masterFx}
-          engine={engine}
-          isPlaying={isPlaying}
-          onUpdateBand={handleUpdateEqBand}
-          onToggleGlobalEq={handleToggleGlobalEq}
-          onApplyEqPreset={handleApplyEqPreset}
-          onResetCurrentEq={handleResetCurrentEq}
-          onUpdateCompressor={handleUpdateCompressor}
-          onResetCurrentCompressor={handleResetCurrentCompressor}
-          onUpdateStemPan={handleUpdateStemPan}
-          onUpdateStemReverbSend={handleUpdateStemReverbSend}
-          onToggleStemFx={handleToggleStemFx}
-          onUpdateReverb={handleUpdateReverb}
-          onUpdatePitch={(patch) =>
-            setMasterFx((prev) => ({ ...prev, ...patch }))
-          }
-        />
+            <section
+              id="dettagli"
+              className="grid grid-cols-1 gap-6 border-t border-white/[0.07] pt-6 md:grid-cols-3"
+            >
+              <div>
+                <h3 className="text-sm font-semibold text-[#F3F5F7]">
+                  Pipeline a Cascata UVR + BS-RoFormer (4→10 Stem)
+                </h3>
+                <p className="mt-1.5 text-xs leading-relaxed text-[#8A94A3]">
+                  Di default separa in 4 stem con pipeline sequenziale stile MVSEP/UVR5 e cache OPFS/locale per espandere rapidamente a 6, 8 o 10 stem senza ricaricare l’audio.
+                </p>
+              </div>
+              <div>
+                <h3 className="text-sm font-semibold text-[#F3F5F7]">
+                  EQ 6 Bande, Compressore &amp; Pitch Shifter
+                </h3>
+                <p className="mt-1.5 text-xs leading-relaxed text-[#8A94A3]">
+                  Motore Web Audio sincronizzato al campione con EQ parametrico 6 bande e compressore dinamico con GR meter per ogni canale, pitch ±12 semitoni / 432 Hz e riverbero Convolver stereo.
+                </p>
+              </div>
+              <div>
+                <h3 className="text-sm font-semibold text-[#F3F5F7]">
+                  Pronto per GitHub Pages
+                </h3>
+                <p className="mt-1.5 text-xs leading-relaxed text-[#8A94A3]">
+                  Nessun backend remoto: i file restano sul tuo dispositivo e il rendering WAV offline di ogni stem, click o mix completo gira con OfflineAudioContext.
+                </p>
+              </div>
+            </section>
+          </main>
 
-        {/* Single-Stem, Click Track & Full Mix WAV Exporter */}
-        {track && (
-          <ExportPanel
-            trackTitle={track.title}
-            sampleRate={track.sampleRate}
-            activeStems={track.activeStems}
-            clickSettings={clickSettings}
-            clickGenerated={clickGenerated}
-            includeFx={includeFxInExport}
-            exportingTarget={exportingTarget}
-            stemControls={stemControls}
-            onToggleIncludeFx={setIncludeFxInExport}
-            onExport={(target) => void handleExport(target)}
-          />
-        )}
-
-        {/* Concise Technical Architecture Overview (GitHub Pages & Web Audio) */}
-        <section
-          id="dettagli"
-          className="grid grid-cols-1 gap-6 border-t border-white/[0.07] pt-6 md:grid-cols-3"
-        >
-          <div>
-            <h3 className="text-sm font-semibold text-[#F3F5F7]">
-              Pipeline a Cascata UVR + BS-RoFormer (4→10 Stem)
-            </h3>
-            <p className="mt-1.5 text-xs leading-relaxed text-[#8A94A3]">
-              Di default separa in 4 stem con pipeline sequenziale stile MVSEP/UVR5: Stadio 1 isola Voce e Strumentale con UVR MDX-Net (Voc_FT, Metal HQ5 o Ensemble coerente in fase), poi Stadio 2 esegue BS-RoFormer-SW solo sulla base senza voce con cache OPFS per espandere istantaneamente a 6, 8 o 10 stem.
-            </p>
-          </div>
-          <div>
-            <h3 className="text-sm font-semibold text-[#F3F5F7]">
-              EQ Parametrico 6 bande &amp; Pitch Shifter
-            </h3>
-            <p className="mt-1.5 text-xs leading-relaxed text-[#8A94A3]">
-              Motore Web Audio sincronizzato al campione con EQ parametrico a 6 bande e 7 filtri per canale, trasposizione di tonalità ±12 semitoni / 432 Hz con preservazione del tempo (AudioWorklet), riverbero Convolver e limitatore sul master.
-            </p>
-          </div>
-          <div>
-            <h3 className="text-sm font-semibold text-[#F3F5F7]">
-              Pronto per GitHub Pages
-            </h3>
-            <p className="mt-1.5 text-xs leading-relaxed text-[#8A94A3]">
-              Nessun backend obbligatorio e percorsi relativi già configurati. I file audio non lasciano mai il dispositivo dell’utente e il rendering WAV offline di ogni stem o del mix completo gira con OfflineAudioContext.
-            </p>
-          </div>
-        </section>
-      </main>
-
-      <footer className="mt-8 border-t border-white/[0.06] py-5">
-        <div className="mx-auto flex max-w-[1400px] flex-wrap items-center justify-between gap-4 px-4 text-xs text-[#64748B] sm:px-6 lg:px-8">
-          <span>StemForge · Web Audio API Studio</span>
-          <span>100% lato client · Compatibile con GitHub Pages</span>
-        </div>
-      </footer>
+          <footer className="mt-6 border-t border-white/[0.06] py-4">
+            <div className="mx-auto flex max-w-[1320px] flex-wrap items-center justify-between gap-4 px-4 text-xs text-[#64748B] sm:px-6">
+              <span>StemForge · Web Audio API Studio</span>
+              <span>100% lato client · Compatibile con GitHub Pages</span>
+            </div>
+          </footer>
+        </>
+      )}
 
       <LocalAccessGuideModal
         isOpen={showLocalAccessGuide}

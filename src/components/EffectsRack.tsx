@@ -22,6 +22,8 @@ interface EffectsRackProps {
   masterFx: MasterEffectsState;
   engine: StemAudioEngine;
   isPlaying: boolean;
+  docked?: boolean;
+  activeTab?: 'eq' | 'comp' | 'fx';
   onUpdateBand: (target: 'master' | StemId, bandId: number, patch: Partial<EQBand>) => void;
   onToggleGlobalEq: (target: 'master' | StemId, enabled: boolean) => void;
   onApplyEqPreset: (target: 'master' | StemId, bands: EQBand[]) => void;
@@ -52,6 +54,8 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
   masterFx,
   engine,
   isPlaying,
+  docked = false,
+  activeTab,
   onUpdateBand,
   onToggleGlobalEq,
   onApplyEqPreset,
@@ -89,8 +93,12 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
   const grBarRef = useRef<HTMLDivElement | null>(null);
   const grTextRef = useRef<HTMLSpanElement | null>(null);
 
+  const showEqSection = !docked || !activeTab || activeTab === 'eq';
+  const showCompSection = !docked || !activeTab || activeTab === 'comp';
+  const showFxSection = !docked || !activeTab || activeTab === 'fx';
+
   useEffect(() => {
-    if (!isPlaying || !activeComp.enabled) {
+    if (!isPlaying || !activeComp.enabled || !showCompSection) {
       if (grBarRef.current) grBarRef.current.style.transform = 'scaleX(0)';
       if (grTextRef.current) grTextRef.current.textContent = '0.0 dB';
       return;
@@ -110,7 +118,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
     };
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, [engine, isPlaying, activeComp.enabled, safeTarget]);
+  }, [engine, isPlaying, activeComp.enabled, safeTarget, showCompSection]);
 
   const targetTabs: Array<{ id: 'master' | StemId; label: string; color: string }> = [
     { id: 'master', label: 'Master', color: '#E85D2A' },
@@ -121,163 +129,135 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
     })),
   ];
 
-  return (
-    <section
-      id="effetti"
-      className="rounded-xl border border-white/[0.08] bg-[#14171C] p-5 sm:p-6"
+  const channelSwitcher = (
+    <div
+      role="tablist"
+      aria-label="Seleziona canale per EQ, compressore ed effetti"
+      className="flex flex-wrap items-center gap-1 rounded-lg bg-[#0B0D11] p-1"
     >
-      {/* Header & Target Channel Switcher */}
-      <div className="flex flex-col gap-4 border-b border-white/[0.07] pb-4 sm:flex-row sm:items-center sm:justify-between">
+      {targetTabs.map((tab) => {
+        const active = safeTarget === tab.id;
+        return (
+          <button
+            key={tab.id}
+            role="tab"
+            type="button"
+            aria-selected={active}
+            onClick={() => onSelectTarget(tab.id)}
+            className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
+              active
+                ? 'bg-[#22262E] text-white'
+                : 'text-[#8A94A3] hover:text-[#E2E8F0]'
+            }`}
+          >
+            <span
+              className="h-2.5 w-1 rounded-full shrink-0"
+              style={{ backgroundColor: tab.color }}
+              aria-hidden="true"
+            />
+            {tab.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+
+  const compressorSection = (
+    <div
+      className={`flex flex-col gap-4 ${
+        !docked ? 'border-t border-white/[0.07] pt-5' : ''
+      }`}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div>
-          <h2 className="text-base font-semibold text-[#F3F5F7]">
-            Processore Effetti · EQ Parametrico, Compressore, Pitch &amp; Riverbero
-          </h2>
-          <p className="mt-0.5 text-xs text-[#8A94A3]">
-            EQ 6 bande e compressore dinamico per canale, spostamento tonalità e riverbero Convolver stereo
+          <div className="flex items-center gap-2">
+            <span
+              className="h-3 w-1 rounded-full shrink-0"
+              style={{ backgroundColor: activeColor }}
+              aria-hidden="true"
+            />
+            <span className="text-sm font-medium text-[#E2E8F0]">
+              Compressore · {targetLabel}
+            </span>
+          </div>
+          <p className="mt-0.5 text-[11px] text-[#8A94A3]">
+            Dinamica, punch e makeup gain live e in export WAV
           </p>
         </div>
 
-        <div
-          role="tablist"
-          aria-label="Seleziona canale per EQ, compressore ed effetti"
-          className="flex flex-wrap items-center gap-1 rounded-lg bg-[#0D0F12] p-1"
-        >
-          {targetTabs.map((tab) => {
-            const active = safeTarget === tab.id;
-            return (
-              <button
-                key={tab.id}
-                role="tab"
-                type="button"
-                aria-selected={active}
-                onClick={() => onSelectTarget(tab.id)}
-                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
-                  active
-                    ? 'bg-[#22262E] text-white'
-                    : 'text-[#8A94A3] hover:text-[#E2E8F0]'
-                }`}
-              >
-                <span
-                  className="h-2.5 w-1 rounded-full shrink-0"
-                  style={{ backgroundColor: tab.color }}
-                  aria-hidden="true"
-                />
-                {tab.label}
-              </button>
-            );
-          })}
+        <div className="flex items-center gap-1.5">
+          {/* Live Gain Reduction Meter */}
+          <div className="flex items-center gap-1.5 rounded-md border border-white/[0.07] bg-[#0D0F12] px-2 py-1">
+            <span className="font-mono text-[10px] text-[#7E8898]">GR</span>
+            <div className="h-1.5 w-14 overflow-hidden rounded-full bg-white/[0.06]">
+              <div
+                ref={grBarRef}
+                className="h-full origin-right rounded-full bg-[#38BDF8] transition-transform duration-75"
+                style={{ transform: 'scaleX(0)' }}
+              />
+            </div>
+            <span
+              ref={grTextRef}
+              className="w-11 text-right font-mono text-[11px] tabular-nums text-[#BAE6FD]"
+            >
+              0.0 dB
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={onResetCurrentCompressor}
+            title="Ripristina parametri compressore predefiniti"
+            className="inline-flex h-7 items-center gap-1 rounded-md border border-white/[0.09] bg-[#181C22] px-2 text-[11px] text-[#94A3B8] transition-colors hover:border-white/20 hover:text-white whitespace-nowrap shrink-0"
+          >
+            <RotateCcw className="h-3 w-3" />
+            Reset
+          </button>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={activeComp.enabled}
+            onClick={() =>
+              onUpdateCompressor(safeTarget, { enabled: !activeComp.enabled })
+            }
+            className={`h-7 rounded-md border px-2.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
+              activeComp.enabled
+                ? 'border-[#38BDF8]/70 bg-[#38BDF8]/15 text-[#BAE6FD]'
+                : 'border-white/[0.1] bg-[#181C22] text-[#8A94A3] hover:text-white'
+            }`}
+          >
+            {activeComp.enabled ? 'Attivo' : 'Disattivo'}
+          </button>
         </div>
       </div>
 
-      {/* Main Rack: Left = 6-Band Parametric EQ + Dynamics Compressor | Right = Reverb, Pitch & Pan */}
-      <div className="mt-5 grid grid-cols-1 gap-6 xl:grid-cols-[1.45fr_1fr] xl:gap-8">
-        {/* Left Column: 6-Band Parametric EQ + Per-Channel Dynamics Compressor */}
-        <div className="flex flex-col gap-6">
-          <ParametricEqEditor
-            target={safeTarget}
-            targetLabel={targetLabel}
-            accentColor={activeColor}
-            eq={activeEq}
-            engine={engine}
-            isPlaying={isPlaying}
-            onUpdateBand={(bandId, patch) => onUpdateBand(safeTarget, bandId, patch)}
-            onToggleGlobalEq={(enabled) => onToggleGlobalEq(safeTarget, enabled)}
-            onApplyEqPreset={(bands) => onApplyEqPreset(safeTarget, bands)}
-            onResetEq={onResetCurrentEq}
-          />
+      {/* Compressor Quick Presets */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="mr-0.5 text-[11px] text-[#7E8898]">Preset</span>
+        {COMPRESSOR_PRESETS.map((preset) => (
+          <button
+            key={preset.id}
+            type="button"
+            onClick={() =>
+              onUpdateCompressor(safeTarget, {
+                ...preset.settings,
+                enabled: true,
+              })
+            }
+            className="rounded-md border border-white/[0.08] bg-[#101318] px-2 py-1 text-[11px] font-medium text-[#94A3B8] transition-colors hover:border-[#38BDF8]/50 hover:text-white whitespace-nowrap shrink-0"
+          >
+            {preset.name}
+          </button>
+        ))}
+      </div>
 
-          {/* Per-Channel Dynamics Compressor Module */}
-          <div className="flex flex-col gap-4 border-t border-white/[0.07] pt-5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2">
-                  <span
-                    className="h-3 w-1 rounded-full shrink-0"
-                    style={{ backgroundColor: activeColor }}
-                    aria-hidden="true"
-                  />
-                  <span className="text-sm font-medium text-[#E2E8F0]">
-                    Compressore Dinamico · {targetLabel}
-                  </span>
-                </div>
-                <p className="mt-0.5 text-xs text-[#8A94A3]">
-                  Controllo dinamica, punch e makeup gain in tempo reale e nell’export WAV
-                </p>
-              </div>
-
-              <div className="flex items-center gap-2">
-                {/* Live Gain Reduction Meter */}
-                <div className="flex items-center gap-2 rounded-md border border-white/[0.07] bg-[#0D0F12] px-2.5 py-1.5">
-                  <span className="font-mono text-[10px] text-[#7E8898]">GR</span>
-                  <div className="h-1.5 w-16 overflow-hidden rounded-full bg-white/[0.06]">
-                    <div
-                      ref={grBarRef}
-                      className="h-full origin-right rounded-full bg-[#38BDF8] transition-transform duration-75"
-                      style={{ transform: 'scaleX(0)' }}
-                    />
-                  </div>
-                  <span
-                    ref={grTextRef}
-                    className="w-12 text-right font-mono text-[11px] tabular-nums text-[#BAE6FD]"
-                  >
-                    0.0 dB
-                  </span>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={onResetCurrentCompressor}
-                  title="Ripristina parametri compressore predefiniti"
-                  className="inline-flex h-8 items-center gap-1 rounded-md border border-white/[0.09] bg-[#181C22] px-2.5 text-xs text-[#94A3B8] transition-colors hover:border-white/20 hover:text-white whitespace-nowrap shrink-0"
-                >
-                  <RotateCcw className="h-3 w-3" />
-                  Reset
-                </button>
-
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={activeComp.enabled}
-                  onClick={() =>
-                    onUpdateCompressor(safeTarget, { enabled: !activeComp.enabled })
-                  }
-                  className={`h-8 rounded-md border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
-                    activeComp.enabled
-                      ? 'border-[#38BDF8]/70 bg-[#38BDF8]/15 text-[#BAE6FD]'
-                      : 'border-white/[0.1] bg-[#181C22] text-[#8A94A3] hover:text-white'
-                  }`}
-                >
-                  {activeComp.enabled ? 'Attivo' : 'Disattivo'}
-                </button>
-              </div>
-            </div>
-
-            {/* Compressor Quick Presets */}
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="mr-1 text-[11px] text-[#7E8898]">Preset</span>
-              {COMPRESSOR_PRESETS.map((preset) => (
-                <button
-                  key={preset.id}
-                  type="button"
-                  onClick={() =>
-                    onUpdateCompressor(safeTarget, {
-                      ...preset.settings,
-                      enabled: true,
-                    })
-                  }
-                  className="rounded-md border border-white/[0.08] bg-[#101318] px-2.5 py-1 text-[11px] font-medium text-[#94A3B8] transition-colors hover:border-[#38BDF8]/50 hover:text-white whitespace-nowrap shrink-0"
-                >
-                  {preset.name}
-                </button>
-              ))}
-            </div>
-
-            {/* 6 Studio Compressor Parameters */}
-            <div
-              className={`grid grid-cols-1 gap-x-5 gap-y-3.5 transition-opacity sm:grid-cols-3 ${
-                activeComp.enabled ? 'opacity-100' : 'opacity-45'
-              }`}
-            >
+      {/* 6 Studio Compressor Parameters */}
+      <div
+        className={`grid grid-cols-1 gap-x-4 gap-y-3.5 transition-opacity ${
+          docked ? 'sm:grid-cols-2' : 'sm:grid-cols-3'
+        } ${activeComp.enabled ? 'opacity-100' : 'opacity-45'}`}
+      >
               {/* Threshold */}
               <div className="flex flex-col gap-1.5">
                 <div className="flex items-baseline justify-between text-xs">
@@ -442,10 +422,14 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               </div>
             </div>
           </div>
-        </div>
+  );
 
-        {/* Right: Reverb Convolver + Pitch Shifter + Per-Stem Pan & Reverb Sends */}
-        <div className="flex flex-col gap-5 border-t border-white/[0.07] pt-5 xl:border-t-0 xl:border-l xl:pt-0 xl:pl-8">
+  const fxSection = (
+    <div
+      className={`flex flex-col gap-5 ${
+        !docked ? 'border-t border-white/[0.07] pt-5 xl:border-t-0 xl:border-l xl:pt-0 xl:pl-8' : ''
+      }`}
+    >
           <div className="flex items-center justify-between">
             <div>
               <span className="text-sm font-medium text-[#E2E8F0]">
@@ -809,7 +793,70 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               </div>
             </div>
           )}
+    </div>
+  );
+
+  const eqSection = (
+    <ParametricEqEditor
+      target={safeTarget}
+      targetLabel={targetLabel}
+      accentColor={activeColor}
+      eq={activeEq}
+      engine={engine}
+      isPlaying={isPlaying}
+      compact={docked}
+      onUpdateBand={(bandId, patch) => onUpdateBand(safeTarget, bandId, patch)}
+      onToggleGlobalEq={(enabled) => onToggleGlobalEq(safeTarget, enabled)}
+      onApplyEqPreset={(bands) => onApplyEqPreset(safeTarget, bands)}
+      onResetEq={onResetCurrentEq}
+    />
+  );
+
+  if (docked) {
+    return (
+      <div id="effetti" className="flex flex-col gap-4">
+        <div className="border-b border-white/[0.07] pb-3">
+          <div className="mb-1.5 flex items-center justify-between text-[11px] text-[#7E8898]">
+            <span>Canale attivo</span>
+            <span className="font-mono font-medium text-[#CBD5E1]">{targetLabel}</span>
+          </div>
+          {channelSwitcher}
         </div>
+
+        {showEqSection && eqSection}
+        {showCompSection && compressorSection}
+        {showFxSection && fxSection}
+      </div>
+    );
+  }
+
+  return (
+    <section
+      id="effetti"
+      className="rounded-xl border border-white/[0.08] bg-[#14171C] p-5 sm:p-6"
+    >
+      {/* Header & Target Channel Switcher */}
+      <div className="flex flex-col gap-4 border-b border-white/[0.07] pb-4 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h2 className="text-base font-semibold text-[#F3F5F7]">
+            Processore Effetti · EQ Parametrico, Compressore, Pitch &amp; Riverbero
+          </h2>
+          <p className="mt-0.5 text-xs text-[#8A94A3]">
+            EQ 6 bande e compressore dinamico per canale, spostamento tonalità e riverbero Convolver stereo
+          </p>
+        </div>
+
+        {channelSwitcher}
+      </div>
+
+      {/* Main Rack: Left = 6-Band Parametric EQ + Dynamics Compressor | Right = Reverb, Pitch & Pan */}
+      <div className="mt-5 grid grid-cols-1 gap-6 xl:grid-cols-[1.45fr_1fr] xl:gap-8">
+        <div className="flex flex-col gap-6">
+          {eqSection}
+          {compressorSection}
+        </div>
+
+        {fxSection}
       </div>
     </section>
   );

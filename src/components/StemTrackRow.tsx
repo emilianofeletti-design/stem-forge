@@ -56,34 +56,41 @@ export const StemTrackRow: React.FC<StemTrackRowProps> = ({
 
   return (
     <div
-      className={`grid grid-cols-1 gap-4 border-b border-white/[0.07] px-4 py-3.5 transition-colors last:border-b-0 lg:grid-cols-[290px_1fr] lg:items-center lg:gap-5 ${
-        isSelectedForFx ? 'bg-white/[0.03]' : 'hover:bg-white/[0.015]'
+      className={`grid grid-cols-1 gap-3 border-b border-white/[0.07] px-3.5 py-2.5 transition-colors last:border-b-0 lg:grid-cols-[264px_1fr] lg:items-center lg:gap-4 ${
+        isSelectedForFx ? 'bg-white/[0.035]' : 'hover:bg-white/[0.015]'
       }`}
     >
       {/* Left Channel Strip */}
-      <div className="flex flex-col gap-2.5">
+      <div className="flex flex-col gap-2">
         <div className="flex items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => onSelectFx(stem.id)}
+            title={`Seleziona ${stem.label} nell'ispettore FX`}
+            className="flex min-w-0 flex-1 items-center gap-2 text-left focus-visible:outline-2 focus-visible:outline-[#E85D2A]"
+          >
             <span
               className="h-3.5 w-1.5 shrink-0 rounded-full"
               style={{ backgroundColor: isAudible ? stem.color : '#475569' }}
               aria-hidden="true"
             />
             <div className="min-w-0">
-              <h3 className="truncate text-sm font-semibold text-[#F3F5F7]">
+              <h3 className="truncate text-[13px] font-semibold leading-tight text-[#F3F5F7]">
                 {stem.label}
               </h3>
-              <p className="truncate text-xs text-[#8A94A3]">{stem.shortDesc}</p>
+              <p className="truncate text-[11px] leading-tight text-[#8A94A3]">
+                {stem.shortDesc}
+              </p>
             </div>
-          </div>
+          </button>
 
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"
               onClick={() => onToggleMute(stem.id)}
               aria-pressed={stem.muted}
               title={`Silenzia ${stem.label}`}
-              className={`flex h-8 w-8 items-center justify-center rounded-md border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
+              className={`flex h-7 w-7 items-center justify-center rounded-md border text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
                 stem.muted
                   ? 'border-[#DC2626]/60 bg-[#DC2626]/20 text-[#FCA5A5]'
                   : 'border-white/[0.09] bg-[#181C22] text-[#B4BCC8] hover:border-white/20 hover:text-white'
@@ -96,7 +103,7 @@ export const StemTrackRow: React.FC<StemTrackRowProps> = ({
               onClick={() => onToggleSolo(stem.id)}
               aria-pressed={stem.solo}
               title={`Ascolta solo ${stem.label}`}
-              className={`flex h-8 w-8 items-center justify-center rounded-md border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
+              className={`flex h-7 w-7 items-center justify-center rounded-md border text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
                 stem.solo
                   ? 'border-[#D97706]/70 bg-[#D97706]/25 text-[#FDE68A]'
                   : 'border-white/[0.09] bg-[#181C22] text-[#B4BCC8] hover:border-white/20 hover:text-white'
@@ -109,7 +116,7 @@ export const StemTrackRow: React.FC<StemTrackRowProps> = ({
               onClick={() => onSelectFx(stem.id)}
               aria-pressed={isSelectedForFx}
               title={`Apri EQ, Compressore ed effetti per ${stem.label}`}
-              className={`flex h-8 w-8 items-center justify-center rounded-md border transition-colors shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
+              className={`flex h-7 w-7 items-center justify-center rounded-md border transition-colors shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
                 isSelectedForFx
                   ? 'border-[#E85D2A] bg-[#E85D2A]/15 text-[#F59E7C]'
                   : 'border-white/[0.09] bg-[#181C22] text-[#B4BCC8] hover:border-white/20 hover:text-white'
@@ -122,7 +129,7 @@ export const StemTrackRow: React.FC<StemTrackRowProps> = ({
               onClick={() => onDownloadStem(stem.id)}
               disabled={isExporting}
               title={`Scarica ${stem.label} in WAV`}
-              className="flex h-8 w-8 items-center justify-center rounded-md border border-white/[0.09] bg-[#181C22] text-[#B4BCC8] transition-colors hover:border-white/20 hover:text-white disabled:opacity-50 shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A]"
+              className="flex h-7 w-7 items-center justify-center rounded-md border border-white/[0.09] bg-[#181C22] text-[#B4BCC8] transition-colors hover:border-white/20 hover:text-white disabled:opacity-50 shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A]"
             >
               {isExporting ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -264,7 +271,7 @@ export const StemTrackRow: React.FC<StemTrackRowProps> = ({
         color={stem.color}
         dimmed={!isAudible || stem.volume <= 0.001}
         gainScale={stem.volume}
-        height={72}
+        height={64}
         loopRange={loopRange}
         onSeek={onSeek}
         ariaLabel={`Forma d'onda ${stem.label}, clicca o trascina per spostare la riproduzione`}
