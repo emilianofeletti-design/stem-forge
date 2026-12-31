@@ -31,6 +31,7 @@ import {
   DRUM_PIECE_META,
   FRETBOARD_ZONE_OPTIONS,
   GUITAR_TUNINGS,
+  STEREO_FOCUS_OPTIONS,
   TRANSCRIPTION_PROFILE_OPTIONS,
   defaultTuningForInstrument,
   midiToNoteName,
@@ -41,6 +42,7 @@ import {
   type LyricWord,
   type QuantizeGrid,
   type ScoreViewMode,
+  type StereoFocusMode,
   type TranscribedNote,
   type TranscribedTrackData,
   type TranscriptionProgress,
@@ -51,7 +53,17 @@ import {
   filterNotesBySensitivity,
   moveNoteToAdjacentString,
   transcribeStemToTrack,
+  transcribeWithLocalDettato,
 } from '../audio/musicTranscriber';
+import {
+  DEFAULT_LOCAL_SERVER_URL,
+  transcribeLyricsOnLocalServer,
+  type RemoteServerHealth,
+} from '../audio/remoteBackend';
+import {
+  detectUserOs,
+  downloadStandaloneLocalInstaller,
+} from '../audio/localLauncher';
 import {
   transcribeVocalsToLyrics,
   type WhisperModelChoice,
@@ -68,6 +80,7 @@ import { ScoreQuickEditor } from './ScoreQuickEditor';
 import { playDrumPiecePreview, playMidiNotePreview } from '../audio/notePreviewSynth';
 
 type StudioWorkspaceLayout = 'split' | 'editor' | 'score';
+type TranscriptionEngineChoice = 'dettato' | 'browser';
 
 interface TranscriptionStudioProps {
   track: SeparatedTrack;
@@ -82,6 +95,8 @@ interface TranscriptionStudioProps {
   onUpdateClickSettings?: (patch: Partial<ClickSettings>) => void;
   isMaximized?: boolean;
   onToggleMaximized?: () => void;
+  serverUrl?: string;
+  serverHealth?: RemoteServerHealth | null;
 }
 
 const WHISPER_LANGUAGES = [
@@ -108,13 +123,17 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   onUpdateClickSettings,
   isMaximized = false,
   onToggleMaximized,
+  serverUrl = DEFAULT_LOCAL_SERVER_URL,
+  serverHealth = null,
 }) => {
   const [selectedTarget, setSelectedTarget] = useState<StemId | 'all'>(() =>
-    track.activeStems.includes('guitar')
-      ? 'guitar'
-      : track.activeStems.includes('vocals')
-        ? 'vocals'
-        : track.activeStems[0] ?? 'all'
+    track.activeStems.includes('guitarLead')
+      ? 'guitarLead'
+      : track.activeStems.includes('guitar')
+        ? 'guitar'
+        : track.activeStems.includes('vocals')
+          ? 'vocals'
+          : track.activeStems[0] ?? 'all'
   );
   const [viewedTrackId, setViewedTrackId] = useState<string>('');
   const [transcribedTracks, setTranscribedTracks] = useState<
@@ -130,15 +149,37 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   const [quantize, setQuantize] = useState<QuantizeGrid>(8);
   const [sensitivity, setSensitivity] = useState<number>(0.55);
   const [styleProfile, setStyleProfile] = useState<TranscriptionStyleProfile>('auto');
+  const [stereoFocus, setStereoFocus] = useState<StereoFocusMode>('full');
   const [fretboardZone, setFretboardZone] = useState<FretboardZone>('auto');
   const [viewMode, setViewMode] = useState<ScoreViewMode>('both');
   const [workspaceLayout, setWorkspaceLayout] = useState<StudioWorkspaceLayout>('split');
   const [selectedNoteId, setSelectedNoteId] = useState<string | null>(null);
   const [localExpanded, setLocalExpanded] = useState(false);
+  const [engineChoice, setEngineChoice] = useState<TranscriptionEngineChoice>(() =>
+    serverHealth?.ok && serverHealth?.transcriptionReady ? 'dettato' : 'browser'
+  );
+  const userTouchedEngineRef = useRef(false);
 
   const [progress, setProgress] = useState<TranscriptionProgress | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+
+  const dettatoAvailable = Boolean(serverHealth?.ok && serverHealth?.transcriptionReady);
+  const lyricsServerReady = Boolean(serverHealth?.ok && serverHealth?.lyricsReady);
+  const localServerNeedsProUpdate = Boolean(
+    serverHealth?.ok &&
+      (!serverHealth?.transcriptionReady ||
+        !serverHealth?.lyricsReady ||
+        !serverHealth?.guitarSplitReady)
+  );
+  const activeEngine: TranscriptionEngineChoice =
+    dettatoAvailable && engineChoice === 'dettato' ? 'dettato' : 'browser';
+
+  useEffect(() => {
+    if (dettatoAvailable && !userTouchedEngineRef.current) {
+      setEngineChoice('dettato');
+    }
+  }, [dettatoAvailable]);
 
   const isExpanded = onToggleMaximized ? false : localExpanded;
 
@@ -376,6 +417,41 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       }
 
       const ctx = ensureAudioContext();
+
+      if (activeEngine === 'dettato') {
+        const targetId: StemId | 'mix' = selectedTarget === 'all' ? 'mix' : selectedTarget;
+        const ctrl = targetId === 'mix' ? null : stemControls[targetId];
+        const stemLabel = targetId === 'mix' ? 'Brano Intero' : ctrl?.label ?? targetId;
+
+        const dettatoTracks = await transcribeWithLocalDettato({
+          track,
+          targetId,
+          label: stemLabel,
+          color: ctrl?.color ?? '#E85D2A',
+          ctx,
+          serverUrl,
+          sensitivity,
+          styleProfile,
+          stereoFocus,
+          fretboardZone,
+          signal: controller.signal,
+          onProgress: (p) => setProgress(p),
+        });
+
+        setTranscribedTracks((prev) => {
+          const next = { ...prev };
+          for (const td of dettatoTracks) {
+            next[td.id] = td;
+          }
+          return next;
+        });
+        if (dettatoTracks.length > 0) {
+          setViewedTrackId(dettatoTracks[0].id);
+        }
+        setSelectedNoteId(null);
+        return;
+      }
+
       const targets: StemId[] =
         selectedTarget === 'all' ? track.activeStems : [selectedTarget];
 
@@ -396,6 +472,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
           ctx,
           sensitivity,
           styleProfile,
+          stereoFocus,
           fretboardZone,
           tuningId: defaultTuningForInstrument(stemIdToInstrument(stemId)),
           signal: controller.signal,
@@ -443,8 +520,33 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       return;
     }
 
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     setStatusError(null);
+
     try {
+      if (lyricsServerReady) {
+        const localModel = whisperModel === 'tiny' ? 'base' : 'small';
+        const res = await transcribeLyricsOnLocalServer({
+          serverUrl,
+          audioBuffer: vocalBuf,
+          language: lyricsLang,
+          model: localModel,
+          onProgress: setProgress,
+          signal: controller.signal,
+        });
+        setLyrics(
+          res.words.map((w, idx) => ({
+            id: `lw_${idx}_${Math.round(w.startSec * 1000)}`,
+            text: w.text,
+            startSec: w.startSec,
+            endSec: w.endSec,
+          }))
+        );
+        return;
+      }
+
       const res = await transcribeVocalsToLyrics({
         audioBuffer: vocalBuf,
         modelChoice: whisperModel,
@@ -453,11 +555,13 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       });
       setLyrics(res.words);
     } catch (err) {
-      setStatusError(
-        err instanceof Error
-          ? `Errore Whisper: ${err.message}`
-          : 'Impossibile trascrivere il testo vocale nel browser.'
-      );
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        setStatusError(
+          err instanceof Error
+            ? `Errore Whisper: ${err.message}`
+            : 'Impossibile trascrivere il testo vocale.'
+        );
+      }
     } finally {
       setProgress(null);
     }
@@ -517,7 +621,13 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
             }
             value={styleProfile}
             disabled={Boolean(progress)}
-            onChange={(e) => setStyleProfile(e.target.value as TranscriptionStyleProfile)}
+            onChange={(e) => {
+              const nextProfile = e.target.value as TranscriptionStyleProfile;
+              setStyleProfile(nextProfile);
+              if (nextProfile === 'guitar-lead' && selectedTarget === 'guitar' && stereoFocus === 'full') {
+                setStereoFocus('center');
+              }
+            }}
             className="h-7 rounded border border-white/[0.14] bg-[#1B1F26] px-2 text-xs text-[#E2E8F0] focus:border-[#E85D2A] focus:outline-none"
           >
             {TRANSCRIPTION_PROFILE_OPTIONS.map((opt) => (
@@ -526,6 +636,75 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
               </option>
             ))}
           </select>
+
+          <select
+            aria-label="Focus canale stereo"
+            title={
+              STEREO_FOCUS_OPTIONS.find((o) => o.id === stereoFocus)?.hint ??
+              'Isola il centro (Lead) o un lato L/R prima della trascrizione'
+            }
+            value={stereoFocus}
+            disabled={Boolean(progress)}
+            onChange={(e) => setStereoFocus(e.target.value as StereoFocusMode)}
+            className="h-7 rounded border border-white/[0.14] bg-[#1B1F26] px-2 text-xs text-[#E2E8F0] focus:border-[#E85D2A] focus:outline-none"
+          >
+            {STEREO_FOCUS_OPTIONS.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+
+          {/* AI Transcription Engine Switcher: Dettato AI (Local PC Pro) vs Basic Pitch (Browser) */}
+          {dettatoAvailable && (
+            <div
+              className="flex items-center gap-0.5 rounded border border-[#10B981]/35 bg-[#1B1F26] p-0.5"
+              title="Dettato AI (PC Locale) separa e trascrive più chitarre e strumenti con precisione superiore"
+            >
+              <button
+                type="button"
+                disabled={Boolean(progress)}
+                onClick={() => {
+                  userTouchedEngineRef.current = true;
+                  setEngineChoice('dettato');
+                }}
+                className={`rounded px-2 py-0.5 text-[10px] font-semibold transition-colors whitespace-nowrap ${
+                  activeEngine === 'dettato'
+                    ? 'bg-[#10B981] text-[#082018]'
+                    : 'text-[#AEB6C2] hover:text-white'
+                }`}
+              >
+                Dettato AI (PC)
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(progress)}
+                onClick={() => {
+                  userTouchedEngineRef.current = true;
+                  setEngineChoice('browser');
+                }}
+                className={`rounded px-2 py-0.5 text-[10px] font-semibold transition-colors whitespace-nowrap ${
+                  activeEngine === 'browser'
+                    ? 'bg-[#464E5C] text-white'
+                    : 'text-[#AEB6C2] hover:text-white'
+                }`}
+              >
+                Basic Pitch (Web)
+              </button>
+            </div>
+          )}
+
+          {localServerNeedsProUpdate && (
+            <button
+              type="button"
+              onClick={() => downloadStandaloneLocalInstaller(detectUserOs())}
+              title="Scarica l'installer aggiornato per attivare sul PC Locale: Separazione Chitarra Solista 4096-pt, Dettato AI e Faster-Whisper"
+              className="inline-flex h-7 items-center gap-1 rounded border border-[#10B981]/50 bg-[#10B981]/15 px-2.5 text-[11px] font-semibold text-[#6EE7B7] transition-colors hover:bg-[#10B981]/25 whitespace-nowrap"
+            >
+              <Download className="h-3 w-3" />
+              Aggiorna PC Locale (AI Pro)
+            </button>
+          )}
 
           <button
             type="button"
@@ -538,7 +717,13 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
             ) : (
               <Sparkles className="h-3.5 w-3.5" />
             )}
-            {selectedTarget === 'all' ? 'Trascrivi Tutto' : 'Trascrivi Traccia'}
+            {activeEngine === 'dettato'
+              ? selectedTarget === 'all'
+                ? 'Trascrivi Brano (Dettato AI)'
+                : 'Trascrivi con Dettato AI'
+              : selectedTarget === 'all'
+                ? 'Trascrivi Tutto'
+                : 'Trascrivi Traccia'}
           </button>
 
           {/* Compact Live BPM & Time Signature Grid Controls */}
@@ -625,20 +810,25 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
               className="h-6 rounded bg-transparent px-1.5 text-[11px] text-[#CBD5E1] focus:outline-none"
             >
               <option value="tiny" className="bg-[#1B1F26] text-white">
-                Whisper Veloce
+                {lyricsServerReady ? 'Faster-Whisper Base (PC)' : 'Whisper Veloce'}
               </option>
               <option value="base" className="bg-[#1B1F26] text-white">
-                Whisper Preciso
+                {lyricsServerReady ? 'Faster-Whisper Small Pro (PC)' : 'Whisper Preciso'}
               </option>
             </select>
             <button
               type="button"
               disabled={Boolean(progress)}
               onClick={() => void handleTranscribeLyrics()}
+              title={
+                lyricsServerReady
+                  ? 'Trascrivi testo sincronizzato karaoke su PC Locale con Faster-Whisper (VAD + parola per parola)'
+                  : 'Trascrivi testo sincronizzato karaoke nel browser con Whisper'
+              }
               className="inline-flex h-6 items-center gap-1 rounded bg-[#343A46] px-2.5 text-[11px] font-semibold text-[#F1F5F9] transition-colors hover:bg-[#464E5C] disabled:opacity-50 whitespace-nowrap"
             >
               <Mic className="h-3 w-3 text-[#6EE7B7]" />
-              Testo Karaoke
+              {lyricsServerReady ? 'Testo PC' : 'Testo Karaoke'}
             </button>
           </div>
         </div>

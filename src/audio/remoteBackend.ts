@@ -34,6 +34,11 @@ export interface RemoteServerHealth {
   stage1Model?: string;
   stage2Model?: string;
   fastStage2Model?: string;
+  transcriptionReady?: boolean;
+  transcriptionEngine?: string | null;
+  lyricsReady?: boolean;
+  lyricsEngine?: string | null;
+  guitarSplitReady?: boolean;
   latencyMs: number;
   error?: string;
 }
@@ -148,6 +153,10 @@ type SixKey = (typeof SIX_KEYS)[number];
 // Cache decoded 6-stem server outputs per source AudioBuffer + server/pipeline key
 // so switching between 4 / 6 / 8 / 10 stems is instantaneous without re-uploading!
 const remoteTrackCache = new WeakMap<AudioBuffer, Map<string, RemoteSixStems>>();
+const remoteGuitarSplitCache = new WeakMap<
+  AudioBuffer,
+  { guitarLead: AudioBuffer; guitarL: AudioBuffer; guitarR: AudioBuffer }
+>();
 
 export function normalizeServerUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
@@ -263,6 +272,11 @@ export async function checkRemoteServerHealth(
       stage1Model?: string;
       stage2Model?: string;
       fastStage2Model?: string;
+      transcriptionReady?: boolean;
+      transcriptionEngine?: string | null;
+      lyricsReady?: boolean;
+      lyricsEngine?: string | null;
+      guitarSplitReady?: boolean;
     };
     if (data.status !== 'ok') {
       return {
@@ -293,6 +307,11 @@ export async function checkRemoteServerHealth(
       stage1Model: data.stage1Model,
       stage2Model: data.stage2Model,
       fastStage2Model: data.fastStage2Model,
+      transcriptionReady: Boolean(data.transcriptionReady),
+      transcriptionEngine: data.transcriptionEngine ?? null,
+      lyricsReady: Boolean(data.lyricsReady),
+      lyricsEngine: data.lyricsEngine ?? null,
+      guitarSplitReady: Boolean(data.guitarSplitReady),
       latencyMs,
     };
   } catch (err) {
@@ -1344,10 +1363,34 @@ export async function separateViaRemoteServer(
     if (mode === '10-stems') {
       onProgress?.({
         stage: 'finalizing',
-        label: 'Scomposizione chitarra neurale in Ritmica L, Ritmica R e Solista...',
+        label: 'Separazione Chitarra Solista vs Ritmica L/R (4096-pt HPSS su PC Locale)...',
         percent: 94,
       });
-      const gtrKit = await splitGuitarStem(guitarBuf, audioCtx, signal);
+      let gtrKit: { guitarL: AudioBuffer; guitarR: AudioBuffer; guitarLead: AudioBuffer };
+      try {
+        gtrKit = await splitGuitarOnLocalServer({
+          serverUrl: base,
+          apiKey,
+          guitarBuffer: guitarBuf,
+          audioCtx,
+          signal,
+        });
+      } catch (splitErr) {
+        if (splitErr instanceof DOMException && splitErr.name === 'AbortError') {
+          throw splitErr;
+        }
+        debugLog(
+          'warn',
+          'Fallback a separazione chitarra browser (server locale non ancora aggiornato o scipy assente)',
+          { reason: splitErr instanceof Error ? splitErr.message : String(splitErr) }
+        );
+        onProgress?.({
+          stage: 'finalizing',
+          label: 'Scomposizione chitarra in Ritmica L, Ritmica R e Solista...',
+          percent: 94,
+        });
+        gtrKit = await splitGuitarStem(guitarBuf, audioCtx, signal);
+      }
       outBuffers.guitarL = gtrKit.guitarL;
       outBuffers.guitarR = gtrKit.guitarR;
       outBuffers.guitarLead = gtrKit.guitarLead;
@@ -1395,4 +1438,340 @@ export async function separateViaRemoteServer(
     clickPeaks: null,
     masterPeaks,
   };
+}
+
+export interface LocalDettatoNote {
+  midi: number;
+  startSec: number;
+  durationSec: number;
+  velocity: number;
+  confidence: number;
+}
+
+export interface LocalDettatoTrack {
+  name: string;
+  program: number;
+  isDrum: boolean;
+  notes: LocalDettatoNote[];
+}
+
+export interface LocalDettatoResponse {
+  engine: 'dettato';
+  device: string;
+  elapsedSec: number;
+  tracks: LocalDettatoTrack[];
+}
+
+/**
+ * Sends an AudioBuffer to the user's local PC AI server (`/api/transcribe/jobs/raw`)
+ * running `kobimusic/dettato` (Apache-2.0, 4-stage neural multi-instrument transcriber)
+ * and polls asynchronously with zero HTTP timeouts even on CPU-only PCs.
+ */
+export async function transcribeAudioOnLocalServer(params: {
+  serverUrl?: string;
+  apiKey?: string;
+  audioBuffer: AudioBuffer;
+  onProgress?: (p: { label: string; percent: number }) => void;
+  signal?: AbortSignal;
+}): Promise<LocalDettatoResponse> {
+  const { audioBuffer, apiKey, onProgress, signal } = params;
+  const base = normalizeServerUrl(params.serverUrl || DEFAULT_LOCAL_SERVER_URL);
+  if (!isValidServerUrl(base)) {
+    throw new Error('URL motore PC Locale non valido.');
+  }
+
+  if (signal?.aborted) throw new DOMException('Trascrizione annullata', 'AbortError');
+  onProgress?.({ label: 'Invio audio al motore Dettato AI sul PC Locale...', percent: 8 });
+
+  const wavBlob = encodeAudioBufferToWav(audioBuffer);
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/octet-stream',
+  };
+  if (apiKey?.trim()) {
+    headers.Authorization = `Bearer ${apiKey.trim()}`;
+  }
+
+  const startRes = await fetch(
+    `${base}/api/transcribe/jobs/raw?ext=.wav`,
+    withLoopbackFetchInit(base, {
+      method: 'POST',
+      headers,
+      body: wavBlob,
+      signal,
+    })
+  );
+
+  if (!startRes.ok) {
+    let detail = `Errore HTTP ${startRes.status}`;
+    try {
+      const errJson = (await startRes.json()) as { detail?: string };
+      if (errJson?.detail) detail = errJson.detail;
+    } catch {
+      // ignore non-JSON body
+    }
+    throw new Error(detail);
+  }
+
+  const startData = (await startRes.json()) as { jobId: string; device?: string };
+  const jobId = startData.jobId;
+  if (!jobId) {
+    throw new Error('Risposta non valida dal server locale durante avvio trascrizione.');
+  }
+
+  const pollHeaders: Record<string, string> = {};
+  if (apiKey?.trim()) pollHeaders.Authorization = `Bearer ${apiKey.trim()}`;
+
+  while (true) {
+    if (signal?.aborted) throw new DOMException('Trascrizione annullata', 'AbortError');
+    await sleepWithAbort(650, signal);
+
+    const pollRes = await fetch(
+      `${base}/api/transcribe/jobs/${jobId}`,
+      withLoopbackFetchInit(base, {
+        method: 'GET',
+        headers: pollHeaders,
+        signal,
+      })
+    );
+    if (!pollRes.ok) {
+      throw new Error(`Errore monitoraggio Dettato AI (HTTP ${pollRes.status}).`);
+    }
+
+    const snap = (await pollRes.json()) as {
+      status: 'queued' | 'running' | 'done' | 'error';
+      stageLabel?: string;
+      percent?: number;
+      elapsedSec?: number;
+      result?: LocalDettatoResponse | null;
+      error?: string | null;
+    };
+
+    const elapsedTag =
+      typeof snap.elapsedSec === 'number' && snap.elapsedSec > 1
+        ? ` · ${Math.round(snap.elapsedSec)}s`
+        : '';
+
+    onProgress?.({
+      label: `${snap.stageLabel || 'Elaborazione Dettato AI sul PC Locale...'}${elapsedTag}`,
+      percent: Math.min(98, Math.max(12, snap.percent ?? 45)),
+    });
+
+    if (snap.status === 'done' && snap.result) {
+      return snap.result;
+    }
+    if (snap.status === 'error') {
+      throw new Error(snap.error || 'Errore durante la trascrizione Dettato AI.');
+    }
+  }
+}
+
+/**
+ * Splits a stereo/mono guitar stem on the user's local PC server using high-resolution
+ * 4096-pt STFT + 2D HPSS + Phase-Coherent Center/Side Wiener masks into clean
+ * `guitarLead`, `guitarL`, and `guitarR` stems (cached per AudioBuffer).
+ */
+export async function splitGuitarOnLocalServer(params: {
+  serverUrl?: string;
+  apiKey?: string;
+  guitarBuffer: AudioBuffer;
+  audioCtx: BaseAudioContext;
+  signal?: AbortSignal;
+}): Promise<{ guitarLead: AudioBuffer; guitarL: AudioBuffer; guitarR: AudioBuffer }> {
+  const { guitarBuffer, audioCtx, apiKey = '', signal } = params;
+  const cached = remoteGuitarSplitCache.get(guitarBuffer);
+  if (cached) return cached;
+
+  const base = normalizeServerUrl(params.serverUrl || DEFAULT_LOCAL_SERVER_URL);
+  if (!isValidServerUrl(base)) {
+    throw new Error('URL motore PC Locale non valido.');
+  }
+
+  if (signal?.aborted) throw new DOMException('Separazione annullata', 'AbortError');
+
+  const wavBlob = encodeAudioBufferToWav(guitarBuffer);
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/octet-stream',
+  };
+  if (apiKey.trim()) {
+    headers.Authorization = `Bearer ${apiKey.trim()}`;
+  }
+
+  const res = await fetch(
+    `${base}/api/split-guitar/raw?ext=.wav`,
+    withLoopbackFetchInit(base, {
+      method: 'POST',
+      headers,
+      body: wavBlob,
+      signal,
+    })
+  );
+
+  if (!res.ok) {
+    throw new HttpStatusError(`Split chitarra locale HTTP ${res.status}`, res.status);
+  }
+
+  const payload = (await res.json()) as {
+    jobId: string;
+    elapsedSec?: number;
+    stems: {
+      guitarLead: string;
+      guitarL: string;
+      guitarR: string;
+    };
+  };
+
+  if (!payload?.jobId || !payload?.stems?.guitarLead) {
+    throw new Error('Risposta non valida dal separatore chitarra locale.');
+  }
+
+  try {
+    const [guitarLead, guitarL, guitarR] = await Promise.all([
+      fetchAndDecodeStemWav(audioCtx, base, 'guitarLead', payload.stems.guitarLead, signal),
+      fetchAndDecodeStemWav(audioCtx, base, 'guitarL', payload.stems.guitarL, signal),
+      fetchAndDecodeStemWav(audioCtx, base, 'guitarR', payload.stems.guitarR, signal),
+    ]);
+    const out = { guitarLead, guitarL, guitarR };
+    remoteGuitarSplitCache.set(guitarBuffer, out);
+    debugLog('info', 'Separazione Lead/Ritmica 4096-pt completata su PC Locale', {
+      elapsedSec: payload.elapsedSec,
+    });
+    return out;
+  } finally {
+    fireAndForgetDeleteServerJob(base, payload.jobId, apiKey);
+  }
+}
+
+export interface LocalLyricsWordPayload {
+  text: string;
+  startSec: number;
+  endSec: number;
+}
+
+export interface LocalLyricsResponse {
+  engine: 'faster-whisper';
+  model: string;
+  language: string;
+  elapsedSec: number;
+  words: LocalLyricsWordPayload[];
+}
+
+/**
+ * Runs Faster-Whisper (MIT, CTranslate2) on the user's local PC server with VAD filtering
+ * and word-level timestamps for crisp karaoke lyrics.
+ */
+export async function transcribeLyricsOnLocalServer(params: {
+  serverUrl?: string;
+  apiKey?: string;
+  audioBuffer: AudioBuffer;
+  language?: string;
+  model?: 'tiny' | 'base' | 'small' | 'medium';
+  onProgress?: (p: { label: string; percent: number }) => void;
+  signal?: AbortSignal;
+}): Promise<LocalLyricsResponse> {
+  const {
+    audioBuffer,
+    apiKey = '',
+    language = 'auto',
+    model = 'small',
+    onProgress,
+    signal,
+  } = params;
+
+  const base = normalizeServerUrl(params.serverUrl || DEFAULT_LOCAL_SERVER_URL);
+  if (!isValidServerUrl(base)) {
+    throw new Error('URL motore PC Locale non valido.');
+  }
+
+  if (signal?.aborted) throw new DOMException('Trascrizione annullata', 'AbortError');
+  onProgress?.({
+    label: `Invio voce a Faster-Whisper (${model}) sul PC Locale...`,
+    percent: 8,
+  });
+
+  const wavBlob = encodeAudioBufferToWav(audioBuffer);
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/octet-stream',
+  };
+  if (apiKey.trim()) {
+    headers.Authorization = `Bearer ${apiKey.trim()}`;
+  }
+
+  const qs = new URLSearchParams({
+    ext: '.wav',
+    language: language || 'auto',
+    model,
+  }).toString();
+
+  const startRes = await fetch(
+    `${base}/api/lyrics/jobs/raw?${qs}`,
+    withLoopbackFetchInit(base, {
+      method: 'POST',
+      headers,
+      body: wavBlob,
+      signal,
+    })
+  );
+
+  if (!startRes.ok) {
+    let detail = `Errore HTTP ${startRes.status}`;
+    try {
+      const errJson = (await startRes.json()) as { detail?: string };
+      if (errJson?.detail) detail = errJson.detail;
+    } catch {
+      // ignore non-JSON body
+    }
+    throw new HttpStatusError(detail, startRes.status);
+  }
+
+  const startData = (await startRes.json()) as { jobId: string };
+  const jobId = startData.jobId;
+  if (!jobId) {
+    throw new Error('Risposta non valida dal server locale durante avvio Faster-Whisper.');
+  }
+
+  const pollHeaders: Record<string, string> = {};
+  if (apiKey.trim()) pollHeaders.Authorization = `Bearer ${apiKey.trim()}`;
+
+  while (true) {
+    if (signal?.aborted) throw new DOMException('Trascrizione annullata', 'AbortError');
+    await sleepWithAbort(650, signal);
+
+    const pollRes = await fetch(
+      `${base}/api/lyrics/jobs/${jobId}`,
+      withLoopbackFetchInit(base, {
+        method: 'GET',
+        headers: pollHeaders,
+        signal,
+      })
+    );
+    if (!pollRes.ok) {
+      throw new Error(`Errore monitoraggio Faster-Whisper (HTTP ${pollRes.status}).`);
+    }
+
+    const snap = (await pollRes.json()) as {
+      status: 'queued' | 'running' | 'done' | 'error';
+      stageLabel?: string;
+      percent?: number;
+      elapsedSec?: number;
+      result?: LocalLyricsResponse | null;
+      error?: string | null;
+    };
+
+    const elapsedTag =
+      typeof snap.elapsedSec === 'number' && snap.elapsedSec > 1
+        ? ` · ${Math.round(snap.elapsedSec)}s`
+        : '';
+
+    onProgress?.({
+      label: `${snap.stageLabel || 'Trascrizione testo Faster-Whisper sul PC Locale...'}${elapsedTag}`,
+      percent: Math.min(98, Math.max(12, snap.percent ?? 48)),
+    });
+
+    if (snap.status === 'done' && snap.result) {
+      return snap.result;
+    }
+    if (snap.status === 'error') {
+      throw new Error(snap.error || 'Errore durante la trascrizione testo Faster-Whisper.');
+    }
+  }
 }

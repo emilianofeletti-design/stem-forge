@@ -131,12 +131,12 @@ echo [INFO] Installazione librerie AI precompilate ^(solo al primo avvio, puo ri
 set "PIP_ERR=0"
 if "%HAS_GPU%"=="1" (
     echo [OK] Rilevata GPU NVIDIA: installazione supporto CUDA...
-    "%VENV_PIP%" install --prefer-binary fastapi "uvicorn[standard]" python-multipart soundfile numpy yt-dlp "audio-separator[gpu]>=0.30.0"
+    "%VENV_PIP%" install --prefer-binary fastapi "uvicorn[standard]" python-multipart soundfile numpy scipy yt-dlp "audio-separator[gpu]>=0.30.0"
     set "PIP_ERR=!errorlevel!"
     set "DEFAULT_S1=model_bs_roformer_ep_317_sdr_12.9755.ckpt"
 ) else (
     echo [INFO] Nessuna GPU NVIDIA rilevata: installazione modalita CPU multi-core...
-    "%VENV_PIP%" install --prefer-binary fastapi "uvicorn[standard]" python-multipart soundfile numpy yt-dlp "audio-separator[cpu]>=0.30.0"
+    "%VENV_PIP%" install --prefer-binary fastapi "uvicorn[standard]" python-multipart soundfile numpy scipy yt-dlp "audio-separator[cpu]>=0.30.0"
     set "PIP_ERR=!errorlevel!"
     set "DEFAULT_S1=UVR-MDX-NET-Voc_FT.onnx"
 )
@@ -145,6 +145,22 @@ if not "!PIP_ERR!"=="0" (
     echo [ERRORE] Errore durante l'installazione dei pacchetti Python.
     pause
     exit /b 1
+)
+
+echo [INFO] Installazione motore AI trascrizione spartiti Dettato ^(Apache-2.0^)...
+"%VENV_PIP%" install --prefer-binary dettato
+if not !errorlevel! == 0 (
+    echo [AVVISO] Dettato AI non installato automaticamente; la separazione stem resta pienamente attiva.
+) else (
+    echo [OK] Dettato AI installato per trascrizione spartiti e tablatura pro!
+)
+
+echo [INFO] Installazione motore testo karaoke Faster-Whisper ^(MIT^)...
+"%VENV_PIP%" install --prefer-binary faster-whisper
+if not !errorlevel! == 0 (
+    echo [AVVISO] Faster-Whisper non installato automaticamente; resta disponibile Whisper nel browser.
+) else (
+    echo [OK] Faster-Whisper installato per testo sincronizzato locale ad alta precisione!
 )
 
 rem --- 6. Scrive launcher on-demand (con auto-spegnimento dopo 10 min di inattivita) ---

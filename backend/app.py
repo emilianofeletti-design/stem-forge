@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import importlib.util
 import inspect
 import os
 import re
@@ -60,7 +61,7 @@ STAGE2_MODEL = os.getenv("STAGE2_MODEL", "BS-Roformer-SW.ckpt")
 FAST_STAGE2_MODEL = os.getenv("FAST_STAGE2_MODEL", "htdemucs_6s.yaml")
 
 ALLOWED_STEMS = {"vocals", "drums", "bass", "guitar", "piano", "other"}
-DOWNLOADABLE_STEMS = ALLOWED_STEMS | {"other_4s"}
+DOWNLOADABLE_STEMS = ALLOWED_STEMS | {"other_4s", "guitarLead", "guitarL", "guitarR"}
 ALLOWED_YT_HOSTS = {
     "youtube.com",
     "www.youtube.com",
@@ -72,6 +73,10 @@ JOB_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 MODEL_DIR.mkdir(parents=True, exist_ok=True)
 JOBS_DIR.mkdir(parents=True, exist_ok=True)
+HF_CACHE_DIR = (MODEL_DIR / "hf_cache").resolve()
+HF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+os.environ.setdefault("HF_HOME", str(HF_CACHE_DIR))
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 
 
 def _detect_directml() -> tuple[bool, Optional[str]]:
@@ -710,9 +715,486 @@ def _process_job_inner(
     return payload
 
 
+def _is_dettato_installed() -> bool:
+    try:
+        return importlib.util.find_spec("dettato") is not None
+    except Exception:
+        return False
+
+
+class _DettatoManager:
+    """Lazy-loads kobimusic/dettato (Apache-2.0) once and reuses it across transcription jobs."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._model: object = None
+        self._device: str = "cpu"
+
+    def _resolve_device(self) -> str:
+        dev = str(manager.device_info.get("device") or "cpu")
+        if dev in ("cuda", "mps"):
+            return dev
+        return "cpu"
+
+    def get_model(self):
+        with self._lock:
+            if self._model is not None:
+                return self._model, self._device
+            from dettato import Dettato
+
+            self._device = self._resolve_device()
+            self._model = Dettato.from_pretrained(self._device)
+            return self._model, self._device
+
+
+dettato_manager = _DettatoManager()
+_tx_jobs_lock = threading.Lock()
+_tx_jobs_state: Dict[str, Dict[str, object]] = {}
+
+
+def _serialize_dettato_tracks(result: object) -> List[Dict[str, object]]:
+    """Normalizes Dettato transcription output tracks into StemForge JSON note tracks."""
+    raw_tracks = getattr(result, "tracks", None) or []
+    out_tracks: List[Dict[str, object]] = []
+
+    for idx, tr in enumerate(raw_tracks):
+        name = str(getattr(tr, "name", None) or f"Traccia {idx + 1}").strip()
+        program = int(getattr(tr, "program", 0) or 0)
+        is_drum = bool(getattr(tr, "is_drum", False))
+        raw_notes = getattr(tr, "notes", None)
+        if raw_notes is None:
+            continue
+
+        notes_out: List[Dict[str, object]] = []
+        for item in raw_notes:
+            try:
+                if hasattr(item, "pitch") or hasattr(item, "midi"):
+                    onset = float(getattr(item, "onset", getattr(item, "start", 0.0)))
+                    end = float(getattr(item, "end", getattr(item, "offset", onset + 0.1)))
+                    pitch = int(round(float(getattr(item, "pitch", getattr(item, "midi", 60)))))
+                    vel_raw = float(getattr(item, "velocity", 0.8))
+                else:
+                    # Official Dettato (N, 4) array layout: [onset, end, pitch, velocity]
+                    onset = float(item[0])
+                    end = float(item[1])
+                    pitch = int(round(float(item[2])))
+                    vel_raw = float(item[3]) if len(item) > 3 else 0.8
+            except Exception:
+                continue
+
+            if not (0 <= pitch <= 127):
+                continue
+            if onset < 0:
+                onset = 0.0
+            dur = max(0.04, min(6.0, end - onset))
+            vel = vel_raw / 127.0 if vel_raw > 1.0 else vel_raw
+            vel = max(0.15, min(1.0, vel))
+            # Confidence scales naturally with velocity so the browser Sensitivity slider stays useful
+            conf = max(0.45, min(0.99, 0.55 + 0.44 * vel))
+            notes_out.append(
+                {
+                    "midi": pitch,
+                    "startSec": round(onset, 4),
+                    "durationSec": round(dur, 4),
+                    "velocity": round(vel, 3),
+                    "confidence": round(conf, 3),
+                }
+            )
+
+        if notes_out:
+            notes_out.sort(key=lambda n: (n["startSec"], n["midi"]))
+            out_tracks.append(
+                {
+                    "name": name,
+                    "program": program,
+                    "isDrum": is_drum,
+                    "notes": notes_out,
+                }
+            )
+
+    out_tracks.sort(key=lambda t: len(t["notes"]), reverse=True)
+    return out_tracks
+
+
+def _update_tx_job(job_id: str, **updates: object) -> None:
+    with _tx_jobs_lock:
+        entry = _tx_jobs_state.get(job_id)
+        if entry is not None:
+            entry.update(updates)
+            entry["updatedAt"] = time.time()
+
+
+def _run_transcribe_worker(input_path: Path, job_id: str, job_dir: Path) -> None:
+    t0 = time.perf_counter()
+    try:
+        _update_tx_job(
+            job_id,
+            status="running",
+            stage="loading_model",
+            stageLabel="Caricamento Dettato AI (4 modelli neurali · prima volta scarica ~110 MB)...",
+            percent=18,
+        )
+        model, device = dettato_manager.get_model()
+
+        # If input is non-WAV and ffmpeg is missing, convert cleanly via soundfile
+        audio_for_model = input_path
+        if input_path.suffix.lower() in (".ogg", ".opus", ".flac") and not shutil.which("ffmpeg"):
+            try:
+                audio_np, sr_in = sf.read(str(input_path), dtype="float32", always_2d=True)
+                wav_tmp = job_dir / "tx_input.wav"
+                sf.write(str(wav_tmp), audio_np, sr_in, subtype="PCM_16")
+                audio_for_model = wav_tmp
+            except Exception:
+                pass
+
+        _update_tx_job(
+            job_id,
+            status="running",
+            stage="transcribing",
+            stageLabel=f"Trascrizione neurale Dettato AI su {device.upper()} (note + separazione strumenti + batteria)...",
+            percent=45,
+        )
+        result = model.transcribe(str(audio_for_model))
+
+        _update_tx_job(
+            job_id,
+            status="running",
+            stage="postprocess",
+            stageLabel="Organizzazione tracce MIDI e rifinitura note...",
+            percent=92,
+        )
+        tracks_payload = _serialize_dettato_tracks(result)
+        elapsed = round(time.perf_counter() - t0, 2)
+
+        _update_tx_job(
+            job_id,
+            status="done",
+            stage="done",
+            stageLabel="Trascrizione Dettato AI completata!",
+            percent=100,
+            result={
+                "engine": "dettato",
+                "device": device,
+                "elapsedSec": elapsed,
+                "tracks": tracks_payload,
+            },
+            error=None,
+        )
+    except Exception as exc:
+        tb = traceback.format_exc()
+        print(f"[StemForge] Transcribe Job {job_id} Exception: {exc}\n{tb}", flush=True)
+        _update_tx_job(
+            job_id,
+            status="error",
+            stage="error",
+            stageLabel=f"Errore Dettato AI: {exc}",
+            error=f"Errore Dettato AI: {exc}",
+        )
+    finally:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        manager.end_job()
+
+
+def _is_faster_whisper_installed() -> bool:
+    try:
+        return importlib.util.find_spec("faster_whisper") is not None
+    except Exception:
+        return False
+
+
+class _FasterWhisperManager:
+    """Lazy-loads faster-whisper (MIT, CTranslate2) for studio-grade local karaoke lyrics."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._models: Dict[str, object] = {}
+
+    def get_model(self, model_size: str = "small"):
+        clean_size = model_size if model_size in ("tiny", "base", "small", "medium") else "small"
+        with self._lock:
+            if clean_size in self._models:
+                return self._models[clean_size]
+            from faster_whisper import WhisperModel
+
+            use_cuda = bool(manager.device_info.get("cuda"))
+            device = "cuda" if use_cuda else "cpu"
+            compute_type = "float16" if use_cuda else "int8"
+            cache_dir = str((MODEL_DIR / "whisper_cache").resolve())
+            Path(cache_dir).mkdir(parents=True, exist_ok=True)
+            if not use_cuda and self._models:
+                self._models.clear()
+                gc.collect()
+            model = WhisperModel(
+                clean_size,
+                device=device,
+                compute_type=compute_type,
+                download_root=cache_dir,
+            )
+            self._models[clean_size] = model
+            return model
+
+
+whisper_manager = _FasterWhisperManager()
+_lyrics_jobs_lock = threading.Lock()
+_lyrics_jobs_state: Dict[str, Dict[str, object]] = {}
+
+_LANG_NAME_TO_CODE = {
+    "italian": "it",
+    "english": "en",
+    "spanish": "es",
+    "french": "fr",
+    "german": "de",
+    "portuguese": "pt",
+}
+
+
+def _update_lyrics_job(job_id: str, **updates: object) -> None:
+    with _lyrics_jobs_lock:
+        entry = _lyrics_jobs_state.get(job_id)
+        if entry is not None:
+            entry.update(updates)
+            entry["updatedAt"] = time.time()
+
+
+def _run_lyrics_worker(
+    input_path: Path, job_id: str, job_dir: Path, language: str, model_size: str
+) -> None:
+    t0 = time.perf_counter()
+    try:
+        _update_lyrics_job(
+            job_id,
+            status="running",
+            stage="loading_model",
+            stageLabel=f"Caricamento Faster-Whisper ({model_size}) sul PC Locale...",
+            percent=20,
+        )
+        model = whisper_manager.get_model(model_size)
+
+        lang_arg = None
+        clean_lang = (language or "auto").strip().lower()
+        if clean_lang and clean_lang != "auto":
+            lang_arg = _LANG_NAME_TO_CODE.get(clean_lang, clean_lang[:2])
+
+        _update_lyrics_job(
+            job_id,
+            status="running",
+            stage="transcribing",
+            stageLabel="Trascrizione testo karaoke con timestamp parola per parola...",
+            percent=52,
+        )
+        segments, info = model.transcribe(
+            str(input_path),
+            language=lang_arg,
+            word_timestamps=True,
+            vad_filter=True,
+            beam_size=5,
+        )
+
+        words_out: List[Dict[str, object]] = []
+        for seg in segments:
+            seg_words = getattr(seg, "words", None) or []
+            if seg_words:
+                for w in seg_words:
+                    txt = str(getattr(w, "word", "") or "").strip()
+                    if not txt:
+                        continue
+                    s = max(0.0, float(getattr(w, "start", 0.0)))
+                    e = max(s + 0.06, float(getattr(w, "end", s + 0.25)))
+                    words_out.append(
+                        {"text": txt, "startSec": round(s, 3), "endSec": round(e, 3)}
+                    )
+            else:
+                seg_txt = str(getattr(seg, "text", "") or "").strip()
+                if seg_txt:
+                    tokens = seg_txt.split()
+                    s0 = max(0.0, float(getattr(seg, "start", 0.0)))
+                    e0 = max(s0 + 0.2, float(getattr(seg, "end", s0 + 1.0)))
+                    step = (e0 - s0) / max(1, len(tokens))
+                    for idx, tok in enumerate(tokens):
+                        words_out.append(
+                            {
+                                "text": tok,
+                                "startSec": round(s0 + idx * step, 3),
+                                "endSec": round(s0 + (idx + 1) * step, 3),
+                            }
+                        )
+
+        elapsed = round(time.perf_counter() - t0, 2)
+        _update_lyrics_job(
+            job_id,
+            status="done",
+            stage="done",
+            stageLabel="Trascrizione testo completata!",
+            percent=100,
+            result={
+                "engine": "faster-whisper",
+                "model": model_size,
+                "language": getattr(info, "language", lang_arg or "auto"),
+                "elapsedSec": elapsed,
+                "words": words_out,
+            },
+            error=None,
+        )
+    except Exception as exc:
+        tb = traceback.format_exc()
+        print(f"[StemForge] Lyrics Job {job_id} Exception: {exc}\n{tb}", flush=True)
+        _update_lyrics_job(
+            job_id,
+            status="error",
+            stage="error",
+            stageLabel=f"Errore Faster-Whisper: {exc}",
+            error=f"Errore Faster-Whisper: {exc}",
+        )
+    finally:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        manager.end_job()
+
+
+def _split_guitar_lead_rhythm_server(
+    input_wav: Path, out_dir: Path
+) -> Dict[str, Path]:
+    """
+    High-resolution 4096-pt STFT + 2D HPSS + Phase-Coherent Spatial Guitar Separator:
+      - guitarLead.wav: sustained harmonic center lead / solo guitar (strips palm-muted & hard-panned L/R rhythm!)
+      - guitarL.wav:    Left-panned & Left double-tracked rhythm guitar
+      - guitarR.wav:    Right-panned & Right double-tracked rhythm guitar
+    """
+    from scipy.ndimage import median_filter
+    from scipy.signal import istft, stft
+
+    audio, sr = sf.read(str(input_wav), dtype="float32", always_2d=True)
+    n_samples = audio.shape[0]
+    if audio.shape[1] == 1:
+        ch_l = audio[:, 0]
+        ch_r = audio[:, 0].copy()
+        is_stereo = False
+    else:
+        ch_l = audio[:, 0]
+        ch_r = audio[:, 1]
+        diff_rms = float(np.sqrt(np.mean((ch_l - ch_r) ** 2)))
+        sum_rms = float(np.sqrt(np.mean((ch_l + ch_r) ** 2))) + 1e-8
+        is_stereo = (diff_rms / sum_rms) > 0.03
+
+    nperseg = 4096
+    noverlap = 3072
+    freqs, _, Zl = stft(ch_l, fs=sr, window="hann", nperseg=nperseg, noverlap=noverlap)
+    _, _, Zr = stft(ch_r, fs=sr, window="hann", nperseg=nperseg, noverlap=noverlap)
+
+    pow_l = np.abs(Zl) ** 2
+    pow_r = np.abs(Zr) ** 2
+    denom = pow_l + pow_r + 1e-10
+    Zm = 0.5 * (Zl + Zr)
+    mag_m = np.abs(Zm)
+
+    # 2D Harmonic / Percussive Separation (HPSS): sustained lead tones vs palm-muted rhythm chugs
+    harm_mag = median_filter(mag_m, size=(1, 15))
+    perc_mag = median_filter(mag_m, size=(15, 1))
+    h_ratio = (harm_mag ** 2) / (harm_mag ** 2 + perc_mag ** 2 + 1e-10)
+
+    # Lead vs Rhythm spectral priors (4096-pt = 10.7 Hz resolution)
+    f = freqs[:, None]
+    lead_prior = (
+        0.18
+        + 1.15
+        * (1.0 / (1.0 + np.exp(-(f - 260.0) / 65.0)))
+        * (1.0 / (1.0 + np.exp(-(5600.0 - f) / 600.0)))
+        * (0.78 + 0.45 * np.exp(-(((f - 1850.0) / 1050.0) ** 2)))
+    )
+    rhythm_prior = (
+        0.48
+        + 0.72
+        * (1.0 / (1.0 + np.exp(-(f - 82.0) / 18.0)))
+        * (1.0 / (1.0 + np.exp(-(4600.0 - f) / 650.0)))
+    )
+
+    if is_stereo:
+        dot = np.real(Zl * np.conj(Zr))
+        coh = np.clip((2.0 * dot) / denom, 0.0, 1.0)
+        bal = np.clip((2.0 * np.sqrt(pow_l * pow_r)) / denom, 0.0, 1.0)
+        signed_pan = (pow_l - pow_r) / denom
+        left_lean = np.clip(signed_pan, 0.0, 1.0)
+        right_lean = np.clip(-signed_pan, 0.0, 1.0)
+
+        # Phase-coherent Center extraction removes uncorrelated double-tracked L/R rhythm guitars!
+        c_gain = np.clip(np.minimum(coh, np.minimum(np.abs(Zl), np.abs(Zr)) / (mag_m + 1e-10)), 0.0, 1.0)
+        Zc = Zm * c_gain
+        Zres_l = Zl - Zc
+        Zres_r = Zr - Zc
+
+        # Center bins -> Lead dominates on harmonic upper-mid ridges; off-center/percussive goes to L/R
+        s_lead = ((0.22 + 1.35 * (coh * bal)) * (0.45 + 0.95 * h_ratio) * lead_prior) ** 2
+        s_c_l = ((0.08 + 1.25 * left_lean) * (0.55 + 0.65 * (1.0 - h_ratio)) * rhythm_prior) ** 2
+        s_c_r = ((0.08 + 1.25 * right_lean) * (0.55 + 0.65 * (1.0 - h_ratio)) * rhythm_prior) ** 2
+        c_norm = s_lead + s_c_l + s_c_r + 1e-12
+
+        m_lead_c = s_lead / c_norm
+        m_l_c = s_c_l / c_norm
+        m_r_c = s_c_r / c_norm
+
+        # Residual side bins -> mostly Rhythm L / Rhythm R (with tiny high-harmonic stereo delay preserved in Lead)
+        mag_rl = np.abs(Zres_l)
+        mag_rr = np.abs(Zres_r)
+        r_sum = mag_rl + mag_rr + 1e-10
+        left_dom = np.clip((mag_rl - mag_rr) / r_sum, 0.0, 1.0)
+        right_dom = np.clip((mag_rr - mag_rl) / r_sum, 0.0, 1.0)
+
+        w_rl = ((0.85 + 1.3 * left_dom) * rhythm_prior) ** 2
+        w_lead_l = (0.16 * np.clip(1.0 - left_dom * 2.4, 0.0, 1.0) * h_ratio * lead_prior) ** 2
+        m_ll = w_rl / (w_rl + w_lead_l + 1e-12)
+        m_lead_l = w_lead_l / (w_rl + w_lead_l + 1e-12)
+
+        w_rr = ((0.85 + 1.3 * right_dom) * rhythm_prior) ** 2
+        w_lead_r = (0.16 * np.clip(1.0 - right_dom * 2.4, 0.0, 1.0) * h_ratio * lead_prior) ** 2
+        m_rr = w_rr / (w_rr + w_lead_r + 1e-12)
+        m_lead_r = w_lead_r / (w_rr + w_lead_r + 1e-12)
+
+        Z_lead_l = Zc * m_lead_c + Zres_l * m_lead_l
+        Z_lead_r = Zc * m_lead_c + Zres_r * m_lead_r
+        Z_gtr_l_l = Zc * m_l_c + Zres_l * m_ll
+        Z_gtr_l_r = Zc * m_l_c
+        Z_gtr_r_l = Zc * m_r_c
+        Z_gtr_r_r = Zc * m_r_c + Zres_r * m_rr
+    else:
+        # Mono guitar stem: separate sustained harmonic lead ridges from rhythmic percussive chugs
+        s_lead = (h_ratio * lead_prior) ** 2
+        s_rhy = ((1.0 - 0.55 * h_ratio) * rhythm_prior) ** 2
+        norm = s_lead + s_rhy + 1e-12
+        m_lead = s_lead / norm
+        m_rhy = s_rhy / norm
+        Z_lead_l = Zl * m_lead
+        Z_lead_r = Z_lead_l
+        Z_gtr_l_l = Zl * m_rhy * 0.5
+        Z_gtr_l_r = Z_gtr_l_l
+        Z_gtr_r_l = Zl * m_rhy * 0.5
+        Z_gtr_r_r = Z_gtr_r_l
+
+    def _inv_stereo(Za: np.ndarray, Zb: np.ndarray) -> np.ndarray:
+        _, a = istft(Za, fs=sr, window="hann", nperseg=nperseg, noverlap=noverlap)
+        _, b = istft(Zb, fs=sr, window="hann", nperseg=nperseg, noverlap=noverlap)
+        a = a[:n_samples]
+        b = b[:n_samples]
+        if len(a) < n_samples:
+            a = np.pad(a, (0, n_samples - len(a)))
+            b = np.pad(b, (0, n_samples - len(b)))
+        return np.clip(np.stack([a, b], axis=-1), -1.0, 1.0).astype(np.float32)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lead_path = out_dir / "guitarLead.wav"
+    l_path = out_dir / "guitarL.wav"
+    r_path = out_dir / "guitarR.wav"
+
+    sf.write(str(lead_path), _inv_stereo(Z_lead_l, Z_lead_r), sr, subtype="PCM_16")
+    sf.write(str(l_path), _inv_stereo(Z_gtr_l_l, Z_gtr_l_r), sr, subtype="PCM_16")
+    sf.write(str(r_path), _inv_stereo(Z_gtr_r_l, Z_gtr_r_r), sr, subtype="PCM_16")
+
+    return {"guitarLead": lead_path, "guitarL": l_path, "guitarR": r_path}
+
+
 @app.get("/health")
 def health() -> Dict[str, object]:
     manager.touch()
+    dettato_ready = _is_dettato_installed()
+    whisper_ready = _is_faster_whisper_installed()
     return {
         "status": "ok",
         "device": manager.device_info["device"],
@@ -728,6 +1210,11 @@ def health() -> Dict[str, object]:
         "stage1Model": STAGE1_MODEL,
         "stage2Model": STAGE2_MODEL,
         "fastStage2Model": FAST_STAGE2_MODEL,
+        "transcriptionReady": dettato_ready,
+        "transcriptionEngine": "dettato" if dettato_ready else None,
+        "lyricsReady": whisper_ready,
+        "lyricsEngine": "faster-whisper" if whisper_ready else None,
+        "guitarSplitReady": True,
     }
 
 
@@ -1176,6 +1663,241 @@ def download_stem(job_id: str, stem: str):
         media_type="audio/wav",
         filename=f"{stem}.wav",
     )
+
+
+@app.post("/api/transcribe/jobs/raw", dependencies=[Depends(_verify_api_key)])
+async def create_transcribe_job_raw(
+    request: Request,
+    ext: str = ".wav",
+):
+    """Non-blocking binary upload for Dettato AI multi-instrument transcription on local PC."""
+    manager.touch()
+    if not _is_dettato_installed():
+        raise HTTPException(
+            status_code=501,
+            detail="Dettato AI non ancora installato sul PC Locale. Clicca 'Aggiorna PC Locale' in StemForge per installarlo in 1 clic.",
+        )
+
+    safe_ext = ext.lower().strip()
+    if not safe_ext.startswith("."):
+        safe_ext = f".{safe_ext}"
+    if safe_ext not in {".wav", ".mp3", ".flac", ".m4a", ".ogg", ".webm", ".opus"}:
+        safe_ext = ".wav"
+
+    job_id = uuid.uuid4().hex
+    job_dir = JOBS_DIR / f"tx_{job_id}"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    input_path = job_dir / f"input{safe_ext}"
+
+    total_bytes = 0
+    try:
+        with input_path.open("wb", buffering=1024 * 1024) as out_f:
+            async for chunk in request.stream():
+                if chunk:
+                    out_f.write(chunk)
+                    total_bytes += len(chunk)
+        if total_bytes == 0:
+            raise HTTPException(status_code=400, detail="File audio vuoto.")
+    except HTTPException:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
+    except Exception as exc:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=f"Errore ricezione audio trascrizione: {exc}")
+
+    now = time.time()
+    with _tx_jobs_lock:
+        # Keep only recent transcription job entries in memory
+        if len(_tx_jobs_state) > 20:
+            for old_id in list(_tx_jobs_state.keys())[:-10]:
+                if _tx_jobs_state[old_id].get("status") not in ("queued", "running"):
+                    _tx_jobs_state.pop(old_id, None)
+        _tx_jobs_state[job_id] = {
+            "jobId": job_id,
+            "status": "queued",
+            "stage": "queued",
+            "stageLabel": "Audio ricevuto: avvio Dettato AI sul PC Locale...",
+            "percent": 10,
+            "startedAt": now,
+            "updatedAt": now,
+            "engine": "dettato",
+            "device": manager.device_info["device"],
+            "result": None,
+            "error": None,
+        }
+
+    manager.begin_job()
+    threading.Thread(
+        target=_run_transcribe_worker,
+        args=(input_path, job_id, job_dir),
+        daemon=True,
+    ).start()
+
+    return {
+        "jobId": job_id,
+        "status": "queued",
+        "engine": "dettato",
+        "device": manager.device_info["device"],
+    }
+
+
+@app.get("/api/transcribe/jobs/{job_id}", dependencies=[Depends(_verify_api_key)])
+def get_transcribe_job(job_id: str) -> Dict[str, object]:
+    if not JOB_ID_RE.match(job_id):
+        raise HTTPException(status_code=400, detail="ID job trascrizione non valido.")
+    manager.touch()
+    with _tx_jobs_lock:
+        info = _tx_jobs_state.get(job_id)
+        if info is None:
+            raise HTTPException(status_code=404, detail="Job trascrizione non trovato o scaduto.")
+        snap = dict(info)
+
+    started_at = float(snap.get("startedAt", time.time()))
+    elapsed = (
+        float(snap["result"]["elapsedSec"])
+        if isinstance(snap.get("result"), dict) and "elapsedSec" in snap["result"]
+        else round(max(0.0, time.time() - started_at), 1)
+    )
+    snap["elapsedSec"] = elapsed
+    return snap
+
+
+@app.post("/api/split-guitar/raw", dependencies=[Depends(_verify_api_key)])
+async def split_guitar_raw(request: Request, ext: str = ".wav") -> Dict[str, object]:
+    """High-resolution 4096-pt HPSS + Spatial Lead/Rhythm L/R guitar separator on local PC."""
+    manager.touch()
+    t0 = time.perf_counter()
+    job_id = uuid.uuid4().hex
+    job_dir = JOBS_DIR / job_id
+    final_dir = job_dir / "final"
+    final_dir.mkdir(parents=True, exist_ok=True)
+    input_path = job_dir / "guitar_input.wav"
+
+    total_bytes = 0
+    manager.begin_job()
+    try:
+        with input_path.open("wb", buffering=1024 * 1024) as out_f:
+            async for chunk in request.stream():
+                if chunk:
+                    out_f.write(chunk)
+                    total_bytes += len(chunk)
+        if total_bytes == 0:
+            raise HTTPException(status_code=400, detail="File audio chitarra vuoto.")
+
+        await asyncio.to_thread(_split_guitar_lead_rhythm_server, input_path, final_dir)
+        input_path.unlink(missing_ok=True)
+        elapsed = round(time.perf_counter() - t0, 2)
+        return {
+            "jobId": job_id,
+            "elapsedSec": elapsed,
+            "stems": {
+                "guitarLead": f"/api/jobs/{job_id}/guitarLead.wav",
+                "guitarL": f"/api/jobs/{job_id}/guitarL.wav",
+                "guitarR": f"/api/jobs/{job_id}/guitarR.wav",
+            },
+        }
+    except HTTPException:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
+    except Exception as exc:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=f"Errore separazione chitarra Lead/Ritmica: {exc}")
+    finally:
+        manager.end_job()
+
+
+@app.post("/api/lyrics/jobs/raw", dependencies=[Depends(_verify_api_key)])
+async def create_lyrics_job_raw(
+    request: Request,
+    ext: str = ".wav",
+    language: str = "auto",
+    model: str = "small",
+):
+    """Non-blocking binary upload for Faster-Whisper local karaoke lyrics with word timestamps."""
+    manager.touch()
+    if not _is_faster_whisper_installed():
+        raise HTTPException(
+            status_code=501,
+            detail="Faster-Whisper non ancora installato sul PC Locale. Clicca 'Aggiorna PC Locale' in StemForge.",
+        )
+
+    safe_ext = ext.lower().strip()
+    if not safe_ext.startswith("."):
+        safe_ext = f".{safe_ext}"
+    if safe_ext not in {".wav", ".mp3", ".flac", ".m4a", ".ogg", ".webm", ".opus"}:
+        safe_ext = ".wav"
+
+    safe_model = model if model in ("tiny", "base", "small", "medium") else "small"
+
+    job_id = uuid.uuid4().hex
+    job_dir = JOBS_DIR / f"lyr_{job_id}"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    input_path = job_dir / f"input{safe_ext}"
+
+    total_bytes = 0
+    try:
+        with input_path.open("wb", buffering=1024 * 1024) as out_f:
+            async for chunk in request.stream():
+                if chunk:
+                    out_f.write(chunk)
+                    total_bytes += len(chunk)
+        if total_bytes == 0:
+            raise HTTPException(status_code=400, detail="File audio voce vuoto.")
+    except HTTPException:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
+    except Exception as exc:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=f"Errore ricezione audio testo: {exc}")
+
+    now = time.time()
+    with _lyrics_jobs_lock:
+        if len(_lyrics_jobs_state) > 20:
+            for old_id in list(_lyrics_jobs_state.keys())[:-10]:
+                if _lyrics_jobs_state[old_id].get("status") not in ("queued", "running"):
+                    _lyrics_jobs_state.pop(old_id, None)
+        _lyrics_jobs_state[job_id] = {
+            "jobId": job_id,
+            "status": "queued",
+            "stage": "queued",
+            "stageLabel": f"Avvio Faster-Whisper ({safe_model}) sul PC Locale...",
+            "percent": 10,
+            "startedAt": now,
+            "updatedAt": now,
+            "engine": "faster-whisper",
+            "result": None,
+            "error": None,
+        }
+
+    manager.begin_job()
+    threading.Thread(
+        target=_run_lyrics_worker,
+        args=(input_path, job_id, job_dir, language, safe_model),
+        daemon=True,
+    ).start()
+
+    return {"jobId": job_id, "status": "queued", "engine": "faster-whisper"}
+
+
+@app.get("/api/lyrics/jobs/{job_id}", dependencies=[Depends(_verify_api_key)])
+def get_lyrics_job(job_id: str) -> Dict[str, object]:
+    if not JOB_ID_RE.match(job_id):
+        raise HTTPException(status_code=400, detail="ID job testo non valido.")
+    manager.touch()
+    with _lyrics_jobs_lock:
+        info = _lyrics_jobs_state.get(job_id)
+        if info is None:
+            raise HTTPException(status_code=404, detail="Job testo non trovato o scaduto.")
+        snap = dict(info)
+
+    started_at = float(snap.get("startedAt", time.time()))
+    elapsed = (
+        float(snap["result"]["elapsedSec"])
+        if isinstance(snap.get("result"), dict) and "elapsedSec" in snap["result"]
+        else round(max(0.0, time.time() - started_at), 1)
+    )
+    snap["elapsedSec"] = elapsed
+    return snap
 
 
 def _is_port_in_use(host: str, port: int) -> bool:

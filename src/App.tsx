@@ -2370,6 +2370,8 @@ export default function App() {
                         onUpdateClickSettings={handleUpdateClick}
                         isMaximized={isScoreMaximized}
                         onToggleMaximized={() => setScoreFocusMode((v) => !v)}
+                        serverUrl={DEFAULT_LOCAL_SERVER_URL}
+                        serverHealth={serverHealth}
                       />
                     ) : (
                       <div className="flex h-full min-h-[180px] flex-col items-center justify-center gap-3 text-center">

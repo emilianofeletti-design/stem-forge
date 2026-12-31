@@ -19,12 +19,14 @@ import {
   type FretboardZone,
   type GuitarTuningId,
   type InstrumentProfile,
+  type StereoFocusMode,
   type TranscribedNote,
   type TranscribedTrackData,
   type TranscriptionProgress,
   type TranscriptionStyleProfile,
 } from '../types/transcription';
 import { loadOrFetchModelBytes } from './modelCache';
+import { transcribeAudioOnLocalServer } from './remoteBackend';
 
 const ORT_WASM_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
 
@@ -194,9 +196,11 @@ function detectDistortedGuitar(buffer: AudioBuffer): boolean {
 function resolveEffectiveProfile(
   instrument: InstrumentProfile,
   requested: TranscriptionStyleProfile,
-  buffer: AudioBuffer
+  buffer: AudioBuffer,
+  targetId?: StemId | 'mix'
 ): ResolvedProfile {
   if (requested !== 'auto') return requested;
+  if (targetId === 'guitarLead') return 'guitar-lead';
   switch (instrument) {
     case 'bass':
       return 'bass-mono';
@@ -211,18 +215,183 @@ function resolveEffectiveProfile(
 }
 
 /**
- * Instrument-specific Web Audio pre-filtering & peak normalization before feeding Basic Pitch.
- * Strips sub-rumble, bleed from other stems, and high-frequency distortion fizz.
+ * In-place radix-2 Cooley-Tukey FFT (power-of-two N) for fast browser spectral stereo focus.
+ */
+function radix2Fft(re: Float32Array, im: Float32Array, inverse: boolean): void {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      const tr = re[i];
+      re[i] = re[j];
+      re[j] = tr;
+      const ti = im[i];
+      im[i] = im[j];
+      im[j] = ti;
+    }
+  }
+  const sign = inverse ? 1 : -1;
+  for (let len = 2; len <= n; len <<= 1) {
+    const half = len >> 1;
+    const ang = (sign * 2 * Math.PI) / len;
+    const wLenRe = Math.cos(ang);
+    const wLenIm = Math.sin(ang);
+    for (let i = 0; i < n; i += len) {
+      let wRe = 1;
+      let wIm = 0;
+      for (let j = 0; j < half; j++) {
+        const uRe = re[i + j];
+        const uIm = im[i + j];
+        const vRe = re[i + j + half] * wRe - im[i + j + half] * wIm;
+        const vIm = re[i + j + half] * wIm + im[i + j + half] * wRe;
+        re[i + j] = uRe + vRe;
+        im[i + j] = uIm + vIm;
+        re[i + j + half] = uRe - vRe;
+        im[i + j + half] = uIm - vIm;
+        const nextWRe = wRe * wLenRe - wIm * wLenIm;
+        wIm = wRe * wLenIm + wIm * wLenRe;
+        wRe = nextWRe;
+      }
+    }
+  }
+  if (inverse) {
+    const invN = 1 / n;
+    for (let i = 0; i < n; i++) {
+      re[i] *= invN;
+      im[i] *= invN;
+    }
+  }
+}
+
+/**
+ * Phase-coherent STFT stereo focus extractor (Center Lead / Left / Right):
+ * Strips hard-panned double-tracked rhythm guitars (uncorrelated L/R) when extracting `center`,
+ * or isolates a single hard-panned Left/Right guitar before feeding Basic Pitch!
+ */
+async function extractStereoFocusAudioBuffer(
+  buffer: AudioBuffer,
+  stereoFocus: StereoFocusMode,
+  sr: number
+): Promise<AudioBuffer> {
+  const outLength = Math.max(1, Math.ceil(buffer.duration * sr));
+  const off2 = new OfflineAudioContext(2, outLength, sr);
+  const src2 = off2.createBufferSource();
+  src2.buffer = buffer;
+  src2.connect(off2.destination);
+  src2.start(0);
+  const stereo = await off2.startRendering();
+
+  const chL = stereo.getChannelData(0);
+  const chR = stereo.getChannelData(1);
+  const outBuf = off2.createBuffer(1, outLength, sr);
+  const out = outBuf.getChannelData(0);
+
+  const fftSize = 1024;
+  const hop = 512;
+  const half = (fftSize >> 1) + 1;
+  const win = new Float32Array(fftSize);
+  for (let i = 0; i < fftSize; i++) {
+    win[i] = Math.sin((Math.PI * (i + 0.5)) / fftSize);
+  }
+
+  const reL = new Float32Array(fftSize);
+  const imL = new Float32Array(fftSize);
+  const reR = new Float32Array(fftSize);
+  const imR = new Float32Array(fftSize);
+  const synRe = new Float32Array(fftSize);
+  const synIm = new Float32Array(fftSize);
+
+  const numFrames = Math.ceil((outLength + fftSize) / hop);
+  for (let f = 0; f < numFrames; f++) {
+    const start = f * hop - hop;
+    for (let i = 0; i < fftSize; i++) {
+      const idx = start + i;
+      const w = win[i];
+      if (idx >= 0 && idx < outLength) {
+        reL[i] = chL[idx] * w;
+        reR[i] = chR[idx] * w;
+      } else {
+        reL[i] = 0;
+        reR[i] = 0;
+      }
+      imL[i] = 0;
+      imR[i] = 0;
+    }
+
+    radix2Fft(reL, imL, false);
+    radix2Fft(reR, imR, false);
+
+    for (let k = 0; k < half; k++) {
+      const lr = reL[k];
+      const li = imL[k];
+      const rr = reR[k];
+      const ri = imR[k];
+      const powL = lr * lr + li * li;
+      const powR = rr * rr + ri * ri;
+      const denom = powL + powR + 1e-10;
+
+      if (stereoFocus === 'center') {
+        const dot = lr * rr + li * ri;
+        const coh = Math.max(0, (2 * dot) / denom);
+        const bal = (2 * Math.sqrt(powL * powR)) / denom;
+        const mask = Math.pow(coh * bal, 1.45);
+        synRe[k] = 0.5 * (lr + rr) * mask;
+        synIm[k] = 0.5 * (li + ri) * mask;
+      } else if (stereoFocus === 'left') {
+        const sideL = Math.max(0, powL - powR) / denom;
+        const mask = Math.pow(sideL, 0.85);
+        synRe[k] = lr * mask;
+        synIm[k] = li * mask;
+      } else {
+        const sideR = Math.max(0, powR - powL) / denom;
+        const mask = Math.pow(sideR, 0.85);
+        synRe[k] = rr * mask;
+        synIm[k] = ri * mask;
+      }
+    }
+
+    for (let k = 1; k < half - 1; k++) {
+      synRe[fftSize - k] = synRe[k];
+      synIm[fftSize - k] = -synIm[k];
+    }
+
+    radix2Fft(synRe, synIm, true);
+    for (let i = 0; i < fftSize; i++) {
+      const idx = start + i;
+      if (idx >= 0 && idx < outLength) {
+        out[idx] += synRe[i] * win[i];
+      }
+    }
+
+    if (f % 180 === 179) {
+      await new Promise<void>((r) => window.setTimeout(r, 0));
+    }
+  }
+
+  return outBuf;
+}
+
+/**
+ * Instrument-specific Web Audio pre-filtering, optional Stereo Focus isolation,
+ * and smooth per-window dynamic RMS leveling before feeding Basic Pitch.
  */
 async function preprocessBufferForBasicPitch(
   buffer: AudioBuffer,
-  profile: ResolvedProfile
+  profile: ResolvedProfile,
+  stereoFocus: StereoFocusMode = 'full'
 ): Promise<Float32Array> {
   const sr = BASIC_PITCH_SAMPLE_RATE;
-  const outLength = Math.max(1, Math.ceil(buffer.duration * sr));
+  const sourceBuffer =
+    stereoFocus !== 'full' && buffer.numberOfChannels > 1
+      ? await extractStereoFocusAudioBuffer(buffer, stereoFocus, sr)
+      : buffer;
+
+  const outLength = Math.max(1, Math.ceil(sourceBuffer.duration * sr));
   const off = new OfflineAudioContext(1, outLength, sr);
   const src = off.createBufferSource();
-  src.buffer = buffer;
+  src.buffer = sourceBuffer;
 
   let node: AudioNode = src;
 
@@ -236,7 +405,12 @@ async function preprocessBufferForBasicPitch(
     node = flt;
   };
 
-  if (profile === 'guitar-distorted') {
+  if (profile === 'guitar-lead') {
+    // Strip low rhythm power-chord chugging (<145 Hz), spotlight lead presence (~1.25 kHz), trim fizz (>4.8 kHz)
+    addFilter('highpass', 145, 0.75);
+    addFilter('peaking', 1250, 0.85, 2.4);
+    addFilter('lowpass', 4800, 0.72);
+  } else if (profile === 'guitar-distorted') {
     // Strip bass bleed/sub-rumble (<75Hz), clarify fundamentals (~620Hz), tame harsh fuzz (>4.2kHz)
     addFilter('highpass', 75, 0.72);
     addFilter('peaking', 620, 0.85, 1.8);
@@ -380,6 +554,9 @@ function getPitchBoundsForProfile(
     const min = tuningId === 'bass-5' ? 23 : 28;
     return [min, 67]; // B0/E1 to G4
   }
+  if (profile === 'guitar-lead') {
+    return [43, 88]; // G2 to E6 (focused on lead melodies & solos, cuts low chugging rumble)
+  }
   if (profile === 'guitar-distorted' || profile === 'guitar-clean') {
     const min = tuningId === 'drop-d' ? 38 : tuningId === 'eb-standard' ? 39 : 40;
     return [min, 86]; // E2/D2 to D6
@@ -472,12 +649,90 @@ function enforceMonophonicNotes(notes: TranscribedNote[]): TranscribedNote[] {
 }
 
 /**
+ * Extracts a clean single-voice Lead Guitar melody ("skyline") from polyphonic candidates:
+ * prioritizes salient upper lead melody register + smooth melodic continuity over low background rhythm chords.
+ */
+function extractSalientLeadMelody(notes: TranscribedNote[]): TranscribedNote[] {
+  if (notes.length <= 1) return notes;
+  const sorted = [...notes].sort((a, b) => a.startSec - b.startSec || b.confidence - a.confidence);
+
+  // Group simultaneous attacks (<= 65ms apart) and pick the single most salient lead melody note
+  const groups: TranscribedNote[][] = [];
+  let i = 0;
+  while (i < sorted.length) {
+    const t0 = sorted[i].startSec;
+    const grp: TranscribedNote[] = [sorted[i]];
+    let j = i + 1;
+    while (j < sorted.length && sorted[j].startSec - t0 <= 0.065) {
+      grp.push(sorted[j]);
+      j += 1;
+    }
+    groups.push(grp);
+    i = j;
+  }
+
+  const kept: TranscribedNote[] = [];
+  for (const grp of groups) {
+    const prev = kept[kept.length - 1];
+    let best = grp[0];
+    let bestScore = -Infinity;
+
+    for (const cand of grp) {
+      // Lead guitar melodies sit prominently in E3–E6 (MIDI 52–88); penalize muddy low rhythm chugs when a higher voice exists
+      const leadRegisterBonus = cand.midi >= 52 ? 0.14 : -0.08;
+      // Slight preference for the upper melodic voice ("skyline") when confidence is competitive
+      const upperVoiceBonus = Math.max(0, Math.min(0.12, (cand.midi - 50) * 0.004));
+      // Smooth melodic continuity with the previous lead note (< 10 semitones jump)
+      let continuityBonus = 0;
+      if (prev && cand.startSec - prev.startSec < 1.2) {
+        const jump = Math.abs(cand.midi - prev.midi);
+        if (jump <= 7) continuityBonus = 0.09;
+        else if (jump <= 12) continuityBonus = 0.03;
+        else if (jump > 19) continuityBonus = -0.1;
+      }
+
+      const score = cand.confidence + leadRegisterBonus + upperVoiceBonus + continuityBonus;
+      if (score > bestScore) {
+        bestScore = score;
+        best = cand;
+      }
+    }
+
+    // Merge micro-stutter on exact same pitch (<45ms)
+    if (prev && prev.midi === best.midi && best.startSec - (prev.startSec + prev.durationSec) < 0.045) {
+      prev.durationSec = Math.min(4.0, best.startSec + best.durationSec - prev.startSec);
+      prev.confidence = Math.max(prev.confidence, best.confidence);
+      continue;
+    }
+
+    // If a lower rhythm note enters while a strong higher lead note is still ringing, skip the background rhythm bleed
+    if (
+      prev &&
+      prev.startSec + prev.durationSec > best.startSec + 0.04 &&
+      best.midi < prev.midi - 7 &&
+      best.confidence < prev.confidence * 0.92
+    ) {
+      continue;
+    }
+
+    // Trim previous lead note tail cleanly at the next melodic attack
+    if (prev && prev.startSec + prev.durationSec > best.startSec) {
+      prev.durationSec = Math.max(0.05, best.startSec - prev.startSec);
+    }
+
+    kept.push({ ...best });
+  }
+
+  return kept;
+}
+
+/**
  * Decodes Basic Pitch note & onset probability matrices ([totalFrames, 88]) into discrete notes
  * using Spotify's official `output_to_notes_polyphonic` algorithm:
  *  1) `getInferredOnsets` (n_diff = 2)
  *  2) Backwards onset-seeded tracking with `energy_tol` sustain tolerance
  *  3) Fast indexed `melodia_trick` (tracks remaining sustained peaks forward & backward so legato/arpeggios aren't missed)
- *  4) Adjacent-semitone pitch-bend attenuation, harmonic overtone pruning (+12/+19/+24 st), and mono enforcement.
+ *  4) Adjacent-semitone pitch-bend attenuation, harmonic overtone pruning (+12/+19/+24 st), and mono/lead enforcement.
  */
 function decodeBasicPitchFramesToNotes(
   noteFrames: Float32Array,
@@ -491,7 +746,8 @@ function decodeBasicPitchFramesToNotes(
   const minPitchIdx = Math.max(0, minMidi - BASIC_PITCH_MIN_MIDI);
   const maxPitchIdx = Math.min(numPitches - 1, maxMidi - BASIC_PITCH_MIN_MIDI);
 
-  const isDistorted = profile === 'guitar-distorted';
+  const isLead = profile === 'guitar-lead';
+  const isDistorted = profile === 'guitar-distorted' || isLead;
   const isMono = profile === 'bass-mono' || profile === 'vocals-mono';
 
   // Official Spotify `get_inferred_onsets` (gentle weighting on distortion to avoid fuzz double-triggers)
@@ -499,15 +755,15 @@ function decodeBasicPitchFramesToNotes(
     noteFrames,
     onsetFrames,
     totalFrames,
-    isDistorted ? 0.65 : 0.92
+    isDistorted ? 0.68 : 0.92
   );
 
   // Calibrated close to Spotify Basic Pitch official defaults (onset=0.5 / frame=0.3), slightly lower
   // during candidate extraction so the user's real-time Sensitivity slider can dial precision vs recall cleanly
-  const onsetThresh = isDistorted ? 0.36 : isMono ? 0.32 : 0.30;
-  const frameThresh = isDistorted ? 0.26 : isMono ? 0.24 : 0.22;
-  const melodiaSeedThresh = isDistorted ? 0.34 : 0.28;
-  const reArticulateThresh = isDistorted ? 0.52 : 0.44;
+  const onsetThresh = isLead ? 0.34 : isDistorted ? 0.36 : isMono ? 0.32 : 0.30;
+  const frameThresh = isLead ? 0.25 : isDistorted ? 0.26 : isMono ? 0.24 : 0.22;
+  const melodiaSeedThresh = isDistorted ? 0.33 : 0.28;
+  const reArticulateThresh = isDistorted ? 0.50 : 0.44;
   const energyTol = isDistorted ? 7 : 11; // Spotify official energy_tol = 11 frames (~127ms)
   const minNoteFrames = isDistorted || isMono ? 5 : 4; // ~46–58ms
   const maxPolyphony = isMono ? 2 : isDistorted ? 4 : profile === 'piano-poly' ? 7 : 6;
@@ -786,33 +1042,46 @@ function decodeBasicPitchFramesToNotes(
     pruned.push(n);
   }
 
+  if (isLead) return extractSalientLeadMelody(pruned);
   return isMono ? enforceMonophonicNotes(pruned) : pruned;
 }
 
 /**
- * Runs Spotify Basic Pitch (`nmp.onnx`) with instrument-specific DSP pre-filtering,
+ * Runs Spotify Basic Pitch (`nmp.onnx`) with optional Stereo Focus isolation, instrument-specific DSP pre-filtering,
  * exact overlap-trim windowing, and self-verifying note/onset tensor resolution.
  */
 async function transcribeWithBasicPitchOnnx(
   buffer: AudioBuffer,
   profile: ResolvedProfile,
   tuningId: GuitarTuningId | undefined,
+  stereoFocus: StereoFocusMode = 'full',
   onProgress?: (p: TranscriptionProgress) => void,
   signal?: AbortSignal
 ): Promise<TranscribedNote[]> {
   const { ort, session } = await getBasicPitchSession(onProgress, signal);
   if (signal?.aborted) throw new DOMException('Trascrizione annullata', 'AbortError');
 
+  const focusTag =
+    stereoFocus === 'center'
+      ? ' · Focus Centro (Lead)'
+      : stereoFocus === 'left'
+        ? ' · Focus Sinistra (L)'
+        : stereoFocus === 'right'
+          ? ' · Focus Destra (R)'
+          : '';
+
   onProgress?.({
     label:
-      profile === 'guitar-distorted'
-        ? 'Pre-filtro EQ Chitarra Distorta (80 Hz–3.5 kHz)...'
-        : profile === 'bass-mono'
-          ? 'Pre-filtro EQ Basso (<880 Hz)...'
-          : 'Preparazione audio 22.05 kHz per Basic Pitch...',
+      profile === 'guitar-lead'
+        ? `Isolamento Chitarra Lead (145 Hz–4.8 kHz${focusTag})...`
+        : profile === 'guitar-distorted'
+          ? `Pre-filtro Chitarra Distorta${focusTag}...`
+          : profile === 'bass-mono'
+            ? 'Pre-filtro EQ Basso (<880 Hz)...'
+            : `Preparazione audio 22.05 kHz${focusTag}...`,
     percent: 22,
   });
-  const mono = await preprocessBufferForBasicPitch(buffer, profile);
+  const mono = await preprocessBufferForBasicPitch(buffer, profile, stereoFocus);
 
   const padSamples = BASIC_PITCH_HALF_OVERLAP * BASIC_PITCH_HOP_SAMPLES; // 3840
   const padded = new Float32Array(mono.length + padSamples * 2 + BASIC_PITCH_WINDOW_SAMPLES);
@@ -930,11 +1199,12 @@ async function transcribeWithDspFallback(
   buffer: AudioBuffer,
   profile: ResolvedProfile,
   tuningId: GuitarTuningId | undefined,
+  stereoFocus: StereoFocusMode = 'full',
   onProgress?: (p: TranscriptionProgress) => void
 ): Promise<TranscribedNote[]> {
   onProgress?.({ label: 'Analisi intonazione DSP offline...', percent: 30 });
   const sr = BASIC_PITCH_SAMPLE_RATE;
-  const mono = await preprocessBufferForBasicPitch(buffer, profile);
+  const mono = await preprocessBufferForBasicPitch(buffer, profile, stereoFocus);
   const [minMidi, maxMidi] = getPitchBoundsForProfile(profile, tuningId);
   const hop = 512;
   const winSize = 2048;
@@ -1529,6 +1799,7 @@ export async function transcribeStemToTrack(params: {
   sensitivity: number;
   tuningId?: GuitarTuningId;
   styleProfile?: TranscriptionStyleProfile;
+  stereoFocus?: StereoFocusMode;
   fretboardZone?: FretboardZone;
   onProgress?: (p: TranscriptionProgress) => void;
   signal?: AbortSignal;
@@ -1541,6 +1812,7 @@ export async function transcribeStemToTrack(params: {
     ctx,
     sensitivity,
     styleProfile = 'auto',
+    stereoFocus = 'full',
     fretboardZone = 'auto',
     onProgress,
     signal,
@@ -1559,6 +1831,7 @@ export async function transcribeStemToTrack(params: {
       instrument,
       engineUsed: 'drum-onset-dsp',
       styleProfile,
+      stereoFocus,
       fretboardZone,
       tuningId,
       notes: filtered,
@@ -1575,7 +1848,7 @@ export async function transcribeStemToTrack(params: {
     throw new Error(`Audio non disponibile per la traccia ${label}.`);
   }
 
-  const resolvedProfile = resolveEffectiveProfile(instrument, styleProfile, audioBuffer);
+  const resolvedProfile = resolveEffectiveProfile(instrument, styleProfile, audioBuffer, targetId);
   let rawCandidates: TranscribedNote[];
   let engineUsed: TranscribedTrackData['engineUsed'] = 'basic-pitch-onnx';
 
@@ -1584,6 +1857,7 @@ export async function transcribeStemToTrack(params: {
       audioBuffer,
       resolvedProfile,
       tuningId,
+      stereoFocus,
       onProgress,
       signal
     );
@@ -1595,6 +1869,7 @@ export async function transcribeStemToTrack(params: {
       audioBuffer,
       resolvedProfile,
       tuningId,
+      stereoFocus,
       onProgress
     );
   }
@@ -1615,9 +1890,216 @@ export async function transcribeStemToTrack(params: {
     instrument,
     engineUsed,
     styleProfile: resolvedProfile,
+    stereoFocus,
     fretboardZone,
     tuningId,
     notes: filtered,
     rawCandidateNotes: rawCandidates,
   };
+}
+
+const DETTATO_TRACK_COLORS = [
+  '#F59E0B', // Guitar / Lead amber
+  '#E85D2A', // Distortion orange
+  '#38BDF8', // Clean / Keys sky
+  '#10B981', // Bass emerald
+  '#A78BFA', // Synth / Strings violet
+  '#F43F5E', // Drums rose
+];
+
+function mapGmProgramToInstrument(
+  program: number,
+  isDrum: boolean,
+  name: string,
+  fallback: InstrumentProfile
+): InstrumentProfile {
+  if (isDrum) return 'drums';
+  const lower = name.toLowerCase();
+  if (lower.includes('guitar') || (program >= 24 && program <= 31)) return 'guitar';
+  if (lower.includes('bass') || (program >= 32 && program <= 39)) return 'bass';
+  if (
+    lower.includes('piano') ||
+    lower.includes('organ') ||
+    lower.includes('keys') ||
+    (program >= 0 && program <= 23)
+  ) {
+    return 'piano';
+  }
+  if (lower.includes('voice') || lower.includes('vocal') || lower.includes('choir') || (program >= 52 && program <= 55)) {
+    return 'vocals';
+  }
+  return fallback === 'drums' ? 'other' : fallback;
+}
+
+function mapGmDrumMidiToPiece(midi: number): DrumPiece {
+  if (midi === 35 || midi === 36) return 'kick';
+  if (midi === 37 || midi === 38 || midi === 40) return 'snare';
+  if (midi === 42 || midi === 44) return 'hihat';
+  if (midi === 46) return 'openhat';
+  if (midi === 41 || midi === 43 || midi === 45 || midi === 47 || midi === 48 || midi === 50) {
+    return 'tom';
+  }
+  return 'crash';
+}
+
+/**
+ * Runs SOTA `kobimusic/dettato` (Apache-2.0) on the user's local PC AI server,
+ * optionally applying spectral Stereo Focus (Centro Lead / Sinistra / Destra) first,
+ * and returns ALL separated neural sub-tracks (e.g. Distortion Guitar, Clean Guitar, Bass, Drums)
+ * ready for VexFlow engraving, Viterbi tablature, and live editing!
+ */
+export async function transcribeWithLocalDettato(params: {
+  track: SeparatedTrack;
+  targetId: StemId | 'mix';
+  label: string;
+  color: string;
+  ctx: AudioContext;
+  serverUrl?: string;
+  apiKey?: string;
+  sensitivity: number;
+  styleProfile?: TranscriptionStyleProfile;
+  stereoFocus?: StereoFocusMode;
+  fretboardZone?: FretboardZone;
+  onProgress?: (p: TranscriptionProgress) => void;
+  signal?: AbortSignal;
+}): Promise<TranscribedTrackData[]> {
+  const {
+    track,
+    targetId,
+    label,
+    color,
+    ctx,
+    serverUrl,
+    apiKey,
+    sensitivity,
+    styleProfile = 'auto',
+    stereoFocus = 'full',
+    fretboardZone = 'auto',
+    onProgress,
+    signal,
+  } = params;
+
+  const baseBuffer =
+    targetId === 'mix'
+      ? buildCombinedTrackBuffer(track, ctx)
+      : track.stems[targetId];
+
+  if (!baseBuffer) {
+    throw new Error(`Audio non disponibile per la traccia ${label}.`);
+  }
+
+  let audioToSend = baseBuffer;
+  if (stereoFocus !== 'full' && baseBuffer.numberOfChannels > 1) {
+    onProgress?.({
+      label:
+        stereoFocus === 'center'
+          ? 'Pre-isolamento spettrale Centro (Lead) prima di Dettato AI...'
+          : stereoFocus === 'left'
+            ? 'Pre-isolamento spettrale Sinistra (L) prima di Dettato AI...'
+            : 'Pre-isolamento spettrale Destra (R) prima di Dettato AI...',
+      percent: 5,
+    });
+    audioToSend = await extractStereoFocusAudioBuffer(
+      baseBuffer,
+      stereoFocus,
+      Math.min(baseBuffer.sampleRate, 44100)
+    );
+  }
+
+  const fallbackInst: InstrumentProfile =
+    targetId === 'mix' ? 'guitar' : stemIdToInstrument(targetId);
+
+  const response = await transcribeAudioOnLocalServer({
+    serverUrl,
+    apiKey,
+    audioBuffer: audioToSend,
+    onProgress,
+    signal,
+  });
+
+  if (!response.tracks || response.tracks.length === 0) {
+    return [
+      {
+        id: targetId === 'mix' ? 'dettato-mix' : `${targetId}-dettato`,
+        label: `${label} (Dettato AI)`,
+        color,
+        instrument: fallbackInst,
+        engineUsed: 'dettato-local',
+        styleProfile,
+        stereoFocus,
+        fretboardZone,
+        tuningId: defaultTuningForInstrument(fallbackInst),
+        notes: [],
+        rawCandidateNotes: [],
+      },
+    ];
+  }
+
+  const out: TranscribedTrackData[] = response.tracks.map((tr, idx) => {
+    const inst = mapGmProgramToInstrument(tr.program, tr.isDrum, tr.name, fallbackInst);
+    const tuningId = defaultTuningForInstrument(inst);
+
+    let rawNotes: TranscribedNote[] = tr.notes.map((n) => {
+      if (inst === 'drums') {
+        const piece = mapGmDrumMidiToPiece(n.midi);
+        return {
+          id: nextNoteId('det'),
+          midi: DRUM_PIECE_META[piece].midi,
+          drumPiece: piece,
+          startSec: n.startSec,
+          durationSec: n.durationSec,
+          velocity: n.velocity,
+          confidence: n.confidence,
+        };
+      }
+      return {
+        id: nextNoteId('det'),
+        midi: n.midi,
+        startSec: n.startSec,
+        durationSec: n.durationSec,
+        velocity: n.velocity,
+        confidence: n.confidence,
+      };
+    });
+
+    if (inst === 'guitar' && styleProfile === 'guitar-lead') {
+      rawNotes = extractSalientLeadMelody(rawNotes);
+    } else if (inst === 'bass' && styleProfile === 'bass-mono') {
+      rawNotes = enforceMonophonicNotes(rawNotes);
+    } else if (inst === 'vocals' && styleProfile === 'vocals-mono') {
+      rawNotes = enforceMonophonicNotes(rawNotes);
+    }
+
+    const filtered = filterNotesBySensitivity(rawNotes, sensitivity, inst, tuningId, fretboardZone);
+    const trackColor =
+      response.tracks.length === 1
+        ? color
+        : DETTATO_TRACK_COLORS[idx % DETTATO_TRACK_COLORS.length];
+
+    const cleanLabel =
+      response.tracks.length === 1
+        ? `${label} · ${tr.name}`
+        : tr.name;
+
+    return {
+      id: `dettato-${targetId}-${idx}`,
+      label: cleanLabel,
+      color: trackColor,
+      instrument: inst,
+      engineUsed: 'dettato-local',
+      styleProfile,
+      stereoFocus,
+      fretboardZone,
+      tuningId,
+      notes: filtered,
+      rawCandidateNotes: rawNotes,
+    };
+  });
+
+  onProgress?.({
+    label: `Dettato AI completato (${out.length} ${out.length === 1 ? 'traccia' : 'tracce'} in ${response.elapsedSec}s)`,
+    percent: 100,
+  });
+
+  return out;
 }

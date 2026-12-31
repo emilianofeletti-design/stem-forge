@@ -82,11 +82,14 @@ export type ScoreViewMode = 'both' | 'tab' | 'staff';
 
 export type TranscriptionStyleProfile =
   | 'auto'
+  | 'guitar-lead'
   | 'guitar-distorted'
   | 'guitar-clean'
   | 'bass-mono'
   | 'vocals-mono'
   | 'piano-poly';
+
+export type StereoFocusMode = 'full' | 'center' | 'left' | 'right';
 
 export type FretboardZone = 'auto' | 'low' | 'mid' | 'high';
 
@@ -96,11 +99,23 @@ export const TRANSCRIPTION_PROFILE_OPTIONS: Array<{
   hint: string;
 }> = [
   { id: 'auto', label: 'Auto (per strumento)', hint: 'Sceglie filtro EQ e soglie ideali per la traccia' },
+  { id: 'guitar-lead', label: 'Chitarra Lead / Assolo', hint: 'Isola la melodia principale monofonica eliminando gli accordi ritmici di sottofondo' },
   { id: 'guitar-distorted', label: 'Chitarra Distorta / Metal', hint: 'Taglia fizz e armonici fantasma (+12/+19 st) da overdrive' },
   { id: 'guitar-clean', label: 'Chitarra Pulita / Acustica', hint: 'Massima sensibilità su arpeggi, fingerstyle e accordi puliti' },
   { id: 'bass-mono', label: 'Basso Monofonico', hint: 'Filtro <850 Hz e linea singola pulita senza accordi fantasma' },
   { id: 'vocals-mono', label: 'Voce Monofonica', hint: 'Isola la melodia vocale principale eliminando note doppie' },
   { id: 'piano-poly', label: 'Piano / Polifonico', hint: 'Ampia estensione e polifonia fino a 7 note simultanee' },
+];
+
+export const STEREO_FOCUS_OPTIONS: Array<{
+  id: StereoFocusMode;
+  label: string;
+  hint: string;
+}> = [
+  { id: 'full', label: 'Stereo (L+R)', hint: 'Analizza tutta la traccia stereo' },
+  { id: 'center', label: 'Centro (Lead)', hint: 'Estrae la chitarra centrale attenuando le ritmiche doppie L/R' },
+  { id: 'left', label: 'Sinistra (L)', hint: 'Isola la chitarra pannata a sinistra' },
+  { id: 'right', label: 'Destra (R)', hint: 'Isola la chitarra pannata a destra' },
 ];
 
 export const FRETBOARD_ZONE_OPTIONS: Array<{
@@ -141,12 +156,13 @@ export interface LyricWord {
 }
 
 export interface TranscribedTrackData {
-  id: StemId | 'mix';
+  id: string;
   label: string;
   color: string;
   instrument: InstrumentProfile;
-  engineUsed: 'basic-pitch-onnx' | 'drum-onset-dsp' | 'polyphonic-dsp' | 'manual';
+  engineUsed: 'dettato-local' | 'basic-pitch-onnx' | 'drum-onset-dsp' | 'polyphonic-dsp' | 'manual';
   styleProfile?: TranscriptionStyleProfile;
+  stereoFocus?: StereoFocusMode;
   fretboardZone?: FretboardZone;
   tuningId: GuitarTuningId;
   /** Currently visible & user-edited notes */
