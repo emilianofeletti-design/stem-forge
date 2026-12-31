@@ -1,12 +1,16 @@
 import type {
   ClickSettings,
   CompressorSettings,
+  ExportOptions,
   MasterEffectsState,
+  Mp3Bitrate,
   ParametricEQ,
   SeparatedTrack,
   StemControlState,
   StemId,
+  WavBitDepth,
 } from '../types/audio';
+import { createDefaultExportOptions } from '../types/audio';
 import { applyBandToNode, applyCompressorToNodes } from './audioEngine';
 import {
   pitchShiftAudioBufferFallback,
@@ -21,13 +25,16 @@ function writeString(view: DataView, offset: number, str: string): void {
 }
 
 /**
- * Encodes a stereo AudioBuffer into a standard 16-bit PCM WAV Blob.
+ * Encodes a stereo AudioBuffer into a standard 16-bit or 24-bit PCM WAV Blob.
  */
-export function encodeAudioBufferToWav(buffer: AudioBuffer): Blob {
+export function encodeAudioBufferToWav(
+  buffer: AudioBuffer,
+  bitDepth: WavBitDepth = 16
+): Blob {
   const numChannels = Math.min(2, buffer.numberOfChannels);
   const sampleRate = buffer.sampleRate;
   const numFrames = buffer.length;
-  const bytesPerSample = 2;
+  const bytesPerSample = bitDepth === 24 ? 3 : 2;
   const blockAlign = numChannels * bytesPerSample;
   const dataSize = numFrames * blockAlign;
   const arrayBuffer = new ArrayBuffer(44 + dataSize);
@@ -43,28 +50,70 @@ export function encodeAudioBufferToWav(buffer: AudioBuffer): Blob {
   view.setUint32(24, sampleRate, true);
   view.setUint32(28, sampleRate * blockAlign, true);
   view.setUint16(32, blockAlign, true);
-  view.setUint16(34, 16, true);
+  view.setUint16(34, bitDepth, true);
   writeString(view, 36, 'data');
   view.setUint32(40, dataSize, true);
 
   const ch0 = buffer.getChannelData(0);
   const ch1 = numChannels > 1 ? buffer.getChannelData(1) : ch0;
 
-  // Fast path on little-endian architectures (all modern x86/ARM browsers): ~6-8x faster than DataView.setInt16
+  if (bitDepth === 24) {
+    const out = new Uint8Array(arrayBuffer, 44, dataSize);
+    let offset = 0;
+    for (let i = 0; i < numFrames; i++) {
+      const s0 = Math.max(-1, Math.min(1, ch0[i]));
+      const v0 = s0 < 0 ? Math.round(s0 * 0x800000) : Math.round(s0 * 0x7fffff);
+      out[offset++] = v0 & 0xff;
+      out[offset++] = (v0 >> 8) & 0xff;
+      out[offset++] = (v0 >> 16) & 0xff;
+
+      if (numChannels > 1) {
+        const s1 = Math.max(-1, Math.min(1, ch1[i]));
+        const v1 = s1 < 0 ? Math.round(s1 * 0x800000) : Math.round(s1 * 0x7fffff);
+        out[offset++] = v1 & 0xff;
+        out[offset++] = (v1 >> 8) & 0xff;
+        out[offset++] = (v1 >> 16) & 0xff;
+      }
+    }
+    return new Blob([arrayBuffer], { type: 'audio/wav' });
+  }
+
+  // Fast 16-bit path on little-endian architectures (all modern x86/ARM browsers)
   const isLittleEndian = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
   if (isLittleEndian) {
     const pcm = new Int16Array(arrayBuffer, 44, numFrames * numChannels);
     if (numChannels === 2) {
       for (let i = 0, p = 0; i < numFrames; i++, p += 2) {
         const s0 = ch0[i];
-        pcm[p] = s0 <= -1 ? -0x8000 : s0 >= 1 ? 0x7fff : s0 < 0 ? (s0 * 0x8000) | 0 : (s0 * 0x7fff) | 0;
+        pcm[p] =
+          s0 <= -1
+            ? -0x8000
+            : s0 >= 1
+              ? 0x7fff
+              : s0 < 0
+                ? (s0 * 0x8000) | 0
+                : (s0 * 0x7fff) | 0;
         const s1 = ch1[i];
-        pcm[p + 1] = s1 <= -1 ? -0x8000 : s1 >= 1 ? 0x7fff : s1 < 0 ? (s1 * 0x8000) | 0 : (s1 * 0x7fff) | 0;
+        pcm[p + 1] =
+          s1 <= -1
+            ? -0x8000
+            : s1 >= 1
+              ? 0x7fff
+              : s1 < 0
+                ? (s1 * 0x8000) | 0
+                : (s1 * 0x7fff) | 0;
       }
     } else {
       for (let i = 0; i < numFrames; i++) {
         const s0 = ch0[i];
-        pcm[i] = s0 <= -1 ? -0x8000 : s0 >= 1 ? 0x7fff : s0 < 0 ? (s0 * 0x8000) | 0 : (s0 * 0x7fff) | 0;
+        pcm[i] =
+          s0 <= -1
+            ? -0x8000
+            : s0 >= 1
+              ? 0x7fff
+              : s0 < 0
+                ? (s0 * 0x8000) | 0
+                : (s0 * 0x7fff) | 0;
       }
     }
   } else {
@@ -83,6 +132,171 @@ export function encodeAudioBufferToWav(buffer: AudioBuffer): Blob {
   }
 
   return new Blob([arrayBuffer], { type: 'audio/wav' });
+}
+
+const VALID_MP3_RATES = new Set([16000, 22050, 24000, 32000, 44100, 48000]);
+
+function resolveTargetSampleRate(
+  sourceRate: number,
+  options: ExportOptions
+): number {
+  let rate = options.sampleRate === 'source' ? sourceRate : options.sampleRate;
+  if (options.format === 'mp3' && !VALID_MP3_RATES.has(rate)) {
+    rate = rate >= 48000 ? 48000 : 44100;
+  }
+  return rate;
+}
+
+async function resampleAudioBuffer(
+  buffer: AudioBuffer,
+  targetRate: number
+): Promise<AudioBuffer> {
+  if (buffer.sampleRate === targetRate) return buffer;
+  const numChannels = Math.min(2, buffer.numberOfChannels);
+  const targetLength = Math.max(1, Math.ceil(buffer.duration * targetRate));
+  const off = new OfflineAudioContext(numChannels, targetLength, targetRate);
+  const src = off.createBufferSource();
+  src.buffer = buffer;
+  src.connect(off.destination);
+  src.start(0);
+  return off.startRendering();
+}
+
+/**
+ * Peak-normalizes a buffer in-place to targetPeak (-0.5 dBFS ≈ 0.944) to avoid inter-sample clipping.
+ */
+function normalizeAudioBufferInPlace(buffer: AudioBuffer, targetPeak = 0.944): void {
+  const numChannels = Math.min(2, buffer.numberOfChannels);
+  let maxAbs = 0;
+  for (let c = 0; c < numChannels; c++) {
+    const data = buffer.getChannelData(c);
+    for (let i = 0; i < data.length; i++) {
+      const a = Math.abs(data[i]);
+      if (a > maxAbs) maxAbs = a;
+    }
+  }
+  if (maxAbs < 1e-5 || Math.abs(maxAbs - targetPeak) < 1e-3) return;
+  const scale = targetPeak / maxAbs;
+  for (let c = 0; c < numChannels; c++) {
+    const data = buffer.getChannelData(c);
+    for (let i = 0; i < data.length; i++) {
+      data[i] = Math.max(-1, Math.min(1, data[i] * scale));
+    }
+  }
+}
+
+function cloneAudioBufferForProcessing(buffer: AudioBuffer): AudioBuffer {
+  const numChannels = Math.min(2, buffer.numberOfChannels);
+  const off = new OfflineAudioContext(numChannels, buffer.length, buffer.sampleRate);
+  const copy = off.createBuffer(numChannels, buffer.length, buffer.sampleRate);
+  for (let c = 0; c < numChannels; c++) {
+    copy.copyToChannel(buffer.getChannelData(c), c);
+  }
+  return copy;
+}
+
+function floatToInt16Chunk(
+  input: Float32Array,
+  start: number,
+  length: number,
+  out: Int16Array
+): Int16Array {
+  const slice = out.length === length ? out : out.subarray(0, length);
+  for (let i = 0; i < length; i++) {
+    const s = input[start + i];
+    slice[i] =
+      s <= -1
+        ? -0x8000
+        : s >= 1
+          ? 0x7fff
+          : s < 0
+            ? (s * 0x8000) | 0
+            : (s * 0x7fff) | 0;
+  }
+  return slice;
+}
+
+/**
+ * Encodes an AudioBuffer into an MP3 Blob client-side using @breezystack/lamejs (faster than realtime).
+ */
+export async function encodeAudioBufferToMp3(
+  buffer: AudioBuffer,
+  kbps: Mp3Bitrate = 320
+): Promise<Blob> {
+  const safeBuffer = VALID_MP3_RATES.has(buffer.sampleRate)
+    ? buffer
+    : await resampleAudioBuffer(buffer, buffer.sampleRate >= 48000 ? 48000 : 44100);
+
+  const { Mp3Encoder } = await import('@breezystack/lamejs');
+  const numChannels = Math.min(2, safeBuffer.numberOfChannels);
+  const encoder = new Mp3Encoder(numChannels, safeBuffer.sampleRate, kbps);
+
+  const ch0 = safeBuffer.getChannelData(0);
+  const ch1 = numChannels > 1 ? safeBuffer.getChannelData(1) : null;
+  const totalSamples = safeBuffer.length;
+  const blockSize = 1152;
+  const leftBuf = new Int16Array(blockSize);
+  const rightBuf = ch1 ? new Int16Array(blockSize) : null;
+
+  const mp3Chunks: BlobPart[] = [];
+  let frameCounter = 0;
+
+  for (let i = 0; i < totalSamples; i += blockSize) {
+    const len = Math.min(blockSize, totalSamples - i);
+    const leftChunk = floatToInt16Chunk(ch0, i, len, leftBuf);
+    const encoded =
+      ch1 && rightBuf
+        ? encoder.encodeBuffer(leftChunk, floatToInt16Chunk(ch1, i, len, rightBuf))
+        : encoder.encodeBuffer(leftChunk);
+
+    if (encoded.length > 0) {
+      mp3Chunks.push(new Uint8Array(encoded));
+    }
+
+    // Yield periodically so the UI spinner remains smooth on long tracks
+    frameCounter += 1;
+    if (frameCounter % 350 === 0) {
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+    }
+  }
+
+  const flushed = encoder.flush();
+  if (flushed.length > 0) {
+    mp3Chunks.push(new Uint8Array(flushed));
+  }
+
+  return new Blob(mp3Chunks, { type: 'audio/mpeg' });
+}
+
+async function encodeAndDownloadBuffer(
+  buffer: AudioBuffer,
+  filenameBase: string,
+  options: ExportOptions,
+  isOwnedBuffer: boolean
+): Promise<void> {
+  const targetRate = resolveTargetSampleRate(buffer.sampleRate, options);
+  let working = buffer;
+  let owned = isOwnedBuffer;
+
+  if (working.sampleRate !== targetRate) {
+    working = await resampleAudioBuffer(working, targetRate);
+    owned = true;
+  }
+
+  if (options.normalize) {
+    if (!owned) {
+      working = cloneAudioBufferForProcessing(working);
+    }
+    normalizeAudioBufferInPlace(working, 0.944);
+  }
+
+  if (options.format === 'mp3') {
+    const blob = await encodeAudioBufferToMp3(working, options.mp3Bitrate);
+    triggerBlobDownload(blob, `${filenameBase}.mp3`);
+  } else {
+    const blob = encodeAudioBufferToWav(working, options.wavBitDepth);
+    triggerBlobDownload(blob, `${filenameBase}.wav`);
+  }
 }
 
 export function triggerBlobDownload(blob: Blob, filename: string): void {
@@ -156,11 +370,13 @@ function mixClickIntoBuffer(
   const gainL = Math.cos(x * Math.PI * 0.5) * volume;
   const gainR = Math.sin(x * Math.PI * 0.5) * volume;
 
+  const rateScale = clickBuf.sampleRate / target.sampleRate;
+  const step = effectiveSpeed * rateScale;
   const cLen = clickBuf.length;
-  const maxOut = Math.min(target.length, Math.floor((cLen - 1) / effectiveSpeed));
+  const maxOut = Math.min(target.length, Math.floor((cLen - 1) / step));
 
   for (let i = 0; i < maxOut; i++) {
-    const srcPos = i * effectiveSpeed;
+    const srcPos = i * step;
     const idx = Math.floor(srcPos);
     const frac = srcPos - idx;
     const sL = cL[idx] + (cL[idx + 1] - cL[idx]) * frac;
@@ -174,16 +390,16 @@ function mixClickIntoBuffer(
 
 /**
  * Renders a single stem, the Click Track, or the full custom mix (with active Click if enabled)
- * using OfflineAudioContext for bit-accurate, faster-than-realtime WAV export.
+ * using OfflineAudioContext and exports to MP3 (default) or WAV (16/24-bit PCM).
  */
-export async function renderAndDownloadWav(params: {
+export async function renderAndDownloadAudio(params: {
   track: SeparatedTrack;
   stemControls: Record<StemId, StemControlState>;
   masterFx: MasterEffectsState;
   clickSettings: ClickSettings;
   clickBuffer: AudioBuffer | null;
   mode: 'mix' | 'click' | StemId;
-  includeFx: boolean;
+  exportOptions?: ExportOptions;
 }): Promise<void> {
   const {
     track,
@@ -192,20 +408,22 @@ export async function renderAndDownloadWav(params: {
     clickSettings,
     clickBuffer,
     mode,
-    includeFx,
   } = params;
+  const options = params.exportOptions ?? createDefaultExportOptions();
+  const { includeFx } = options;
   const baseSlug = slugify(track.title);
-  const sampleRate = track.sampleRate;
+  const sampleRate = resolveTargetSampleRate(track.sampleRate, options);
 
-  // Export standalone Click Track WAV
+  // Export standalone Click Track
   if (mode === 'click') {
     if (!clickBuffer) {
       throw new Error('Genera prima la traccia Click dalla batteria.');
     }
     const modeTag = clickSettings.followDrums ? 'live_' : '';
+    const fileBase = `${baseSlug}_click_${modeTag}${clickSettings.bpm}bpm`;
+
     if (!includeFx) {
-      const blob = encodeAudioBufferToWav(clickBuffer);
-      triggerBlobDownload(blob, `${baseSlug}_click_${modeTag}${clickSettings.bpm}bpm.wav`);
+      await encodeAndDownloadBuffer(clickBuffer, fileBase, options, false);
       return;
     }
 
@@ -240,16 +458,15 @@ export async function renderAndDownloadWav(params: {
     src.start(0);
 
     const renderedClick = await off.startRendering();
-    const blob = encodeAudioBufferToWav(renderedClick);
-    triggerBlobDownload(blob, `${baseSlug}_click_${modeTag}${clickSettings.bpm}bpm.wav`);
+    await encodeAndDownloadBuffer(renderedClick, fileBase, options, true);
     return;
   }
 
+  // Dry single stem export
   if (mode !== 'mix' && !includeFx) {
     const buf = track.stems[mode];
     if (!buf) return;
-    const blob = encodeAudioBufferToWav(buf);
-    triggerBlobDownload(blob, `${baseSlug}_${mode}_dry.wav`);
+    await encodeAndDownloadBuffer(buf, `${baseSlug}_${mode}_dry`, options, false);
     return;
   }
 
@@ -365,7 +582,9 @@ export async function renderAndDownloadWav(params: {
     );
   }
 
-  const blob = encodeAudioBufferToWav(rendered);
   const suffix = mode === 'mix' ? 'mix_completo' : `${mode}_fx`;
-  triggerBlobDownload(blob, `${baseSlug}_${suffix}.wav`);
+  await encodeAndDownloadBuffer(rendered, `${baseSlug}_${suffix}`, options, true);
 }
+
+/** Backward-compatible wrapper */
+export const renderAndDownloadWav = renderAndDownloadAudio;

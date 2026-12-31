@@ -133,7 +133,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
     <div
       role="tablist"
       aria-label="Seleziona canale per EQ, compressore ed effetti"
-      className="flex flex-wrap items-center gap-1 rounded-lg bg-[#0B0D11] p-1"
+      className="flex flex-wrap items-center gap-0.5 rounded bg-[#1B1F26] p-0.5 border border-black/30"
     >
       {targetTabs.map((tab) => {
         const active = safeTarget === tab.id;
@@ -144,14 +144,14 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
             type="button"
             aria-selected={active}
             onClick={() => onSelectTarget(tab.id)}
-            className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
+            className={`inline-flex items-center gap-1.5 rounded px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
               active
-                ? 'bg-[#22262E] text-white'
-                : 'text-[#8A94A3] hover:text-[#E2E8F0]'
+                ? 'bg-[#464E5C] text-white'
+                : 'text-[#AEB6C2] hover:text-white'
             }`}
           >
             <span
-              className="h-2.5 w-1 rounded-full shrink-0"
+              className="h-2.5 w-1.5 rounded-xs shrink-0"
               style={{ backgroundColor: tab.color }}
               aria-hidden="true"
             />
@@ -187,9 +187,9 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
 
         <div className="flex items-center gap-1.5">
           {/* Live Gain Reduction Meter */}
-          <div className="flex items-center gap-1.5 rounded-md border border-white/[0.07] bg-[#0D0F12] px-2 py-1">
-            <span className="font-mono text-[10px] text-[#7E8898]">GR</span>
-            <div className="h-1.5 w-14 overflow-hidden rounded-full bg-white/[0.06]">
+          <div className="flex items-center gap-1.5 rounded border border-[#14171D] bg-[#1B1F26] px-2 py-1">
+            <span className="font-mono text-[10px] text-[#9BA3B0]">GR</span>
+            <div className="h-1.5 w-14 overflow-hidden rounded-full bg-black/40">
               <div
                 ref={grBarRef}
                 className="h-full origin-right rounded-full bg-[#38BDF8] transition-transform duration-75"
@@ -208,7 +208,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
             type="button"
             onClick={onResetCurrentCompressor}
             title="Ripristina parametri compressore predefiniti"
-            className="inline-flex h-7 items-center gap-1 rounded-md border border-white/[0.09] bg-[#181C22] px-2 text-[11px] text-[#94A3B8] transition-colors hover:border-white/20 hover:text-white whitespace-nowrap shrink-0"
+            className="inline-flex h-7 items-center gap-1 rounded border border-white/[0.12] bg-[#343A46] px-2 text-[11px] text-[#D8DFE9] transition-colors hover:bg-[#464E5C] hover:text-white whitespace-nowrap shrink-0"
           >
             <RotateCcw className="h-3 w-3" />
             Reset
@@ -221,10 +221,10 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
             onClick={() =>
               onUpdateCompressor(safeTarget, { enabled: !activeComp.enabled })
             }
-            className={`h-7 rounded-md border px-2.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
+            className={`h-7 rounded border px-2.5 text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
               activeComp.enabled
-                ? 'border-[#38BDF8]/70 bg-[#38BDF8]/15 text-[#BAE6FD]'
-                : 'border-white/[0.1] bg-[#181C22] text-[#8A94A3] hover:text-white'
+                ? 'border-[#38BDF8]/70 bg-[#0284C7]/30 text-[#BAE6FD]'
+                : 'border-white/[0.12] bg-[#343A46] text-[#AEB6C2] hover:text-white'
             }`}
           >
             {activeComp.enabled ? 'Attivo' : 'Disattivo'}
@@ -234,7 +234,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
 
       {/* Compressor Quick Presets */}
       <div className="flex flex-wrap items-center gap-1.5">
-        <span className="mr-0.5 text-[11px] text-[#7E8898]">Preset</span>
+        <span className="mr-0.5 text-[11px] text-[#9BA3B0]">Preset</span>
         {COMPRESSOR_PRESETS.map((preset) => (
           <button
             key={preset.id}
@@ -245,7 +245,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                 enabled: true,
               })
             }
-            className="rounded-md border border-white/[0.08] bg-[#101318] px-2 py-1 text-[11px] font-medium text-[#94A3B8] transition-colors hover:border-[#38BDF8]/50 hover:text-white whitespace-nowrap shrink-0"
+            className="rounded border border-white/[0.1] bg-[#323844] px-2.5 py-1 text-[11px] font-medium text-[#D8DFE9] transition-colors hover:border-[#38BDF8]/60 hover:bg-[#3F4655] hover:text-white whitespace-nowrap shrink-0"
           >
             {preset.name}
           </button>
@@ -445,10 +445,10 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               role="switch"
               aria-checked={masterFx.reverb.enabled}
               onClick={() => onUpdateReverb({ enabled: !masterFx.reverb.enabled })}
-              className={`rounded-md border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
+              className={`rounded border px-3 py-1 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
                 masterFx.reverb.enabled
-                  ? 'border-[#E85D2A]/70 bg-[#E85D2A]/15 text-[#F6A586]'
-                  : 'border-white/[0.1] bg-[#181C22] text-[#8A94A3] hover:text-white'
+                  ? 'border-[#E85D2A]/80 bg-[#E85D2A]/25 text-[#FFD8C7]'
+                  : 'border-white/[0.12] bg-[#343A46] text-[#AEB6C2] hover:text-white'
               }`}
             >
               {masterFx.reverb.enabled ? 'Attivo' : 'Disattivo'}
@@ -456,7 +456,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
           </div>
 
           {/* Acoustic Space Selector */}
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
             {REVERB_LIST.map((presetId) => {
               const cfg = REVERB_PRESETS[presetId];
               const isSelected = masterFx.reverb.preset === presetId;
@@ -472,14 +472,14 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                       enabled: true,
                     })
                   }
-                  className={`rounded-lg border px-3 py-2.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
+                  className={`rounded border px-3 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
                     isSelected
-                      ? 'border-[#E85D2A]/70 bg-[#1B1F27] text-white'
-                      : 'border-white/[0.07] bg-[#101318] text-[#94A3B8] hover:border-white/[0.16] hover:text-white'
+                      ? 'border-[#E85D2A] bg-[#3D4452] text-white'
+                      : 'border-white/[0.1] bg-[#2D323B] text-[#C8D0DC] hover:bg-[#373E4B] hover:text-white'
                   }`}
                 >
                   <div className="text-xs font-semibold">{cfg.label}</div>
-                  <div className="mt-0.5 line-clamp-1 text-[11px] text-[#7E8898]">
+                  <div className="mt-0.5 line-clamp-1 text-[11px] text-[#9BA3B0]">
                     {cfg.description}
                   </div>
                 </button>
@@ -563,14 +563,14 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                 </p>
               </div>
 
-              <div className="flex items-center gap-1 rounded-md bg-[#0D0F12] p-0.5">
+              <div className="flex items-center gap-0.5 rounded bg-[#1B1F26] p-0.5 border border-black/30">
                 <button
                   type="button"
                   onClick={() => onUpdatePitch({ pitchPreserveTempo: true })}
                   className={`rounded px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
                     masterFx.pitchPreserveTempo
-                      ? 'bg-[#22262E] text-white'
-                      : 'text-[#8A94A3] hover:text-white'
+                      ? 'bg-[#464E5C] text-white'
+                      : 'text-[#AEB6C2] hover:text-white'
                   }`}
                 >
                   Preserva Tempo
@@ -580,8 +580,8 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                   onClick={() => onUpdatePitch({ pitchPreserveTempo: false })}
                   className={`rounded px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
                     !masterFx.pitchPreserveTempo
-                      ? 'bg-[#22262E] text-white'
-                      : 'text-[#8A94A3] hover:text-white'
+                      ? 'bg-[#464E5C] text-white'
+                      : 'text-[#AEB6C2] hover:text-white'
                   }`}
                 >
                   Vinile
@@ -650,8 +650,8 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                   onClick={() => onUpdatePitch({ pitchSemitones: st })}
                   className={`rounded border px-2 py-0.5 font-mono text-[11px] tabular-nums transition-colors whitespace-nowrap shrink-0 ${
                     masterFx.pitchSemitones === st
-                      ? 'border-[#E85D2A]/70 bg-[#E85D2A]/15 text-[#F6A586]'
-                      : 'border-white/[0.08] bg-[#101318] text-[#94A3B8] hover:text-white'
+                      ? 'border-[#E85D2A] bg-[#E85D2A]/25 text-[#FFD8C7]'
+                      : 'border-white/[0.1] bg-[#323844] text-[#D8DFE9] hover:text-white'
                   }`}
                 >
                   {st > 0 ? `+${st}` : st} st
@@ -667,8 +667,8 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                 }
                 className={`ml-auto rounded border px-2.5 py-0.5 font-mono text-[11px] transition-colors whitespace-nowrap shrink-0 ${
                   masterFx.pitchCents === -32
-                    ? 'border-[#E85D2A]/70 bg-[#E85D2A]/15 text-[#F6A586]'
-                    : 'border-white/[0.08] bg-[#101318] text-[#94A3B8] hover:text-white'
+                    ? 'border-[#E85D2A] bg-[#E85D2A]/25 text-[#FFD8C7]'
+                    : 'border-white/[0.1] bg-[#323844] text-[#D8DFE9] hover:text-white'
                 }`}
               >
                 432 Hz (-32 ct)
@@ -678,7 +678,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                 <button
                   type="button"
                   onClick={() => onUpdatePitch({ pitchSemitones: 0, pitchCents: 0 })}
-                  className="rounded border border-white/[0.08] bg-[#101318] px-2.5 py-0.5 text-[11px] text-[#94A3B8] hover:text-white whitespace-nowrap shrink-0"
+                  className="rounded border border-white/[0.1] bg-[#323844] px-2.5 py-0.5 text-[11px] text-[#D8DFE9] hover:text-white whitespace-nowrap shrink-0"
                 >
                   Reset Pitch
                 </button>
@@ -837,7 +837,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
   return (
     <section
       id="effetti"
-      className="rounded-xl border border-white/[0.08] bg-[#14171C] p-5 sm:p-6"
+      className="rounded-lg border border-[#181B21] bg-[#2D323B] p-5 sm:p-6"
     >
       {/* Header & Target Channel Switcher */}
       <div className="flex flex-col gap-4 border-b border-white/[0.07] pb-4 sm:flex-row sm:items-center sm:justify-between">

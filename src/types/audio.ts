@@ -496,6 +496,31 @@ export interface SeparationProgress {
   percent: number;
 }
 
+export type ExportFormat = 'mp3' | 'wav';
+export type Mp3Bitrate = 128 | 192 | 256 | 320;
+export type WavBitDepth = 16 | 24;
+export type ExportSampleRate = 'source' | 44100 | 48000;
+
+export interface ExportOptions {
+  format: ExportFormat;
+  mp3Bitrate: Mp3Bitrate;
+  wavBitDepth: WavBitDepth;
+  sampleRate: ExportSampleRate;
+  normalize: boolean;
+  includeFx: boolean;
+}
+
+export function createDefaultExportOptions(): ExportOptions {
+  return {
+    format: 'mp3',
+    mp3Bitrate: 320,
+    wavBitDepth: 16,
+    sampleRate: 'source',
+    normalize: false,
+    includeFx: true,
+  };
+}
+
 export interface YouTubeMetadata {
   videoId: string;
   url: string;

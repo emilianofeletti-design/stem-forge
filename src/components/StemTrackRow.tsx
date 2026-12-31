@@ -138,7 +138,7 @@ export const StemTrackRow: React.FC<StemTrackRowProps> = ({
                 type="button"
                 onClick={() => onDownloadStem(stem.id)}
                 disabled={isExporting || duration <= 0}
-                title={`Scarica ${stem.label} WAV`}
+                title={`Esporta ${stem.label}`}
                 className="flex h-5 w-5 items-center justify-center rounded-[3px] border border-[#5D6470] bg-[#363C46] text-[#E2E8F0] transition-colors hover:bg-[#464E5B] disabled:opacity-40"
               >
                 {isExporting ? (

@@ -1,11 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ChevronDown,
+  Download,
   FolderOpen,
+  Loader2,
   PanelBottomClose,
   PanelBottomOpen,
+  RotateCcw,
   Scissors,
   Upload,
+  X,
 } from 'lucide-react';
 import {
   ALL_STEM_IDS,
@@ -14,6 +19,7 @@ import {
   SEPARATION_MODE_ORDER,
   createDefaultCompressor,
   createDefaultEq,
+  createDefaultExportOptions,
   createInitialClickSettings,
   createInitialMasterFx,
   createInitialStemControls,
@@ -21,6 +27,7 @@ import {
   type ClickSettings,
   type CompressorSettings,
   type EQBand,
+  type ExportOptions,
   type MasterEffectsState,
   type MixPreset,
   type SeparatedTrack,
@@ -61,7 +68,7 @@ import {
 } from './audio/sourceBackup';
 import {
   encodeAudioBufferToWav,
-  renderAndDownloadWav,
+  renderAndDownloadAudio,
   triggerBlobDownload,
 } from './audio/wavExporter';
 import { decodeWavFast } from './audio/wavDecoder';
@@ -173,7 +180,9 @@ export default function App() {
   separationBusyRef.current = Boolean(separationProgress);
   const [savedSourceInfo, setSavedSourceInfo] = useState<SavedSourceMeta | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [includeFxInExport, setIncludeFxInExport] = useState(true);
+  const [exportOptions, setExportOptions] = useState<ExportOptions>(() =>
+    createDefaultExportOptions()
+  );
   const [exportingTarget, setExportingTarget] = useState<'mix' | 'click' | StemId | null>(null);
 
   // Restore metadata of the last captured/uploaded audio saved in OPFS (survives reloads/timeouts)
@@ -500,6 +509,9 @@ export default function App() {
         }
       }
 
+      // Close the Source dialog immediately so the user sees the full DAW + slim top render bar
+      setShowSourceDrawer(false);
+
       try {
         const ctx = engine.ensureContext();
         const sepOpts = {
@@ -702,6 +714,7 @@ export default function App() {
 
       if (trimBeforeSeparate && decoded.duration > 4) {
         setSeparationProgress(null);
+        setShowSourceDrawer(false);
         setPendingTrimSource({ source: cached });
         return;
       }
@@ -751,6 +764,7 @@ export default function App() {
 
   const handleOpenTrimPanel = useCallback(async () => {
     setErrorMessage(null);
+    setShowSourceDrawer(false);
     engine.pause();
     setIsPlaying(false);
     const source = await ensureFullSourceLoaded();
@@ -934,6 +948,7 @@ export default function App() {
       engine.pause();
       setIsPlaying(false);
       setErrorMessage(null);
+      setShowSourceDrawer(false);
       setSeparationProgress({
         stage: 'decoding',
         label: 'Decodifica flusso audio con Web Audio API...',
@@ -1013,9 +1028,22 @@ export default function App() {
   const activeStems: StemId[] =
     track?.activeStems ?? SEPARATION_MODE_CONFIG[separationMode].stems;
 
-  // Keyboard shortcuts (Space = Play/Pause, 1-8 Mute, Shift+1-8 Solo, Left/Right = Seek)
+  // Keyboard shortcuts (Esc = Close modal, Space = Play/Pause, 1-8 Mute, Shift+1-8 Solo, Left/Right = Seek)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (pendingTrimSource && !separationProgress) {
+          e.preventDefault();
+          setPendingTrimSource(null);
+          return;
+        }
+        if (showSourceDrawer) {
+          e.preventDefault();
+          setShowSourceDrawer(false);
+          return;
+        }
+      }
+
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -1059,7 +1087,16 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleTogglePlay, handleSeek, currentTime, track, activeStems]);
+  }, [
+    handleTogglePlay,
+    handleSeek,
+    currentTime,
+    track,
+    activeStems,
+    showSourceDrawer,
+    pendingTrimSource,
+    separationProgress,
+  ]);
 
   // Stem & FX state handlers
   const handleVolumeChange = (id: StemId, volume: number) => {
@@ -1405,17 +1442,19 @@ export default function App() {
         activeClickSettings = generated.settings;
       }
 
-      await renderAndDownloadWav({
+      await renderAndDownloadAudio({
         track,
         stemControls,
         masterFx,
         clickSettings: activeClickSettings,
         clickBuffer: activeClickBuf,
         mode: target,
-        includeFx: includeFxInExport,
+        exportOptions,
       });
     } catch {
-      setErrorMessage('Errore durante il rendering WAV. Riprova.');
+      setErrorMessage(
+        `Errore durante il rendering ${exportOptions.format.toUpperCase()}. Riprova.`
+      );
     } finally {
       setExportingTarget(null);
     }
@@ -1427,8 +1466,6 @@ export default function App() {
   const activeMode: SeparationMode = track?.mode ?? separationMode;
   const currentDuration = track?.duration ?? 0;
   const gridIntervalSec = track ? pickTimeGridInterval(track.duration) : 0;
-  const sourceDrawerOpen =
-    showSourceDrawer || Boolean(separationProgress) || Boolean(errorMessage);
 
   const dockHeightClass =
     dockTab === 'mixer'
@@ -1469,8 +1506,8 @@ export default function App() {
 
   return (
     <div className="min-h-screen lg:h-screen lg:overflow-hidden w-full bg-[#23272E] text-[#F1F3F5] flex flex-col">
-      {/* Keep hidden file input mounted even when Source Drawer is collapsed */}
-      {!sourceDrawerOpen && (
+      {/* Keep hidden file input mounted whenever Source modal is closed */}
+      {(!showSourceDrawer || Boolean(pendingTrimSource)) && (
         <input
           ref={fileInputRef}
           type="file"
@@ -1852,68 +1889,86 @@ export default function App() {
           />
         </div>
 
-        {/* Collapsible Source Input & Pre-Separation Trim Drawer */}
-        {(sourceDrawerOpen || pendingTrimSource) && (
-          <div className="shrink-0 max-h-[58vh] overflow-y-auto border-b-2 border-[#181B20] bg-[#23272E] p-3.5 lg:px-4">
-            <div className="flex flex-col gap-3">
-              {sourceDrawerOpen && (
-                <SourceInputPanel
-                  separationMode={separationMode}
-                  onChangeSeparationMode={handleChangeSeparationMode}
-                  separationEngine={separationEngine}
-                  onChangeSeparationEngine={handleChangeSeparationEngine}
-                  stage1Profile={stage1Profile}
-                  onChangeStage1Profile={handleChangeStage1Profile}
-                  trimBeforeSeparate={trimBeforeSeparate}
-                  onChangeTrimBeforeSeparate={setTrimBeforeSeparate}
-                  serverPipeline={serverPipeline}
-                  serverHealth={serverHealth}
-                  serverChecking={serverChecking}
-                  localLaunching={localLaunching}
-                  localLaunchHint={localLaunchHint}
-                  onChangeServerPipeline={handleChangeServerPipeline}
-                  onCheckServer={() => void handleCheckServer(false)}
-                  onLaunchLocalServer={handleLaunchLocalServer}
-                  onShutdownLocalServer={() => void handleShutdownLocalServer()}
-                  onClearLocalServerConfig={handleClearLocalServerConfig}
-                  separationProgress={separationProgress}
-                  savedSourceInfo={savedSourceInfo}
-                  hasActiveTrack={hasTrack}
-                  onRetrySeparation={() => void handleRetrySeparation()}
-                  onOpenTrimSavedSource={() => void handleOpenTrimPanel()}
-                  onDownloadSavedSource={() => void handleDownloadSavedSourceWav()}
-                  onDiscardSavedSource={handleDiscardSavedSource}
-                  errorMessage={errorMessage}
-                  onDismissError={() => setErrorMessage(null)}
-                  onCancelSeparation={() => {
+        {/* Slim Live DAW Render Progress Strip (keeps Timeline & Console 100% visible) */}
+        {separationProgress && (
+          <div className="shrink-0 border-b border-[#181B21] bg-[#242830] px-4 py-1.5">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-2 text-xs text-[#E5E9F0]">
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#E85D2A]" />
+                <span className="truncate font-medium">{separationProgress.label}</span>
+              </div>
+              <div className="flex shrink-0 items-center gap-2.5">
+                <span className="font-mono text-xs font-semibold tabular-nums text-[#FDBA74]">
+                  {Math.round(separationProgress.percent)}%
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
                     abortRef.current?.abort();
                     setSeparationProgress(null);
                   }}
-                  ensureAudioContext={() => engine.ensureContext()}
-                  onProcessAudioFile={(file, meta) => void handleProcessAudioFile(file, meta)}
-                  onProcessArrayBuffer={(buf, meta) => void processArrayBuffer(buf, meta)}
-                  onProcessAudioBuffer={(audioBuf, meta) =>
-                    void processAudioBuffer(audioBuf, meta)
-                  }
-                  fileInputRef={fileInputRef}
-                />
-              )}
+                  className="rounded border border-white/[0.12] bg-[#343A46] px-2 py-0.5 text-[11px] font-medium text-[#E2E8F0] transition-colors hover:bg-[#434B59] hover:text-white"
+                >
+                  Annulla
+                </button>
+              </div>
+            </div>
+            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[#171A20]">
+              <div
+                className="h-full bg-[#E85D2A] transition-all duration-300"
+                style={{ width: `${Math.max(3, Math.min(100, separationProgress.percent))}%` }}
+              />
+            </div>
+          </div>
+        )}
 
-              {pendingTrimSource && (
-                <AudioTrimPanel
-                  buffer={pendingTrimSource.source.buffer}
-                  title={pendingTrimSource.source.title}
-                  artist={pendingTrimSource.source.artist}
-                  initialRange={pendingTrimSource.initialRange}
-                  isBusy={Boolean(separationProgress)}
-                  ensureAudioContext={() => engine.ensureContext()}
-                  onSeparateRange={(startSec, endSec) =>
-                    void handleSeparateTrimmedRange(startSec, endSec)
-                  }
-                  onSeparateFull={() => void handleSeparateFullPending()}
-                  onCancel={() => setPendingTrimSource(null)}
-                />
+        {/* Slim Dismissible DAW Error / Recovery Strip */}
+        {errorMessage && !showSourceDrawer && (
+          <div
+            role="alert"
+            className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-[#7F1D1D] bg-[#351F24] px-4 py-1.5 text-xs text-[#FECACA]"
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0 text-[#F87171]" />
+              <span className="leading-snug">{errorMessage}</span>
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              {savedSourceInfo && !separationProgress && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void handleRetrySeparation()}
+                    className="inline-flex h-6 items-center gap-1 rounded bg-[#E85D2A] px-2.5 text-[11px] font-semibold text-white transition-colors hover:bg-[#D45121]"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    Riprova
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenTrimPanel()}
+                    className="inline-flex h-6 items-center gap-1 rounded border border-white/15 bg-[#343A46] px-2 text-[11px] font-medium text-[#E8EDF4] transition-colors hover:bg-[#434B59]"
+                  >
+                    <Scissors className="h-3 w-3" />
+                    Taglia tratto
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadSavedSourceWav()}
+                    className="inline-flex h-6 items-center gap-1 rounded border border-white/15 bg-[#343A46] px-2 text-[11px] font-medium text-[#E8EDF4] transition-colors hover:bg-[#434B59]"
+                  >
+                    <Download className="h-3 w-3" />
+                    WAV
+                  </button>
+                </>
               )}
+              <button
+                type="button"
+                onClick={() => setErrorMessage(null)}
+                aria-label="Chiudi avviso"
+                className="inline-flex h-6 w-6 items-center justify-center rounded text-[#FCA5A5] transition-colors hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
           </div>
         )}
@@ -1999,7 +2054,7 @@ export default function App() {
             />
 
             {/* Compact Floating Quick-Import Action Bar on Empty Timeline Canvas */}
-            {!hasTrack && !sourceDrawerOpen && !pendingTrimSource && (
+            {!hasTrack && !showSourceDrawer && !pendingTrimSource && !separationProgress && (
               <div className="pointer-events-none flex flex-1 items-center justify-center p-4 lg:pl-[280px]">
                 <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-3 rounded-lg border border-[#1E222A]/40 bg-[#282D36]/92 px-4 py-2.5 text-[#F1F5F9] shadow-lg backdrop-blur-sm">
                   <div className="flex items-center gap-2 text-xs text-[#D5DCE6]">
@@ -2064,7 +2119,7 @@ export default function App() {
                       { id: 'eq', label: 'EQ 6 Bande' },
                       { id: 'comp', label: 'Compressore' },
                       { id: 'fx', label: 'FX & Pitch' },
-                      { id: 'export', label: 'Esporta WAV' },
+                      { id: 'export', label: 'Esporta Audio' },
                     ] as const
                   ).map((tab) => {
                     const active = dockTab === tab.id;
@@ -2195,16 +2250,18 @@ export default function App() {
                         activeStems={track.activeStems}
                         clickSettings={clickSettings}
                         clickGenerated={clickGenerated}
-                        includeFx={includeFxInExport}
+                        exportOptions={exportOptions}
                         exportingTarget={exportingTarget}
                         stemControls={stemControls}
-                        onToggleIncludeFx={setIncludeFxInExport}
+                        onUpdateExportOptions={(patch) =>
+                          setExportOptions((prev) => ({ ...prev, ...patch }))
+                        }
                         onExport={(target) => void handleExport(target)}
                       />
                     ) : (
                       <div className="flex h-full min-h-[180px] flex-col items-center justify-center gap-3 text-center">
                         <p className="text-sm font-medium text-[#E2E8F0]">
-                          Carica e separa un brano per esportare gli stem o il mix in WAV.
+                          Carica e separa un brano per esportare gli stem o il mix in MP3 o WAV.
                         </p>
                         <div className="flex items-center gap-2">
                           <button
@@ -2256,6 +2313,90 @@ export default function App() {
           )}
         </div>
       </main>
+
+      {/* Floating DAW Studio Dialog: Source Media & AI Engine */}
+      {showSourceDrawer && !pendingTrimSource && (
+        <div
+          className="fixed inset-0 z-40 flex items-center justify-center bg-black/55 p-3 sm:p-5 backdrop-blur-[1px]"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) {
+              setShowSourceDrawer(false);
+            }
+          }}
+        >
+          <div className="w-full max-w-4xl max-h-[90vh] overflow-y-auto rounded-lg">
+            <SourceInputPanel
+              separationMode={separationMode}
+              onChangeSeparationMode={handleChangeSeparationMode}
+              separationEngine={separationEngine}
+              onChangeSeparationEngine={handleChangeSeparationEngine}
+              stage1Profile={stage1Profile}
+              onChangeStage1Profile={handleChangeStage1Profile}
+              trimBeforeSeparate={trimBeforeSeparate}
+              onChangeTrimBeforeSeparate={setTrimBeforeSeparate}
+              serverPipeline={serverPipeline}
+              serverHealth={serverHealth}
+              serverChecking={serverChecking}
+              localLaunching={localLaunching}
+              localLaunchHint={localLaunchHint}
+              onChangeServerPipeline={handleChangeServerPipeline}
+              onCheckServer={() => void handleCheckServer(false)}
+              onLaunchLocalServer={handleLaunchLocalServer}
+              onShutdownLocalServer={() => void handleShutdownLocalServer()}
+              onClearLocalServerConfig={handleClearLocalServerConfig}
+              separationProgress={separationProgress}
+              savedSourceInfo={savedSourceInfo}
+              hasActiveTrack={hasTrack}
+              onRetrySeparation={() => void handleRetrySeparation()}
+              onOpenTrimSavedSource={() => void handleOpenTrimPanel()}
+              onDownloadSavedSource={() => void handleDownloadSavedSourceWav()}
+              onDiscardSavedSource={handleDiscardSavedSource}
+              errorMessage={errorMessage}
+              onDismissError={() => setErrorMessage(null)}
+              onCancelSeparation={() => {
+                abortRef.current?.abort();
+                setSeparationProgress(null);
+              }}
+              onClose={() => setShowSourceDrawer(false)}
+              ensureAudioContext={() => engine.ensureContext()}
+              onProcessAudioFile={(file, meta) => void handleProcessAudioFile(file, meta)}
+              onProcessArrayBuffer={(buf, meta) => void processArrayBuffer(buf, meta)}
+              onProcessAudioBuffer={(audioBuf, meta) =>
+                void processAudioBuffer(audioBuf, meta)
+              }
+              fileInputRef={fileInputRef}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Floating DAW Studio Dialog: Region Trim (Start - End) */}
+      {pendingTrimSource && (
+        <div
+          className="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-3 sm:p-5 backdrop-blur-[1px]"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !separationProgress) {
+              setPendingTrimSource(null);
+            }
+          }}
+        >
+          <div className="w-full max-w-4xl max-h-[92vh] overflow-y-auto rounded-lg">
+            <AudioTrimPanel
+              buffer={pendingTrimSource.source.buffer}
+              title={pendingTrimSource.source.title}
+              artist={pendingTrimSource.source.artist}
+              initialRange={pendingTrimSource.initialRange}
+              isBusy={Boolean(separationProgress)}
+              ensureAudioContext={() => engine.ensureContext()}
+              onSeparateRange={(startSec, endSec) =>
+                void handleSeparateTrimmedRange(startSec, endSec)
+              }
+              onSeparateFull={() => void handleSeparateFullPending()}
+              onCancel={() => setPendingTrimSource(null)}
+            />
+          </div>
+        </div>
+      )}
 
       <LocalAccessGuideModal
         isOpen={showLocalAccessGuide}

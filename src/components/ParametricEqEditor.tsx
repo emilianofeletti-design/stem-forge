@@ -338,17 +338,17 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
     <div className="flex flex-col gap-4">
       {/* Top Controls Row: Title + Presets + Global Bypass + Reset */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             role="switch"
             aria-checked={eq.enabled}
             onClick={() => onToggleGlobalEq(!eq.enabled)}
             title={eq.enabled ? 'Disattiva EQ' : 'Attiva EQ'}
-            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
               eq.enabled
-                ? 'border-[#E85D2A]/70 bg-[#E85D2A]/15 text-[#F6A586]'
-                : 'border-white/[0.1] bg-[#181C22] text-[#8A94A3] hover:text-white'
+                ? 'border-[#16A34A] bg-[#16A34A]/25 text-[#86EFAC]'
+                : 'border-white/[0.12] bg-[#343A46] text-[#AEB6C2] hover:text-white'
             }`}
           >
             <Power className="h-3.5 w-3.5" />
@@ -364,17 +364,17 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
             }
             aria-pressed={soloBandId !== null}
             title={`Ascolta solo le frequenze della Banda ${selectedBand.id} (24 dB/ottava)`}
-            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
               soloBandId !== null
                 ? 'border-[#FBBF24] bg-[#FBBF24]/25 text-[#FEF08A]'
-                : 'border-[#FBBF24]/35 bg-[#1B1914] text-[#FDE68A] hover:border-[#FBBF24]/70 hover:bg-[#FBBF24]/15'
+                : 'border-[#FBBF24]/45 bg-[#363329] text-[#FDE68A] hover:border-[#FBBF24]/80 hover:bg-[#FBBF24]/20'
             }`}
           >
             <Headphones className="h-3.5 w-3.5 text-[#FBBF24]" />
             {soloBandId !== null ? `Solo B${soloBandId} Attivo` : `Solo Freq B${selectedBand.id}`}
           </button>
 
-          <span className="text-sm font-medium text-[#E2E8F0]">
+          <span className="text-xs font-semibold text-[#EEF2F7]">
             Parametrico 6 bande · {targetLabel}
           </span>
         </div>
@@ -390,7 +390,7 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
               }
               e.target.value = '';
             }}
-            className="h-8 rounded-md border border-white/[0.1] bg-[#0D0F12] px-2.5 text-xs text-[#E2E8F0] focus:border-[#E85D2A] focus:outline-none"
+            className="h-7 rounded border border-[#14171D] bg-[#1B1F26] px-2.5 text-xs text-[#E2E8F0] focus:border-[#E85D2A] focus:outline-none"
           >
             <option value="" disabled>
               Preset curva EQ...
@@ -405,7 +405,7 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
           <button
             type="button"
             onClick={onResetEq}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-white/[0.09] bg-[#181C22] px-2.5 text-xs text-[#94A3B8] transition-colors hover:border-white/20 hover:text-white whitespace-nowrap shrink-0"
+            className="inline-flex h-7 items-center gap-1.5 rounded border border-white/[0.12] bg-[#343A46] px-2.5 text-xs text-[#D8DFE9] transition-colors hover:bg-[#464E5C] hover:text-white whitespace-nowrap shrink-0"
           >
             <RotateCcw className="h-3.5 w-3.5" />
             Azzera
@@ -417,7 +417,7 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
       <div
         ref={graphWrapRef}
         onWheel={handleWheelOnGraph}
-        className={`relative overflow-hidden rounded-lg border border-white/[0.09] bg-[#0B0D10] select-none transition-opacity ${
+        className={`relative overflow-hidden rounded border border-[#14171D] bg-[#181C23] select-none transition-opacity ${
           eq.enabled ? 'opacity-100' : 'opacity-50'
         }`}
         style={{ height: graphSize.height }}
@@ -664,25 +664,25 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
                   setSelectedBandId(band.id);
                 }
               }}
-              className={`flex cursor-pointer flex-col gap-1 rounded-lg border px-2.5 py-2 transition-colors focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
+              className={`flex cursor-pointer flex-col gap-1 rounded border px-2.5 py-2 transition-colors focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
                 isSoloed
-                  ? 'border-[#FBBF24]/70 bg-[#1F1C14]'
+                  ? 'border-[#FBBF24]/80 bg-[#3B3626]'
                   : isSelected
-                    ? 'border-white/30 bg-[#1B2028]'
-                    : 'border-white/[0.07] bg-[#101318] hover:border-white/[0.16]'
+                    ? 'border-white/35 bg-[#3A414F]'
+                    : 'border-[#181B21] bg-[#2D323B] hover:bg-[#353B46]'
               } ${!band.enabled && !isSoloed ? 'opacity-55' : ''}`}
             >
               <div className="flex items-center justify-between gap-1">
                 <div className="flex items-center gap-1.5 min-w-0">
                   <span
                     className="h-2.5 w-2.5 rounded-full shrink-0"
-                    style={{ backgroundColor: band.enabled ? color : '#475569' }}
+                    style={{ backgroundColor: band.enabled ? color : '#64748B' }}
                     aria-hidden="true"
                   />
                   <span className="font-mono text-[11px] font-semibold text-[#F1F5F9]">
                     B{band.id}
                   </span>
-                  <span className="truncate text-[10px] text-[#8A94A3]">
+                  <span className="truncate text-[10px] text-[#AEB6C2]">
                     {filterMeta?.shortLabel}
                   </span>
                 </div>
@@ -698,7 +698,7 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
                   className={`rounded p-0.5 transition-colors shrink-0 ${
                     band.enabled
                       ? 'text-[#E2E8F0] hover:text-white'
-                      : 'text-[#64748B] hover:text-[#CBD5E1]'
+                      : 'text-[#8F98A8] hover:text-[#CBD5E1]'
                   }`}
                 >
                   <Power className="h-3 w-3" />
@@ -706,8 +706,8 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
               </div>
 
               <div className="flex items-baseline justify-between font-mono text-[11px] tabular-nums">
-                <span className="text-[#CBD5E1]">{formatFreq(band.frequency)}</span>
-                <span className="text-[#8A94A3]">
+                <span className="text-[#E5EBF3]">{formatFreq(band.frequency)}</span>
+                <span className="text-[#AEB6C2]">
                   {bandUsesGain(band.type)
                     ? `${band.gain >= 0 ? '+' : ''}${band.gain.toFixed(1)} dB`
                     : `Q ${band.q.toFixed(1)}`}
@@ -727,7 +727,7 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
                 className={`mt-0.5 inline-flex w-full items-center justify-center gap-1 rounded border py-1 text-[10px] font-medium transition-colors ${
                   isSoloed
                     ? 'border-[#FBBF24] bg-[#FBBF24]/25 text-[#FEF08A]'
-                    : 'border-white/[0.1] bg-[#171B22] text-[#CBD5E1] hover:border-[#FBBF24]/50 hover:text-[#FDE68A]'
+                    : 'border-white/[0.12] bg-[#242830] text-[#D8DFE9] hover:border-[#FBBF24]/60 hover:text-[#FDE68A]'
                 }`}
               >
                 <Headphones className="h-3 w-3 text-[#FBBF24]" />
@@ -739,11 +739,11 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
       </div>
 
       {/* Selected Band Precision Controls */}
-      <div className="rounded-lg border border-white/[0.07] bg-[#101318] p-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-white/[0.06]">
+      <div className="rounded border border-[#181B21] bg-[#2B3039] p-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-white/[0.08]">
           <div className="flex items-center gap-2">
             <span
-              className="h-3 w-1.5 rounded-full"
+              className="h-3 w-1.5 rounded-xs"
               style={{ backgroundColor: selectedColor }}
               aria-hidden="true"
             />
@@ -757,8 +757,8 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
               }
               className={`rounded border px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
                 selectedBand.enabled
-                  ? 'border-white/20 bg-white/[0.06] text-white'
-                  : 'border-white/[0.08] text-[#8A94A3] hover:text-white'
+                  ? 'border-white/25 bg-[#464E5C] text-white'
+                  : 'border-white/[0.1] bg-[#23272F] text-[#9CA5B4] hover:text-white'
               }`}
             >
               {selectedBand.enabled ? 'Attiva' : 'Spenta'}
@@ -775,7 +775,7 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
               className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
                 soloBandId === selectedBand.id
                   ? 'border-[#FBBF24] bg-[#FBBF24]/25 text-[#FEF08A]'
-                  : 'border-[#FBBF24]/35 bg-[#1B1914] text-[#FDE68A] hover:border-[#FBBF24]/70 hover:bg-[#FBBF24]/15'
+                  : 'border-[#FBBF24]/45 bg-[#363329] text-[#FDE68A] hover:border-[#FBBF24]/80'
               }`}
             >
               <Headphones className="h-3.5 w-3.5 text-[#FBBF24]" />
@@ -798,7 +798,7 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
                   className={`rounded px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
                     active
                       ? 'bg-[#E85D2A] text-white'
-                      : 'bg-[#171B22] text-[#94A3B8] hover:text-white'
+                      : 'bg-[#343A46] text-[#D8DFE9] hover:bg-[#464E5C] hover:text-white'
                   }`}
                 >
                   {ft.shortLabel}

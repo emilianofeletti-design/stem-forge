@@ -191,7 +191,7 @@ export const ClickTrackRow: React.FC<ClickTrackRowProps> = ({
               type="button"
               onClick={onDownloadClick}
               disabled={isExporting}
-              title="Scarica Traccia Click in WAV"
+              title="Esporta Traccia Click"
               className="flex h-8 w-8 items-center justify-center rounded-md border border-white/[0.09] bg-[#181C22] text-[#B4BCC8] transition-colors hover:border-white/20 hover:text-white disabled:opacity-50 shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A]"
             >
               {isExporting ? (

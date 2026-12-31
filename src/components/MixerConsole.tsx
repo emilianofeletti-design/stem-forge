@@ -546,7 +546,7 @@ export const MixerConsole: React.FC<MixerConsoleProps> = ({
                     type="button"
                     disabled={isExporting || !hasTrack}
                     onClick={() => onDownloadStem(id)}
-                    title={`Scarica ${stem.label} WAV`}
+                    title={`Esporta ${stem.label}`}
                     className="inline-flex h-6 w-6 items-center justify-center rounded-[3px] border border-white/[0.15] bg-[#363C46] text-[#E2E8F0] transition-colors hover:bg-[#49515F] disabled:opacity-35"
                   >
                     {isExporting ? (
@@ -625,7 +625,7 @@ export const MixerConsole: React.FC<MixerConsoleProps> = ({
                 type="button"
                 disabled={exportingTarget === 'click' || !hasTrack}
                 onClick={onDownloadClick}
-                title="Scarica traccia Click WAV"
+                title="Esporta traccia Click"
                 className="inline-flex h-6 w-6 items-center justify-center rounded-[3px] border border-[#F59E0B]/50 bg-[#363C46] text-[#FDE68A] transition-colors hover:bg-[#49515F] disabled:opacity-35"
               >
                 {exportingTarget === 'click' ? (

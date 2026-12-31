@@ -280,15 +280,19 @@ export const AudioTrimPanel: React.FC<AudioTrimPanelProps> = ({
     const playX = (playheadSec / duration) * canvasWidth;
     const midY = WAVE_HEIGHT / 2;
 
-    // Subtle highlighted backdrop for the kept region
-    ctx.fillStyle = 'rgba(232, 93, 42, 0.13)';
+    // Light-slate REAPER timeline canvas backdrop
+    ctx.fillStyle = '#C4CAD3';
+    ctx.fillRect(0, 0, canvasWidth, WAVE_HEIGHT);
+
+    // Subtle highlighted warm clip fill for kept selection
+    ctx.fillStyle = '#DCE2EB';
     ctx.fillRect(startX, 0, Math.max(2, endX - startX), WAVE_HEIGHT);
 
     // Center hairline
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
+    ctx.fillStyle = 'rgba(20, 24, 31, 0.14)';
     ctx.fillRect(0, midY - 0.5, canvasWidth, 1);
 
-    // Waveform bars: bright inside [Inizio, Fine], dimmed outside
+    // Waveform bars: crisp dark charcoal inside [Inizio, Fine], muted outside
     const barWidth = 2;
     const barGap = 1.5;
     const stepPx = barWidth + barGap;
@@ -304,33 +308,33 @@ export const AudioTrimPanel: React.FC<AudioTrimPanelProps> = ({
       const isPlayed = x <= playX;
 
       if (inSelection) {
-        ctx.fillStyle = isPlayed ? '#F97316' : '#E2E8F0';
+        ctx.fillStyle = isPlayed ? '#C2410C' : '#151922';
       } else {
-        ctx.fillStyle = 'rgba(148, 163, 184, 0.22)';
+        ctx.fillStyle = 'rgba(30, 35, 45, 0.32)';
       }
 
       ctx.fillRect(x, midY - amp, barWidth, amp * 2);
     }
 
-    // Dark translucent cut-out veil on excluded left & right zones
-    ctx.fillStyle = 'rgba(7, 9, 12, 0.56)';
+    // Translucent charcoal veil on excluded left & right zones
+    ctx.fillStyle = 'rgba(24, 28, 36, 0.48)';
     if (startX > 0) ctx.fillRect(0, 0, startX, WAVE_HEIGHT);
     if (endX < canvasWidth) ctx.fillRect(endX, 0, canvasWidth - endX, WAVE_HEIGHT);
 
     // Top & bottom selection border lines
-    ctx.fillStyle = 'rgba(232, 93, 42, 0.85)';
-    ctx.fillRect(startX, 0, Math.max(2, endX - startX), 2);
-    ctx.fillRect(startX, WAVE_HEIGHT - 2, Math.max(2, endX - startX), 2);
+    ctx.fillStyle = '#E85D2A';
+    ctx.fillRect(startX, 0, Math.max(2, endX - startX), 2.5);
+    ctx.fillRect(startX, WAVE_HEIGHT - 2.5, Math.max(2, endX - startX), 2.5);
 
     // Hover hairline
     if (hoverSec !== null && !activeDrag) {
       const hx = (hoverSec / duration) * canvasWidth;
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.28)';
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.45)';
       ctx.fillRect(hx, 0, 1, WAVE_HEIGHT);
     }
 
-    // Playhead cursor line
-    ctx.fillStyle = '#FFFFFF';
+    // Playhead cursor line (classic DAW crimson)
+    ctx.fillStyle = '#B91C1C';
     ctx.fillRect(Math.max(0, Math.min(canvasWidth - 2, playX - 1)), 0, 2, WAVE_HEIGHT);
   }, [peaks, duration, startSec, endSec, playheadSec, canvasWidth, hoverSec, activeDrag]);
 
@@ -462,29 +466,27 @@ export const AudioTrimPanel: React.FC<AudioTrimPanelProps> = ({
   return (
     <section
       aria-label="Seleziona punto di inizio e fine prima della separazione"
-      className="rounded-xl border border-[#E85D2A]/40 bg-[#14171C] p-4 sm:p-5"
+      className="flex flex-col overflow-hidden rounded-lg border border-[#14171D] bg-[#2D323B] text-[#EEF2F7] shadow-2xl"
     >
-      {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="flex items-start gap-2.5 min-w-0">
-          <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#E85D2A]/15 text-[#E85D2A]">
-            <Scissors className="h-4 w-4" />
-          </div>
-          <div className="min-w-0">
-            <h2 className="truncate text-sm font-semibold text-[#F8FAFC]">
-              Taglia tratto da separare · {title}
+      {/* DAW Window Titlebar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#181B21] bg-[#242830] px-4 py-2.5">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <Scissors className="h-4 w-4 text-[#E85D2A] shrink-0" />
+          <div className="flex flex-wrap items-baseline gap-x-2 min-w-0">
+            <h2 className="truncate text-xs font-semibold text-[#F8FAFC]">
+              Taglia Regione · {title}
             </h2>
-            <p className="mt-0.5 text-xs text-[#94A3B8]">
-              {artist} · Brano intero{' '}
+            <span className="text-[11px] text-[#9CA5B4]">
+              {artist} · Intero{' '}
               <span className="font-mono tabular-nums text-[#E2E8F0]">
                 {formatShortDuration(duration)}
               </span>
               {!fullSelected && speedup >= 1.2 && (
-                <span className="ml-2 font-medium text-[#34D399]">
+                <span className="ml-2 font-medium text-[#6EE7B7]">
                   Selezione {formatShortDuration(selectedDuration)} (~{speedup.toFixed(1)}× più veloce)
                 </span>
               )}
-            </p>
+            </span>
           </div>
         </div>
 
@@ -495,425 +497,387 @@ export const AudioTrimPanel: React.FC<AudioTrimPanelProps> = ({
             onCancel();
           }}
           aria-label="Chiudi ritaglio audio"
-          className="rounded-md p-1 text-[#94A3B8] transition-colors hover:bg-white/[0.06] hover:text-white"
+          className="inline-flex h-7 w-7 items-center justify-center rounded border border-white/[0.1] bg-[#323844] text-[#CBD5E1] transition-colors hover:bg-[#434B59] hover:text-white"
         >
           <X className="h-4 w-4" />
         </button>
       </div>
 
-      {/* Pro Interactive Waveform Trimmer */}
-      <div className="mt-4 rounded-lg border border-white/[0.08] bg-[#0B0D10] p-3">
-        {/* Top Timecode Summary + Live Playhead Readout */}
-        <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-          <span className="text-[#8A94A3]">
-            Trascina le maniglie <strong className="text-[#34D399]">Inizio</strong> e{' '}
-            <strong className="text-[#FB923C]">Fine</strong> sulla forma d’onda, oppure ascolta e fissa i punti dal cursore.
-          </span>
-          <div className="flex items-center gap-2 font-mono tabular-nums">
-            <span className="text-[#94A3B8]">
-              Cursore:{' '}
-              <strong className="text-white">{formatPreciseDuration(playheadSec)}</strong>
+      {/* Main Trimmer Body */}
+      <div className="flex flex-col gap-3.5 p-4">
+        <div className="rounded border border-[#181B21] bg-[#252A32] p-3">
+          {/* Top Timecode Summary + Live Playhead Readout */}
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <span className="text-[#AEB6C2]">
+              Trascina le maniglie <strong className="text-[#6EE7B7]">Inizio</strong> e{' '}
+              <strong className="text-[#FDBA74]">Fine</strong> sulla forma d’onda, oppure ascolta e fissa i punti dal cursore.
             </span>
-            <span className="text-white/20">|</span>
-            <span className="text-[#34D399]">{formatShortDuration(startSec)}</span>
-            <span className="text-[#64748B]">→</span>
-            <span className="text-[#FB923C]">{formatShortDuration(endSec)}</span>
-            <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[#F8FAFC]">
-              {formatShortDuration(selectedDuration)}
-            </span>
+            <div className="flex items-center gap-2 font-mono tabular-nums">
+              <span className="text-[#9CA5B4]">
+                Cursore:{' '}
+                <strong className="text-[#86EFAC]">{formatPreciseDuration(playheadSec)}</strong>
+              </span>
+              <span className="text-white/20">|</span>
+              <span className="text-[#6EE7B7]">{formatShortDuration(startSec)}</span>
+              <span className="text-[#8F98A8]">→</span>
+              <span className="text-[#FDBA74]">{formatShortDuration(endSec)}</span>
+              <span className="rounded bg-[#1B1F26] px-1.5 py-0.5 text-[#F8FAFC] border border-black/30">
+                {formatShortDuration(selectedDuration)}
+              </span>
+            </div>
           </div>
-        </div>
 
-        {/* Time Ruler */}
-        <div className="relative mb-1 h-4 select-none text-[10px] font-mono tabular-nums text-[#64748B]">
-          {rulerTicks.map((t, idx) => {
-            const pct = (t / duration) * 100;
-            const isFirst = idx === 0;
-            const isLast = idx === rulerTicks.length - 1;
-            return (
-              <span
-                key={`${t}-${idx}`}
-                className="absolute top-0"
+          {/* Time Ruler */}
+          <div className="relative mb-1 h-4 select-none text-[10px] font-mono tabular-nums text-[#AEB6C2]">
+            {rulerTicks.map((t, idx) => {
+              const pct = (t / duration) * 100;
+              const isFirst = idx === 0;
+              const isLast = idx === rulerTicks.length - 1;
+              return (
+                <span
+                  key={`${t}-${idx}`}
+                  className="absolute top-0"
+                  style={{
+                    left: `${pct}%`,
+                    transform: isFirst
+                      ? 'translateX(0)'
+                      : isLast
+                        ? 'translateX(-100%)'
+                        : 'translateX(-50%)',
+                  }}
+                >
+                  {formatShortDuration(t)}
+                </span>
+              );
+            })}
+          </div>
+
+          {/* Interactive Waveform Surface (Light-Slate REAPER Clip Canvas) */}
+          <div
+            ref={trackRef}
+            onPointerDown={(e) => beginDrag('playhead', e)}
+            onPointerMove={handleTrackPointerMove}
+            onPointerUp={handleTrackPointerUp}
+            onPointerCancel={handleTrackPointerUp}
+            onPointerLeave={() => {
+              if (!dragTargetRef.current) setHoverSec(null);
+            }}
+            className="relative w-full cursor-pointer select-none rounded border border-[#181B21] bg-[#C4CAD3] touch-none"
+            style={{ height: WAVE_HEIGHT }}
+          >
+            <canvas
+              ref={canvasRef}
+              className="block h-full w-full overflow-hidden rounded"
+            />
+
+            {!fullSelected && endPct - startPct >= 4 && (
+              <div
+                role="presentation"
+                title="Trascina per spostare l'intero tratto mantenendo la stessa durata"
+                onPointerDown={(e) => beginDrag('window', e)}
+                className="absolute top-0 z-10 h-3.5 cursor-grab active:cursor-grabbing"
                 style={{
-                  left: `${pct}%`,
-                  transform: isFirst
-                    ? 'translateX(0)'
-                    : isLast
-                      ? 'translateX(-100%)'
-                      : 'translateX(-50%)',
+                  left: `${startPct}%`,
+                  width: `${Math.max(2, endPct - startPct)}%`,
                 }}
               >
-                {formatShortDuration(t)}
+                <div className="mx-auto mt-0.5 h-1 w-10 max-w-[60%] rounded-full bg-[#E85D2A]" />
+              </div>
+            )}
+
+            {hoverSec !== null && hoverPct !== null && !activeDrag && (
+              <div
+                className="pointer-events-none absolute -top-6 z-20 -translate-x-1/2 rounded bg-[#1B1F26] px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[#F1F5F9] shadow"
+                style={{ left: `${Math.max(4, Math.min(96, hoverPct))}%` }}
+              >
+                {formatShortDuration(hoverSec)}
+              </div>
+            )}
+
+            {/* START (Inizio) Draggable Handle */}
+            <div
+              role="slider"
+              tabIndex={0}
+              aria-label="Punto di inizio del taglio"
+              aria-valuemin={0}
+              aria-valuemax={Math.round(endSec - minGap)}
+              aria-valuenow={Math.round(startSec)}
+              onPointerDown={(e) => beginDrag('start', e)}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowRight') {
+                  e.preventDefault();
+                  updateStart(startSec + (e.shiftKey ? 5 : 1));
+                } else if (e.key === 'ArrowLeft') {
+                  e.preventDefault();
+                  updateStart(startSec - (e.shiftKey ? 5 : 1));
+                }
+              }}
+              title={`Inizio: ${formatShortDuration(startSec)} — trascina per spostare`}
+              className="group absolute top-0 bottom-0 z-20 -ml-2.5 flex w-5 cursor-ew-resize items-center justify-center focus:outline-none"
+              style={{ left: `${startPct}%` }}
+            >
+              <div className="h-full w-0.5 bg-[#059669]" />
+              <div
+                className={`absolute top-1/2 flex h-9 w-4 -translate-y-1/2 flex-col items-center justify-center gap-0.5 rounded-sm border transition-transform shadow ${
+                  activeDrag === 'start'
+                    ? 'scale-110 border-white bg-[#10B981] text-[#052E16]'
+                    : 'border-[#064E3B] bg-[#10B981] text-[#052E16] group-hover:scale-105'
+                }`}
+              >
+                <span className="h-3 w-0.5 rounded-full bg-[#052E16]/80" />
+              </div>
+              <span className="pointer-events-none absolute -bottom-5 left-1/2 -translate-x-1/2 rounded bg-[#064E3B] px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-[#A7F3D0] whitespace-nowrap">
+                {formatShortDuration(startSec)}
               </span>
-            );
-          })}
-        </div>
+            </div>
 
-        {/* Interactive Waveform Surface with Draggable Start / End Handles & Window Mover */}
-        <div
-          ref={trackRef}
-          onPointerDown={(e) => beginDrag('playhead', e)}
-          onPointerMove={handleTrackPointerMove}
-          onPointerUp={handleTrackPointerUp}
-          onPointerCancel={handleTrackPointerUp}
-          onPointerLeave={() => {
-            if (!dragTargetRef.current) setHoverSec(null);
-          }}
-          className="relative w-full cursor-pointer select-none rounded-md bg-[#0E1115] touch-none"
-          style={{ height: WAVE_HEIGHT }}
-        >
-          <canvas
-            ref={canvasRef}
-            className="block h-full w-full overflow-hidden rounded-md"
-          />
-
-          {/* Top Draggable Window Bar (slide entire kept slice keeping exact duration) */}
-          {!fullSelected && endPct - startPct >= 4 && (
+            {/* END (Fine) Draggable Handle */}
             <div
-              role="presentation"
-              title="Trascina per spostare l'intero tratto mantenendo la stessa durata"
-              onPointerDown={(e) => beginDrag('window', e)}
-              className="absolute top-0 z-10 h-3.5 cursor-grab active:cursor-grabbing"
-              style={{
-                left: `${startPct}%`,
-                width: `${Math.max(2, endPct - startPct)}%`,
+              role="slider"
+              tabIndex={0}
+              aria-label="Punto di fine del taglio"
+              aria-valuemin={Math.round(startSec + minGap)}
+              aria-valuemax={Math.round(duration)}
+              aria-valuenow={Math.round(endSec)}
+              onPointerDown={(e) => beginDrag('end', e)}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowRight') {
+                  e.preventDefault();
+                  updateEnd(endSec + (e.shiftKey ? 5 : 1));
+                } else if (e.key === 'ArrowLeft') {
+                  e.preventDefault();
+                  updateEnd(endSec - (e.shiftKey ? 5 : 1));
+                }
               }}
+              title={`Fine: ${formatShortDuration(endSec)} — trascina per spostare`}
+              className="group absolute top-0 bottom-0 z-20 -ml-2.5 flex w-5 cursor-ew-resize items-center justify-center focus:outline-none"
+              style={{ left: `${endPct}%` }}
             >
-              <div className="mx-auto mt-0.5 h-1 w-10 max-w-[60%] rounded-full bg-[#FB923C]/80" />
+              <div className="h-full w-0.5 bg-[#E85D2A]" />
+              <div
+                className={`absolute top-1/2 flex h-9 w-4 -translate-y-1/2 flex-col items-center justify-center gap-0.5 rounded-sm border transition-transform shadow ${
+                  activeDrag === 'end'
+                    ? 'scale-110 border-white bg-[#E85D2A] text-white'
+                    : 'border-[#7C2D12] bg-[#E85D2A] text-white group-hover:scale-105'
+                }`}
+              >
+                <span className="h-3 w-0.5 rounded-full bg-white/85" />
+              </div>
+              <span className="pointer-events-none absolute -bottom-5 left-1/2 -translate-x-1/2 rounded bg-[#7C2D12] px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-[#FDBA74] whitespace-nowrap">
+                {formatShortDuration(endSec)}
+              </span>
             </div>
-          )}
-
-          {/* Hover Timecode Pill */}
-          {hoverSec !== null && hoverPct !== null && !activeDrag && (
-            <div
-              className="pointer-events-none absolute -top-6 z-20 -translate-x-1/2 rounded bg-[#1E242D] px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[#E2E8F0] shadow"
-              style={{ left: `${Math.max(4, Math.min(96, hoverPct))}%` }}
-            >
-              {formatShortDuration(hoverSec)}
-            </div>
-          )}
-
-          {/* START (Inizio) Draggable Handle */}
-          <div
-            role="slider"
-            tabIndex={0}
-            aria-label="Punto di inizio del taglio"
-            aria-valuemin={0}
-            aria-valuemax={Math.round(endSec - minGap)}
-            aria-valuenow={Math.round(startSec)}
-            onPointerDown={(e) => beginDrag('start', e)}
-            onKeyDown={(e) => {
-              if (e.key === 'ArrowRight') {
-                e.preventDefault();
-                updateStart(startSec + (e.shiftKey ? 5 : 1));
-              } else if (e.key === 'ArrowLeft') {
-                e.preventDefault();
-                updateStart(startSec - (e.shiftKey ? 5 : 1));
-              }
-            }}
-            title={`Inizio: ${formatShortDuration(startSec)} — trascina per spostare`}
-            className="group absolute top-0 bottom-0 z-20 -ml-2.5 flex w-5 cursor-ew-resize items-center justify-center focus:outline-none"
-            style={{ left: `${startPct}%` }}
-          >
-            <div className="h-full w-0.5 bg-[#10B981] shadow-[0_0_8px_rgba(16,185,129,0.7)]" />
-            <div
-              className={`absolute top-1/2 flex h-9 w-4 -translate-y-1/2 flex-col items-center justify-center gap-0.5 rounded-sm border transition-transform ${
-                activeDrag === 'start'
-                  ? 'scale-110 border-white bg-[#10B981] text-[#052E16]'
-                  : 'border-[#34D399] bg-[#10B981] text-[#052E16] group-hover:scale-105'
-              }`}
-            >
-              <span className="h-3 w-0.5 rounded-full bg-[#052E16]/70" />
-            </div>
-            <span className="pointer-events-none absolute -bottom-5 left-1/2 -translate-x-1/2 rounded bg-[#064E3B] px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-[#A7F3D0] whitespace-nowrap">
-              {formatShortDuration(startSec)}
-            </span>
           </div>
 
-          {/* END (Fine) Draggable Handle */}
-          <div
-            role="slider"
-            tabIndex={0}
-            aria-label="Punto di fine del taglio"
-            aria-valuemin={Math.round(startSec + minGap)}
-            aria-valuemax={Math.round(duration)}
-            aria-valuenow={Math.round(endSec)}
-            onPointerDown={(e) => beginDrag('end', e)}
-            onKeyDown={(e) => {
-              if (e.key === 'ArrowRight') {
-                e.preventDefault();
-                updateEnd(endSec + (e.shiftKey ? 5 : 1));
-              } else if (e.key === 'ArrowLeft') {
-                e.preventDefault();
-                updateEnd(endSec - (e.shiftKey ? 5 : 1));
-              }
-            }}
-            title={`Fine: ${formatShortDuration(endSec)} — trascina per spostare`}
-            className="group absolute top-0 bottom-0 z-20 -ml-2.5 flex w-5 cursor-ew-resize items-center justify-center focus:outline-none"
-            style={{ left: `${endPct}%` }}
-          >
-            <div className="h-full w-0.5 bg-[#E85D2A] shadow-[0_0_8px_rgba(232,93,42,0.7)]" />
-            <div
-              className={`absolute top-1/2 flex h-9 w-4 -translate-y-1/2 flex-col items-center justify-center gap-0.5 rounded-sm border transition-transform ${
-                activeDrag === 'end'
-                  ? 'scale-110 border-white bg-[#E85D2A] text-white'
-                  : 'border-[#FB923C] bg-[#E85D2A] text-white group-hover:scale-105'
-              }`}
-            >
-              <span className="h-3 w-0.5 rounded-full bg-white/80" />
+          {/* Dedicated Start & End Marker Strips */}
+          <div className="mt-7 grid grid-cols-1 gap-2.5 md:grid-cols-2">
+            {/* START (Inizio) Precision Controls */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#181B21] bg-[#1F232B] px-3 py-2">
+              <div className="flex items-center gap-2">
+                <span className="h-2.5 w-2.5 rounded-sm bg-[#10B981]" />
+                <span className="text-xs font-semibold text-[#A7F3D0]">Inizio</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={startInput}
+                  aria-label="Tempo di inizio (mm:ss)"
+                  onFocus={() => setEditingField('start')}
+                  onChange={(e) => setStartInput(e.target.value)}
+                  onBlur={commitStartInput}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.currentTarget.blur();
+                    }
+                  }}
+                  className="h-7 w-16 rounded border border-[#14171D] bg-[#16191F] px-2 text-center font-mono text-xs tabular-nums text-[#86EFAC] focus:border-[#10B981] focus:outline-none"
+                />
+                <div className="flex items-center gap-1">
+                  {[-5, -1, 1, 5].map((delta) => (
+                    <button
+                      key={delta}
+                      type="button"
+                      onClick={() => updateStart(startSec + delta)}
+                      className="rounded border border-white/[0.1] bg-[#343A46] px-1.5 py-1 font-mono text-[10px] text-[#E2E8F0] hover:bg-[#464E5C] hover:text-white"
+                    >
+                      {delta > 0 ? `+${delta}s` : `${delta}s`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleSetStartAtPlayhead}
+                title="Imposta il punto di Inizio nella posizione attuale del cursore"
+                className="inline-flex h-7 items-center gap-1 rounded border border-[#10B981]/50 bg-[#10B981]/20 px-2.5 text-[11px] font-medium text-[#A7F3D0] transition-colors hover:bg-[#10B981]/30 whitespace-nowrap shrink-0"
+              >
+                <ArrowLeftToLine className="h-3 w-3" />
+                Imposta qui
+              </button>
             </div>
-            <span className="pointer-events-none absolute -bottom-5 left-1/2 -translate-x-1/2 rounded bg-[#7C2D12] px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-[#FDBA74] whitespace-nowrap">
-              {formatShortDuration(endSec)}
-            </span>
+
+            {/* END (Fine) Precision Controls */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#181B21] bg-[#1F232B] px-3 py-2">
+              <div className="flex items-center gap-2">
+                <span className="h-2.5 w-2.5 rounded-sm bg-[#E85D2A]" />
+                <span className="text-xs font-semibold text-[#FDBA74]">Fine</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={endInput}
+                  aria-label="Tempo di fine (mm:ss)"
+                  onFocus={() => setEditingField('end')}
+                  onChange={(e) => setEndInput(e.target.value)}
+                  onBlur={commitEndInput}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.currentTarget.blur();
+                    }
+                  }}
+                  className="h-7 w-16 rounded border border-[#14171D] bg-[#16191F] px-2 text-center font-mono text-xs tabular-nums text-[#FDBA74] focus:border-[#E85D2A] focus:outline-none"
+                />
+                <div className="flex items-center gap-1">
+                  {[-5, -1, 1, 5].map((delta) => (
+                    <button
+                      key={delta}
+                      type="button"
+                      onClick={() => updateEnd(endSec + delta)}
+                      className="rounded border border-white/[0.1] bg-[#343A46] px-1.5 py-1 font-mono text-[10px] text-[#E2E8F0] hover:bg-[#464E5C] hover:text-white"
+                    >
+                      {delta > 0 ? `+${delta}s` : `${delta}s`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleSetEndAtPlayhead}
+                title="Imposta il punto di Fine nella posizione attuale del cursore"
+                className="inline-flex h-7 items-center gap-1 rounded border border-[#E85D2A]/50 bg-[#E85D2A]/20 px-2.5 text-[11px] font-medium text-[#FFD8C7] transition-colors hover:bg-[#E85D2A]/30 whitespace-nowrap shrink-0"
+              >
+                <ArrowRightToLine className="h-3 w-3" />
+                Imposta qui
+              </button>
+            </div>
           </div>
         </div>
 
-        {/* Dedicated Start & End Marker Cards (Set-At-Playhead + Direct Timecode Input + Fine Steppers) */}
-        <div className="mt-7 grid grid-cols-1 gap-3 md:grid-cols-2">
-          {/* START (Inizio) Precision Controls */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#10B981]/25 bg-[#10141A] px-3 py-2">
-            <div className="flex items-center gap-2">
-              <span className="h-2.5 w-2.5 rounded-full bg-[#10B981]" />
-              <span className="text-xs font-semibold text-[#A7F3D0]">Inizio</span>
-              <input
-                type="text"
-                inputMode="numeric"
-                value={startInput}
-                aria-label="Tempo di inizio (mm:ss)"
-                onFocus={() => setEditingField('start')}
-                onChange={(e) => setStartInput(e.target.value)}
-                onBlur={commitStartInput}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.currentTarget.blur();
-                  }
-                }}
-                className="h-7 w-16 rounded border border-white/[0.12] bg-[#0B0D10] px-2 text-center font-mono text-xs tabular-nums text-[#F8FAFC] focus:border-[#10B981] focus:outline-none"
-              />
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => updateStart(startSec - 5)}
-                  className="rounded border border-white/[0.08] bg-[#181C22] px-1.5 py-1 font-mono text-[10px] text-[#CBD5E1] hover:border-white/25 hover:text-white"
-                >
-                  -5s
-                </button>
-                <button
-                  type="button"
-                  onClick={() => updateStart(startSec - 1)}
-                  className="rounded border border-white/[0.08] bg-[#181C22] px-1.5 py-1 font-mono text-[10px] text-[#CBD5E1] hover:border-white/25 hover:text-white"
-                >
-                  -1s
-                </button>
-                <button
-                  type="button"
-                  onClick={() => updateStart(startSec + 1)}
-                  className="rounded border border-white/[0.08] bg-[#181C22] px-1.5 py-1 font-mono text-[10px] text-[#CBD5E1] hover:border-white/25 hover:text-white"
-                >
-                  +1s
-                </button>
-                <button
-                  type="button"
-                  onClick={() => updateStart(startSec + 5)}
-                  className="rounded border border-white/[0.08] bg-[#181C22] px-1.5 py-1 font-mono text-[10px] text-[#CBD5E1] hover:border-white/25 hover:text-white"
-                >
-                  +5s
-                </button>
-              </div>
-            </div>
+        {/* Bottom Transport + Separate CTAs */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => {
+                if (playMode === 'free') {
+                  stopPlayback();
+                } else {
+                  const from = playheadSec >= duration - 0.15 ? 0 : playheadSec;
+                  startPlayback(from, duration, 'free');
+                }
+              }}
+              className={`inline-flex h-8 items-center gap-1.5 rounded border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                playMode === 'free'
+                  ? 'border-[#DC2626] bg-[#DC2626] text-white'
+                  : 'border-white/[0.12] bg-[#363C47] text-[#EEF2F7] hover:bg-[#464E5C]'
+              }`}
+            >
+              {playMode === 'free' ? (
+                <>
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                  Ferma
+                </>
+              ) : (
+                <>
+                  <Play className="h-3.5 w-3.5 fill-current text-[#22C55E]" />
+                  Ascolta dal cursore
+                </>
+              )}
+            </button>
 
             <button
               type="button"
-              onClick={handleSetStartAtPlayhead}
-              title="Imposta il punto di Inizio nella posizione attuale del cursore bianco"
-              className="inline-flex h-7 items-center gap-1 rounded border border-[#10B981]/40 bg-[#10B981]/15 px-2.5 text-[11px] font-medium text-[#A7F3D0] transition-colors hover:bg-[#10B981]/25 whitespace-nowrap shrink-0"
+              disabled={isBusy}
+              onClick={() => {
+                if (playMode === 'range') {
+                  stopPlayback();
+                  setPlayheadSec(startSec);
+                } else {
+                  startPlayback(startSec, endSec, 'range');
+                }
+              }}
+              className={`inline-flex h-8 items-center gap-1.5 rounded border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                playMode === 'range'
+                  ? 'border-[#DC2626] bg-[#DC2626] text-white'
+                  : 'border-[#E85D2A]/50 bg-[#E85D2A]/15 text-[#FFD8C7] hover:bg-[#E85D2A]/25'
+              }`}
             >
-              <ArrowLeftToLine className="h-3 w-3" />
-              Imposta qui
+              {playMode === 'range' ? (
+                <>
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                  Ferma tratto
+                </>
+              ) : (
+                <>
+                  <Headphones className="h-3.5 w-3.5" />
+                  Ascolta tratto
+                </>
+              )}
             </button>
-          </div>
 
-          {/* END (Fine) Precision Controls */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#E85D2A]/25 bg-[#10141A] px-3 py-2">
-            <div className="flex items-center gap-2">
-              <span className="h-2.5 w-2.5 rounded-full bg-[#E85D2A]" />
-              <span className="text-xs font-semibold text-[#FDBA74]">Fine</span>
-              <input
-                type="text"
-                inputMode="numeric"
-                value={endInput}
-                aria-label="Tempo di fine (mm:ss)"
-                onFocus={() => setEditingField('end')}
-                onChange={(e) => setEndInput(e.target.value)}
-                onBlur={commitEndInput}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.currentTarget.blur();
-                  }
+            {!fullSelected && (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => {
+                  stopPlayback();
+                  setStartSec(0);
+                  setEndSec(duration);
+                  setPlayheadSec(0);
                 }}
-                className="h-7 w-16 rounded border border-white/[0.12] bg-[#0B0D10] px-2 text-center font-mono text-xs tabular-nums text-[#F8FAFC] focus:border-[#E85D2A] focus:outline-none"
-              />
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => updateEnd(endSec - 5)}
-                  className="rounded border border-white/[0.08] bg-[#181C22] px-1.5 py-1 font-mono text-[10px] text-[#CBD5E1] hover:border-white/25 hover:text-white"
-                >
-                  -5s
-                </button>
-                <button
-                  type="button"
-                  onClick={() => updateEnd(endSec - 1)}
-                  className="rounded border border-white/[0.08] bg-[#181C22] px-1.5 py-1 font-mono text-[10px] text-[#CBD5E1] hover:border-white/25 hover:text-white"
-                >
-                  -1s
-                </button>
-                <button
-                  type="button"
-                  onClick={() => updateEnd(endSec + 1)}
-                  className="rounded border border-white/[0.08] bg-[#181C22] px-1.5 py-1 font-mono text-[10px] text-[#CBD5E1] hover:border-white/25 hover:text-white"
-                >
-                  +1s
-                </button>
-                <button
-                  type="button"
-                  onClick={() => updateEnd(endSec + 5)}
-                  className="rounded border border-white/[0.08] bg-[#181C22] px-1.5 py-1 font-mono text-[10px] text-[#CBD5E1] hover:border-white/25 hover:text-white"
-                >
-                  +5s
-                </button>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={handleSetEndAtPlayhead}
-              title="Imposta il punto di Fine nella posizione attuale del cursore bianco"
-              className="inline-flex h-7 items-center gap-1 rounded border border-[#E85D2A]/40 bg-[#E85D2A]/15 px-2.5 text-[11px] font-medium text-[#FDBA74] transition-colors hover:bg-[#E85D2A]/25 whitespace-nowrap shrink-0"
-            >
-              <ArrowRightToLine className="h-3 w-3" />
-              Imposta qui
-            </button>
+                className="inline-flex h-8 items-center gap-1.5 rounded px-2.5 text-xs font-medium text-[#AEB6C2] transition-colors hover:text-white whitespace-nowrap shrink-0"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Ripristina tutto
+              </button>
+            )}
           </div>
-        </div>
-      </div>
 
-      {/* Bottom Transport + Separate CTAs */}
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-2.5">
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={isBusy}
-            onClick={() => {
-              if (playMode === 'free') {
-                stopPlayback();
-              } else {
-                const from = playheadSec >= duration - 0.15 ? 0 : playheadSec;
-                startPlayback(from, duration, 'free');
-              }
-            }}
-            title="Ascolta liberamente il brano dal cursore per trovare i punti di Inizio e Fine"
-            className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-              playMode === 'free'
-                ? 'border-[#DC2626]/50 bg-[#DC2626]/15 text-[#FCA5A5] hover:bg-[#DC2626]/25'
-                : 'border-white/[0.12] bg-[#181C22] text-[#E2E8F0] hover:border-white/25 hover:text-white'
-            }`}
-          >
-            {playMode === 'free' ? (
-              <>
-                <Square className="h-3.5 w-3.5 fill-current" />
-                Ferma
-              </>
-            ) : (
-              <>
-                <Play className="h-3.5 w-3.5 fill-current" />
-                Ascolta dal cursore
-              </>
+          <div className="flex flex-wrap items-center gap-2">
+            {!fullSelected && (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => {
+                  stopPlayback();
+                  onSeparateFull();
+                }}
+                className="inline-flex h-8 items-center gap-1.5 rounded border border-white/[0.12] bg-[#363C47] px-3 text-xs font-medium text-[#E5EBF3] transition-colors hover:bg-[#464E5C] disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                Separa brano intero
+              </button>
             )}
-          </button>
 
-          <button
-            type="button"
-            disabled={isBusy}
-            onClick={() => {
-              if (playMode === 'range') {
-                stopPlayback();
-                setPlayheadSec(startSec);
-              } else {
-                startPlayback(startSec, endSec, 'range');
-              }
-            }}
-            title="Ascolta solo il tratto compreso tra Inizio e Fine"
-            className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-              playMode === 'range'
-                ? 'border-[#DC2626]/50 bg-[#DC2626]/15 text-[#FCA5A5] hover:bg-[#DC2626]/25'
-                : 'border-[#E85D2A]/40 bg-[#E85D2A]/10 text-[#FBD3C2] hover:bg-[#E85D2A]/20'
-            }`}
-          >
-            {playMode === 'range' ? (
-              <>
-                <Square className="h-3.5 w-3.5 fill-current" />
-                Ferma tratto
-              </>
-            ) : (
-              <>
-                <Headphones className="h-3.5 w-3.5" />
-                Ascolta tratto
-              </>
-            )}
-          </button>
-
-          {!fullSelected && (
             <button
               type="button"
               disabled={isBusy}
               onClick={() => {
                 stopPlayback();
-                setStartSec(0);
-                setEndSec(duration);
-                setPlayheadSec(0);
+                if (fullSelected) {
+                  onSeparateFull();
+                } else {
+                  onSeparateRange(startSec, endSec);
+                }
               }}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-[#94A3B8] transition-colors hover:text-white whitespace-nowrap shrink-0"
+              className="inline-flex h-8 items-center gap-1.5 rounded bg-[#E85D2A] px-4 text-xs font-semibold text-white transition-colors hover:bg-[#D45121] disabled:opacity-50 whitespace-nowrap shrink-0"
             >
-              <RotateCcw className="h-3.5 w-3.5" />
-              Ripristina tutto
+              <Scissors className="h-3.5 w-3.5" />
+              {fullSelected
+                ? `Separa brano intero (${formatShortDuration(duration)})`
+                : `Separa tratto (${formatShortDuration(startSec)}–${formatShortDuration(endSec)})`}
             </button>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {!fullSelected && (
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={() => {
-                stopPlayback();
-                onSeparateFull();
-              }}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#181C22] px-3.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-white/25 hover:text-white disabled:opacity-50 whitespace-nowrap shrink-0"
-            >
-              Separa brano intero
-            </button>
-          )}
-
-          <button
-            type="button"
-            disabled={isBusy}
-            onClick={() => {
-              stopPlayback();
-              if (fullSelected) {
-                onSeparateFull();
-              } else {
-                onSeparateRange(startSec, endSec);
-              }
-            }}
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#E85D2A] px-4 text-xs font-semibold text-white transition-colors hover:bg-[#D45121] disabled:opacity-50 whitespace-nowrap shrink-0"
-          >
-            <Scissors className="h-3.5 w-3.5" />
-            {fullSelected
-              ? `Separa brano intero (${formatShortDuration(duration)})`
-              : `Separa tratto (${formatShortDuration(startSec)}–${formatShortDuration(endSec)})`}
-          </button>
+          </div>
         </div>
       </div>
     </section>
