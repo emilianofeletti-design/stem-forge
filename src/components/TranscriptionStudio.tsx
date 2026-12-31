@@ -424,13 +424,13 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       className={
         isExpanded
           ? 'fixed inset-0 z-50 flex flex-col bg-[#23272E] text-[#F1F3F5]'
-          : 'flex flex-col gap-3'
+          : 'flex h-full min-h-0 flex-col gap-2'
       }
     >
-      {/* Top Studio Control Bar */}
+      {/* Top Studio Control Bar (Always Pinned) */}
       <div
-        className={`flex flex-wrap items-center justify-between gap-2.5 border-b border-white/[0.08] ${
-          isExpanded ? 'bg-[#242830] px-4 py-2.5' : 'pb-2.5'
+        className={`shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] ${
+          isExpanded ? 'bg-[#242830] px-4 py-2' : 'pb-2'
         }`}
       >
         <div className="flex flex-wrap items-center gap-2">
@@ -621,11 +621,17 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
         </div>
       </div>
 
-      {/* Scrollable Inner Area when Expanded */}
-      <div className={isExpanded ? 'flex flex-1 min-h-0 flex-col gap-3 overflow-y-auto p-4' : 'flex flex-col gap-3'}>
+      {/* Inner Flex Workspace (No Outer Scrollbar — Toolbars Stay Pinned) */}
+      <div
+        className={
+          isExpanded
+            ? 'flex flex-1 min-h-0 flex-col gap-2 overflow-hidden p-3.5'
+            : 'flex flex-1 min-h-0 flex-col gap-2 overflow-hidden'
+        }
+      >
         {/* Live Progress Strip */}
         {progress && (
-          <div className="rounded border border-white/[0.1] bg-[#1E222A] px-3 py-2">
+          <div className="shrink-0 rounded border border-white/[0.1] bg-[#1E222A] px-3 py-2">
             <div className="flex items-center justify-between gap-2 text-xs text-[#E5E9F0]">
               <span className="flex items-center gap-2 truncate">
                 <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#E85D2A]" />
@@ -658,7 +664,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
 
         {/* Error Notice */}
         {statusError && (
-          <div className="flex items-center justify-between gap-2 rounded border border-[#7F1D1D] bg-[#351F24] px-3 py-2 text-xs text-[#FECACA]">
+          <div className="shrink-0 flex items-center justify-between gap-2 rounded border border-[#7F1D1D] bg-[#351F24] px-3 py-1.5 text-xs text-[#FECACA]">
             <span>{statusError}</span>
             <button
               type="button"
@@ -672,7 +678,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
 
         {/* Track Switcher + Real-time View / Quantize / Sensitivity Bar */}
         {activeTrackData && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#181B21] bg-[#262B33] px-3 py-2">
+          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#181B21] bg-[#262B33] px-3 py-1.5">
             {/* Transcribed Track Tabs */}
             <div className="flex flex-wrap items-center gap-1">
               {allTranscribedList.map((td) => {
@@ -822,7 +828,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
 
         {/* Inline Note & Fretboard Editor Bar (Appears when clicking any note on the VexFlow SVG) */}
         {activeTrackData && selectedNote && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#E85D2A]/60 bg-[#322826] px-3 py-1.5 text-xs">
+          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#E85D2A]/60 bg-[#322826] px-3 py-1.5 text-xs">
             <div className="flex flex-wrap items-center gap-2">
               <span className="rounded bg-[#E85D2A] px-1.5 py-0.5 font-mono text-[10px] font-bold text-white">
                 {activeTrackData.instrument === 'drums'
@@ -985,58 +991,68 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
           </div>
         )}
 
-        {/* Main Workspace Split: VexFlow Score/Tab + Live Scrolling Karaoke Lyrics */}
+        {/* Main Locked-Height Workspace Split: VexFlow Score (Scrollable) + Quick Editor (Always Visible) + Karaoke Lyrics */}
         <div
-          className={`grid grid-cols-1 gap-3 ${
-            lyrics.length > 0 ? 'lg:grid-cols-[minmax(0,1fr)_320px]' : ''
+          className={`grid flex-1 min-h-0 grid-cols-1 gap-2.5 overflow-hidden ${
+            lyrics.length > 0 ? 'lg:grid-cols-[minmax(0,1fr)_300px]' : ''
           }`}
         >
           {/* Left: Editable VexFlow Sheet Music & Tablature + Quick Interactive Editor */}
-          <div className="min-w-0 flex flex-col gap-3">
+          <div className="flex h-full min-h-0 min-w-0 flex-col gap-2.5 overflow-hidden">
             {activeTrackData ? (
               <>
                 {workspaceLayout !== 'editor' && (
-                  <VexScoreCanvas
-                    measures={measures}
-                    instrument={activeTrackData.instrument}
-                    tuningId={activeTrackData.tuningId}
-                    viewMode={viewMode}
-                    timeSignature={clickSettings.timeSignature}
-                    currentTime={currentTime}
-                    isPlaying={isPlaying}
-                    selectedNoteId={selectedNoteId}
-                    onSelectNote={(n) => {
-                      setSelectedNoteId(n.id);
-                      onSeek(n.startSec);
-                      previewSelectedAudio(n.midi, n.drumPiece);
-                    }}
-                    onSeek={onSeek}
-                  />
+                  <div className="flex-1 min-h-[180px] overflow-hidden">
+                    <VexScoreCanvas
+                      measures={measures}
+                      instrument={activeTrackData.instrument}
+                      tuningId={activeTrackData.tuningId}
+                      viewMode={viewMode}
+                      timeSignature={clickSettings.timeSignature}
+                      currentTime={currentTime}
+                      isPlaying={isPlaying}
+                      selectedNoteId={selectedNoteId}
+                      onSelectNote={(n) => {
+                        setSelectedNoteId(n.id);
+                        onSeek(n.startSec);
+                        previewSelectedAudio(n.midi, n.drumPiece);
+                      }}
+                      onSeek={onSeek}
+                    />
+                  </div>
                 )}
 
                 {workspaceLayout !== 'score' && (
-                  <ScoreQuickEditor
-                    notes={activeTrackData.notes}
-                    instrument={activeTrackData.instrument}
-                    tuningId={activeTrackData.tuningId}
-                    durationSec={track.duration}
-                    bpm={activeBpm}
-                    timeSignature={clickSettings.timeSignature}
-                    beatOffsetSec={clickSettings.beatOffsetSec || track.beatOffset || 0}
-                    quantize={quantize}
-                    currentTime={currentTime}
-                    isPlaying={isPlaying}
-                    selectedNoteId={selectedNoteId}
-                    ensureAudioContext={ensureAudioContext}
-                    onSelectNote={setSelectedNoteId}
-                    onChangeNotes={(nextNotes) => mutateActiveNotes(() => nextNotes)}
-                    onSeek={onSeek}
-                    tall={workspaceLayout === 'editor'}
-                  />
+                  <div
+                    className={
+                      workspaceLayout === 'editor'
+                        ? 'flex flex-1 min-h-0 flex-col overflow-hidden'
+                        : 'h-[260px] shrink-0 overflow-hidden'
+                    }
+                  >
+                    <ScoreQuickEditor
+                      notes={activeTrackData.notes}
+                      instrument={activeTrackData.instrument}
+                      tuningId={activeTrackData.tuningId}
+                      durationSec={track.duration}
+                      bpm={activeBpm}
+                      timeSignature={clickSettings.timeSignature}
+                      beatOffsetSec={clickSettings.beatOffsetSec || track.beatOffset || 0}
+                      quantize={quantize}
+                      currentTime={currentTime}
+                      isPlaying={isPlaying}
+                      selectedNoteId={selectedNoteId}
+                      ensureAudioContext={ensureAudioContext}
+                      onSelectNote={setSelectedNoteId}
+                      onChangeNotes={(nextNotes) => mutateActiveNotes(() => nextNotes)}
+                      onSeek={onSeek}
+                      tall={workspaceLayout === 'editor'}
+                    />
+                  </div>
                 )}
               </>
             ) : (
-              <div className="flex min-h-[240px] flex-col items-center justify-center gap-3 rounded-md border border-[#181B21] bg-[#1F232A] p-6 text-center">
+              <div className="flex flex-1 min-h-[240px] flex-col items-center justify-center gap-3 rounded-md border border-[#181B21] bg-[#1F232A] p-6 text-center">
                 <p className="text-sm font-medium text-[#E2E8F0]">
                   Seleziona una singola traccia (es. Chitarra, Basso, Batteria, Voce) o l&apos;intero brano e clicca{' '}
                   <span className="text-[#FDBA74]">Trascrivi Traccia</span>.
@@ -1069,7 +1085,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
 
           {/* Right: Scrolling Synchronized Karaoke Lyrics Panel */}
           {lyrics.length > 0 && (
-            <div className="flex max-h-[420px] flex-col rounded-md border border-[#181B21] bg-[#1C2027] lg:max-h-none">
+            <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-md border border-[#181B21] bg-[#1C2027]">
               <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] bg-[#242830] px-3 py-1.5">
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-[#F1F5F9]">
                   <Mic className="h-3.5 w-3.5 text-[#6EE7B7]" />

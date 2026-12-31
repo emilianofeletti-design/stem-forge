@@ -2397,7 +2397,13 @@ export default function App() {
                   />
                 </div>
               ) : (
-                <div className="flex-1 min-h-0 overflow-y-auto bg-[#23272E] p-3.5 lg:px-5 lg:py-3.5">
+                <div
+                  className={
+                    dockTab === 'score'
+                      ? 'flex flex-1 min-h-0 flex-col overflow-hidden bg-[#23272E] px-3.5 py-2.5 lg:px-4'
+                      : 'flex-1 min-h-0 overflow-y-auto bg-[#23272E] p-3.5 lg:px-5 lg:py-3.5'
+                  }
+                >
                   {dockTab === 'score' ? (
                     track ? (
                       <TranscriptionStudio

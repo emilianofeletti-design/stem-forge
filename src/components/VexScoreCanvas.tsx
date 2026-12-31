@@ -26,6 +26,7 @@ import {
 
 interface MeasureCardProps {
   measure: QuantizedMeasure;
+  width: number;
   isFirstInRow: boolean;
   isFirstMeasure: boolean;
   instrument: InstrumentProfile;
@@ -42,6 +43,7 @@ interface MeasureCardProps {
 const MeasureCard: React.FC<MeasureCardProps> = React.memo(
   ({
     measure,
+    width,
     isFirstInRow,
     isFirstMeasure,
     instrument,
@@ -61,8 +63,10 @@ const MeasureCard: React.FC<MeasureCardProps> = React.memo(
     const showStaff = !isGuitarOrBass || viewMode === 'both' || viewMode === 'staff';
     const showTab = isGuitarOrBass && (viewMode === 'both' || viewMode === 'tab');
     const tuning = GUITAR_TUNINGS[tuningId];
-    const width = isFirstInRow ? 310 : 265;
-    const height = showStaff && showTab ? 228 : showTab ? 132 : 124;
+    // Generous vertical spacing so notation notes/stems never collide with tab lines
+    const tabY = showStaff ? 144 : 22;
+    const tabHeight = tuning.openMidi.length * 13 + 38;
+    const height = showStaff && showTab ? tabY + tabHeight : showTab ? tabHeight + 24 : 138;
 
     useEffect(() => {
       const host = containerRef.current;
@@ -71,13 +75,14 @@ const MeasureCard: React.FC<MeasureCardProps> = React.memo(
       noteMapRef.current.clear();
 
       try {
+        const safeWidth = Math.max(180, Math.floor(width));
         const renderer = new Renderer(host, Renderer.Backends.SVG);
-        renderer.resize(width, height);
+        renderer.resize(safeWidth, height);
         const context = renderer.getContext();
         context.setFont('Arial', 10);
 
-        const staveX = isFirstInRow ? 14 : 2;
-        const staveW = width - staveX - 4;
+        const staveX = isFirstInRow ? 10 : 0;
+        const staveW = Math.max(140, safeWidth - staveX - 2);
         const clef =
           instrument === 'drums'
             ? 'percussion'
@@ -85,18 +90,21 @@ const MeasureCard: React.FC<MeasureCardProps> = React.memo(
               ? 'bass'
               : 'treble';
 
+        // Standard guitar & bass notation is written 1 octave (+12 semitones) above sounding pitch
+        // (Treble 8vb / Bass 8vb) — avoids 7 ledger lines crashing into the Tablature below!
+        const staffDisplayShift = isGuitarOrBass ? 12 : 0;
+
         let notationStave: Stave | null = null;
         let tabStave: TabStave | null = null;
 
         if (showStaff) {
-          notationStave = new Stave(staveX, 16, staveW);
+          notationStave = new Stave(staveX, 20, staveW);
           if (isFirstInRow) notationStave.addClef(clef);
           if (isFirstMeasure) notationStave.addTimeSignature(timeSignature);
           notationStave.setContext(context).draw();
         }
 
         if (showTab) {
-          const tabY = showStaff ? 116 : 18;
           tabStave = new TabStave(staveX, tabY, staveW, {
             numLines: tuning.openMidi.length,
           });
@@ -153,12 +161,25 @@ const MeasureCard: React.FC<MeasureCardProps> = React.memo(
               staffNotes.push(sn);
               slotRefs.push({ staveNote: sn, primaryNote });
             } else {
-              const sortedChord = [...slot.notes].sort((a, b) => a.midi - b.midi);
-              const parsed = sortedChord.map((n) => midiToVexKey(n.midi));
+              // Deduplicate identical MIDI pitches in a chord and shift guitar/bass +12 for clean engraving
+              const seenMidi = new Set<number>();
+              const sortedChord = [...slot.notes]
+                .sort((a, b) => a.midi - b.midi)
+                .filter((n) => {
+                  const displayMidi = Math.max(24, Math.min(108, n.midi + staffDisplayShift));
+                  if (seenMidi.has(displayMidi)) return false;
+                  seenMidi.add(displayMidi);
+                  return true;
+                });
+
+              const parsed = sortedChord.map((n) =>
+                midiToVexKey(Math.max(24, Math.min(108, n.midi + staffDisplayShift)))
+              );
               const sn = new StaveNote({
                 keys: parsed.map((p) => p.key),
                 duration: slot.vexDuration,
                 clef,
+                autoStem: true,
               });
               parsed.forEach((p, idx) => {
                 if (p.accidental) {
@@ -182,7 +203,6 @@ const MeasureCard: React.FC<MeasureCardProps> = React.memo(
 
           if (showTab) {
             if (slot.isRest || slot.notes.length === 0) {
-              // Represent rests in tablature as invisible spacer tab notes so alignment stays locked
               const tn = new TabNote({
                 positions: [{ str: 1, fret: '' }],
                 duration: slot.vexDuration.replace(/r$/, ''),
@@ -219,9 +239,13 @@ const MeasureCard: React.FC<MeasureCardProps> = React.memo(
           }
         }
 
-        const formatWidth = Math.max(120, staveW - (isFirstInRow ? 68 : 26));
-        const voicesToFormat: Voice[] = [];
+        // Compute exact interior note width from VexFlow stave metrics so notes never clip or collide
+        const refStave = notationStave ?? tabStave;
+        const noteStartX = refStave ? refStave.getNoteStartX() : staveX + 14;
+        const noteEndX = refStave ? refStave.getNoteEndX() : staveX + staveW - 10;
+        const formatWidth = Math.max(85, noteEndX - noteStartX - 18);
 
+        const voicesToFormat: Voice[] = [];
         let staffVoice: Voice | null = null;
         let tabVoice: Voice | null = null;
 
@@ -248,22 +272,20 @@ const MeasureCard: React.FC<MeasureCardProps> = React.memo(
         if (voicesToFormat.length > 0) {
           const formatter = new Formatter();
           voicesToFormat.forEach((v) => formatter.joinVoices([v]));
-          formatter.format(voicesToFormat, formatWidth);
+          formatter.format(voicesToFormat, formatWidth, { alignRests: false });
         }
 
         if (staffVoice && notationStave) {
-          const beamable = staffNotes.filter((n) => {
-            if (n.isRest()) return false;
-            const d = n.getDuration();
-            return d === '8' || d === '16' || d === '32';
-          });
+          // Only beam consecutive non-rest 8th/16th notes in small beat-friendly runs
           let beams: Beam[] = [];
-          if (beamable.length >= 2) {
-            try {
-              beams = Beam.generateBeams(beamable);
-            } catch {
-              beams = [];
-            }
+          try {
+            beams = Beam.generateBeams(staffNotes, {
+              beamRests: false,
+              beamMiddleOnly: false,
+              maintainStemDirections: false,
+            });
+          } catch {
+            beams = [];
           }
           staffVoice.draw(context, notationStave);
           beams.forEach((b) => b.setContext(context).draw());
@@ -293,9 +315,13 @@ const MeasureCard: React.FC<MeasureCardProps> = React.memo(
       }
     }, [
       measure,
+      width,
+      height,
+      tabY,
       isFirstInRow,
       isFirstMeasure,
       instrument,
+      isGuitarOrBass,
       tuningId,
       tuning.openMidi.length,
       tuning.maxFret,
@@ -303,8 +329,6 @@ const MeasureCard: React.FC<MeasureCardProps> = React.memo(
       timeSignature,
       selectedNoteId,
       fontsReady,
-      width,
-      height,
       showStaff,
       showTab,
     ]);
@@ -329,16 +353,16 @@ const MeasureCard: React.FC<MeasureCardProps> = React.memo(
     return (
       <div
         onClick={handleClick}
-        className={`relative shrink-0 select-none transition-colors ${
+        className={`relative shrink-0 select-none overflow-hidden transition-colors ${
           isActiveMeasure
             ? 'bg-[#FFF4EE] ring-2 ring-inset ring-[#E85D2A]'
             : 'bg-[#F8F9FB] hover:bg-[#F2F4F8]'
         }`}
         style={{ width }}
-        title={`Battuta ${measure.measureIndex + 1} · Clicca su una nota per editarla o sullo sfondo per spostare il playhead`}
+        title={`Battuta ${measure.measureIndex + 1} · Clicca su una nota per modificarla o sullo sfondo per spostare il cursore`}
       >
         <span
-          className={`pointer-events-none absolute top-1 left-2 font-mono text-[9px] font-semibold ${
+          className={`pointer-events-none absolute top-1 left-2 font-mono text-[10px] font-semibold ${
             isActiveMeasure ? 'text-[#C2410C]' : 'text-[#64748B]'
           }`}
         >
@@ -377,7 +401,31 @@ export const VexScoreCanvas: React.FC<VexScoreCanvasProps> = ({
   onSelectNote,
   onSeek,
 }) => {
+  const sheetRef = useRef<HTMLDivElement | null>(null);
+  const [sheetWidth, setSheetWidth] = useState<number>(1120);
   const [fontsReady, setFontsReady] = useState(false);
+
+  // Measure real available width so every staff system spans 100% edge-to-edge cleanly
+  useEffect(() => {
+    const el = sheetRef.current;
+    if (!el) return;
+
+    const updateWidth = () => {
+      const w = Math.floor(el.clientWidth - 24);
+      if (w >= 320) {
+        setSheetWidth((prev) => (Math.abs(prev - w) >= 8 ? w : prev));
+      }
+    };
+
+    updateWidth();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(updateWidth);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', updateWidth);
+    return () => window.removeEventListener('resize', updateWidth);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -393,14 +441,25 @@ export const VexScoreCanvas: React.FC<VexScoreCanvasProps> = ({
     };
   }, []);
 
+  // Responsive measures per row: wide enough so dense 16th-note bars never cramp or overlap
+  const measuresPerRow =
+    sheetWidth >= 1500 ? 4 : sheetWidth >= 1020 ? 4 : sheetWidth >= 720 ? 3 : sheetWidth >= 480 ? 2 : 1;
+
+  // Give the first measure in each row +44px extra width for Clef + Time Signature / TAB glyph
+  const clefBonus = measuresPerRow > 1 ? 44 : 0;
+  const baseMeasureWidth = Math.max(
+    220,
+    Math.floor((sheetWidth - clefBonus) / measuresPerRow)
+  );
+  const firstMeasureWidth =
+    measuresPerRow === 1 ? Math.max(280, sheetWidth) : baseMeasureWidth + clefBonus;
+
   const activeMeasureIdx = measures.findIndex(
     (m) => currentTime >= m.startSec - 0.02 && currentTime < m.endSec
   );
 
   const activeRowRef = useRef<HTMLDivElement | null>(null);
   const lastScrolledRowRef = useRef<number>(-1);
-
-  const measuresPerRow = 4;
   const activeRowIdx = activeMeasureIdx >= 0 ? Math.floor(activeMeasureIdx / measuresPerRow) : -1;
 
   useEffect(() => {
@@ -425,18 +484,22 @@ export const VexScoreCanvas: React.FC<VexScoreCanvasProps> = ({
   }
 
   return (
-    <div className="print-score-sheet overflow-x-auto rounded-md border border-[#171A20] bg-[#F8F9FB] p-3 text-[#111827] shadow-inner print:border-0 print:p-0">
-      <div className="flex flex-col gap-3">
+    <div
+      ref={sheetRef}
+      className="print-score-sheet h-full w-full overflow-y-auto overflow-x-hidden rounded-md border border-[#171A20] bg-[#F8F9FB] p-3 text-[#111827] shadow-inner print:h-auto print:overflow-visible print:border-0 print:p-0"
+    >
+      <div className="flex w-full flex-col gap-2">
         {rows.map((rowMeasures, rowIdx) => (
           <div
             key={rowIdx}
             ref={rowIdx === activeRowIdx ? activeRowRef : undefined}
-            className="flex flex-nowrap items-stretch border-b border-[#E2E8F0] pb-2 last:border-b-0 last:pb-0"
+            className="flex w-full flex-nowrap items-stretch border-b border-[#E2E8F0] pb-2 last:border-b-0 last:pb-0"
           >
             {rowMeasures.map((m, idxInRow) => (
               <MeasureCard
                 key={m.measureIndex}
                 measure={m}
+                width={idxInRow === 0 ? firstMeasureWidth : baseMeasureWidth}
                 isFirstInRow={idxInRow === 0}
                 isFirstMeasure={m.measureIndex === 0}
                 instrument={instrument}

@@ -461,7 +461,7 @@ export const ScoreQuickEditor: React.FC<ScoreQuickEditorProps> = ({
     : notes;
 
   return (
-    <div className="flex flex-col rounded-md border border-[#171A20] bg-[#1E222A] overflow-hidden">
+    <div className="flex h-full min-h-0 flex-col rounded-md border border-[#171A20] bg-[#1E222A] overflow-hidden">
       {/* Compact Editor Sub-Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#16191F] bg-[#262B34] px-3 py-1.5 text-[11px]">
         <div className="flex flex-wrap items-center gap-2">
@@ -509,9 +509,9 @@ export const ScoreQuickEditor: React.FC<ScoreQuickEditorProps> = ({
             )}
           </div>
 
-          <span className="hidden text-[10px] text-[#9BA3B0] xl:inline">
+          <span className="hidden text-[10px] text-[#CBD5E1] md:inline">
             {mode === 'tab-grid'
-              ? 'Clicca una cella e digita il tasto (0–22) · Frecce per muoverti · Canc per eliminare'
+              ? 'Clicca una cella e digita il tasto (0–22) · Doppio clic aggiunge 0 · Frecce per muoverti · Canc elimina'
               : mode === 'drum-grid'
                 ? 'Clicca qualsiasi cella per aggiungere o rimuovere colpi di batteria'
                 : 'Clic su area vuota aggiunge nota · Trascina per spostare · Bordo destro cambia durata · Clic destro elimina'}
@@ -569,12 +569,8 @@ export const ScoreQuickEditor: React.FC<ScoreQuickEditorProps> = ({
       {/* Main Scrollable Grid Area */}
       <div
         ref={scrollContainerRef}
-        className="relative flex-1 overflow-auto bg-[#191D24]"
-        style={
-          tall
-            ? { maxHeight: '62vh', minHeight: '320px' }
-            : { maxHeight: '340px', minHeight: '210px' }
-        }
+        className="relative flex-1 min-h-0 overflow-auto bg-[#191D24]"
+        style={tall ? { minHeight: '280px' } : { minHeight: '165px' }}
       >
         {/* ============================================================= */}
         {/* MODE A: GUITAR / BASS TABLATURE GRID (GUITAR PRO STYLE)       */}
