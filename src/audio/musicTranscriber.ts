@@ -1,24 +1,28 @@
 /**
  * Client-Side Music Transcription Engine (100% Browser, Zero Cloud Servers)
+ * - Instrument-specific DSP pre-filtering (EQ + peak normalization) before AI inference
  * - Melodic & polyphonic instruments: Spotify Basic Pitch (`nmp.onnx`, Apache-2.0) via onnxruntime-web
  *   using Spotify's official overlap-trim windowing (`HOP_SIZE = 36164`), drift-free `modelFrameToTime`,
- *   and `getInferredOnsets` note decoding — with automatic offline DSP fallback.
- * - Drums: Dedicated multi-band / sub-stem percussion onset transcriber (MIT).
- * - Guitar & Bass Tablature: Dynamic-programming ergonomic fretboard solver (MIT).
+ *   `getInferredOnsets`, distortion harmonic suppression (+12/+19/+24 st), and monophonic tracking for bass/vocals
+ * - Drums: 6-piece multi-band / sub-stem percussion onset & decay classifier (Kick, Snare, Tom, Hi-Hat, Open HH, Crash)
+ * - Guitar & Bass Tablature: Viterbi Dynamic Programming fretboard solver with selectable hand zone (MIT)
  */
 
 import type { SeparatedTrack, StemId } from '../types/audio';
 import {
   DRUM_PIECE_META,
+  FRETBOARD_ZONE_OPTIONS,
   GUITAR_TUNINGS,
   defaultTuningForInstrument,
   stemIdToInstrument,
   type DrumPiece,
+  type FretboardZone,
   type GuitarTuningId,
   type InstrumentProfile,
   type TranscribedNote,
   type TranscribedTrackData,
   type TranscriptionProgress,
+  type TranscriptionStyleProfile,
 } from '../types/transcription';
 import { loadOrFetchModelBytes } from './modelCache';
 
@@ -44,6 +48,7 @@ const BASIC_PITCH_ONNX_URLS = [
   'https://cdn.jsdelivr.net/gh/spotify/basic-pitch@main/basic_pitch/saved_models/icassp_2022/nmp.onnx',
 ];
 
+type ResolvedProfile = Exclude<TranscriptionStyleProfile, 'auto'>;
 type OrtModule = typeof import('onnxruntime-web/webgpu');
 
 let ortModulePromise: Promise<OrtModule> | null = null;
@@ -70,7 +75,6 @@ async function loadOrtSafe(): Promise<OrtModule> {
 
 /**
  * Exact drift-free frame-to-seconds mapping matching Spotify's `model_frames_to_time`.
- * Eliminates the ~8.5 ms/window cumulative drift caused by 43844 != 172 * 256.
  */
 function basicPitchFrameToSec(frameIndex: number): number {
   const windowIdx = Math.floor(frameIndex / BASIC_PITCH_USABLE_FRAMES);
@@ -151,6 +155,129 @@ export async function resampleBufferToMono(
 }
 
 /**
+ * Detects whether a guitar AudioBuffer is heavily distorted/overdriven by measuring active crest factor
+ * and high-frequency zero-crossing density (distorted guitars are heavily compressed & harmonically dense).
+ */
+function detectDistortedGuitar(buffer: AudioBuffer): boolean {
+  const ch = buffer.getChannelData(0);
+  const len = ch.length;
+  if (len < 4096) return false;
+
+  const step = Math.max(1, Math.floor(len / 80_000));
+  let sumSq = 0;
+  let peak = 0;
+  let zcr = 0;
+  let activeCount = 0;
+  let prev = 0;
+
+  for (let i = 0; i < len; i += step) {
+    const v = ch[i];
+    const av = Math.abs(v);
+    if (av > 0.012) {
+      sumSq += v * v;
+      if (av > peak) peak = av;
+      if ((v >= 0 && prev < 0) || (v < 0 && prev >= 0)) zcr += 1;
+      activeCount += 1;
+    }
+    prev = v;
+  }
+
+  if (activeCount < 200 || peak < 0.05) return false;
+  const rms = Math.sqrt(sumSq / activeCount);
+  const crestFactor = peak / Math.max(1e-6, rms);
+  const zcrRate = zcr / activeCount;
+
+  // Distorted/metal guitars typically have low crest factor (< 5.2) and dense upper-harmonic crossings
+  return crestFactor < 5.2 || (crestFactor < 6.4 && zcrRate > 0.14);
+}
+
+function resolveEffectiveProfile(
+  instrument: InstrumentProfile,
+  requested: TranscriptionStyleProfile,
+  buffer: AudioBuffer
+): ResolvedProfile {
+  if (requested !== 'auto') return requested;
+  switch (instrument) {
+    case 'bass':
+      return 'bass-mono';
+    case 'vocals':
+      return 'vocals-mono';
+    case 'guitar':
+      return detectDistortedGuitar(buffer) ? 'guitar-distorted' : 'guitar-clean';
+    case 'piano':
+    default:
+      return 'piano-poly';
+  }
+}
+
+/**
+ * Instrument-specific Web Audio pre-filtering & peak normalization before feeding Basic Pitch.
+ * Strips sub-rumble, bleed from other stems, and high-frequency distortion fizz.
+ */
+async function preprocessBufferForBasicPitch(
+  buffer: AudioBuffer,
+  profile: ResolvedProfile
+): Promise<Float32Array> {
+  const sr = BASIC_PITCH_SAMPLE_RATE;
+  const outLength = Math.max(1, Math.ceil(buffer.duration * sr));
+  const off = new OfflineAudioContext(1, outLength, sr);
+  const src = off.createBufferSource();
+  src.buffer = buffer;
+
+  let node: AudioNode = src;
+
+  const addFilter = (type: BiquadFilterType, frequency: number, q = 0.72, gain = 0) => {
+    const flt = off.createBiquadFilter();
+    flt.type = type;
+    flt.frequency.value = frequency;
+    flt.Q.value = q;
+    flt.gain.value = gain;
+    node.connect(flt);
+    node = flt;
+  };
+
+  if (profile === 'guitar-distorted') {
+    // Strip bass bleed/sub-rumble (<80Hz), boost fundamental clarity (~620Hz), tame distortion fizz (>3.5kHz)
+    addFilter('highpass', 80, 0.75);
+    addFilter('peaking', 620, 0.85, 2.2);
+    addFilter('lowpass', 3500, 0.72);
+  } else if (profile === 'guitar-clean') {
+    addFilter('highpass', 74, 0.72);
+    addFilter('lowpass', 5200, 0.7);
+  } else if (profile === 'bass-mono') {
+    // Steep 24 dB/oct lowpass below 880 Hz eliminates guitar/snare bleed completely
+    addFilter('highpass', 32, 0.72);
+    addFilter('lowpass', 880, 0.75);
+    addFilter('lowpass', 960, 0.75);
+  } else if (profile === 'vocals-mono') {
+    addFilter('highpass', 95, 0.72);
+    addFilter('lowpass', 4200, 0.7);
+  } else {
+    addFilter('highpass', 28, 0.7);
+  }
+
+  node.connect(off.destination);
+  src.start(0);
+  const rendered = await off.startRendering();
+  const mono = new Float32Array(rendered.getChannelData(0));
+
+  // Peak normalize so quiet isolated stems reach Basic Pitch's optimal dynamic range
+  let peak = 0;
+  for (let i = 0; i < mono.length; i++) {
+    const a = Math.abs(mono[i]);
+    if (a > peak) peak = a;
+  }
+  if (peak > 1e-4 && (peak < 0.75 || peak > 0.98)) {
+    const gain = 0.9 / peak;
+    for (let i = 0; i < mono.length; i++) {
+      mono[i] *= gain;
+    }
+  }
+
+  return mono;
+}
+
+/**
  * Builds a mono mix AudioBuffer from all active stems in a SeparatedTrack.
  */
 export function buildCombinedTrackBuffer(
@@ -196,19 +323,22 @@ export function buildCombinedTrackBuffer(
   return mix;
 }
 
-function getInstrumentPitchBounds(instrument: InstrumentProfile): [number, number] {
-  switch (instrument) {
-    case 'bass':
-      return [28, 67]; // E1 to G4
-    case 'guitar':
-      return [38, 88]; // D2 to E6
-    case 'vocals':
-      return [45, 84]; // A2 to C6
-    case 'piano':
-      return [21, 103]; // A0 to G7
-    default:
-      return [33, 96];
+function getPitchBoundsForProfile(
+  profile: ResolvedProfile,
+  tuningId?: GuitarTuningId
+): [number, number] {
+  if (profile === 'bass-mono') {
+    const min = tuningId === 'bass-5' ? 23 : 28;
+    return [min, 67]; // B0/E1 to G4
   }
+  if (profile === 'guitar-distorted' || profile === 'guitar-clean') {
+    const min = tuningId === 'drop-d' ? 38 : tuningId === 'eb-standard' ? 39 : 40;
+    return [min, 86]; // E2/D2 to D6
+  }
+  if (profile === 'vocals-mono') {
+    return [45, 84]; // A2 to C6
+  }
+  return [21, 103]; // A0 to G7
 }
 
 /**
@@ -218,7 +348,8 @@ function getInstrumentPitchBounds(instrument: InstrumentProfile): [number, numbe
 function buildInferredOnsets(
   noteFrames: Float32Array,
   onsetFrames: Float32Array,
-  totalFrames: number
+  totalFrames: number,
+  diffWeight = 0.85
 ): Float32Array {
   const numPitches = 88;
   const inferred = new Float32Array(totalFrames * numPitches);
@@ -242,7 +373,7 @@ function buildInferredOnsets(
     }
   }
 
-  const diffScale = maxDiff > 1e-5 ? (maxOnset * 0.85) / maxDiff : 0;
+  const diffScale = maxDiff > 1e-5 ? (maxOnset * diffWeight) / maxDiff : 0;
   for (let i = 0; i < inferred.length; i++) {
     inferred[i] = Math.max(onsetFrames[i], diffs[i] * diffScale);
   }
@@ -250,26 +381,80 @@ function buildInferredOnsets(
 }
 
 /**
- * Decodes Basic Pitch note & onset probability matrices ([totalFrames, 88]) into discrete notes.
- * Keeps a rich candidate pool down to confidence >= 0.24 so the UI sensitivity slider filters live.
+ * Enforces clean monophonic melodic line (for Bass / Vocals) by keeping the strongest fundamental
+ * note at any instant and trimming overlapping tails cleanly.
+ */
+function enforceMonophonicNotes(notes: TranscribedNote[]): TranscribedNote[] {
+  if (notes.length <= 1) return notes;
+  const sorted = [...notes].sort((a, b) => a.startSec - b.startSec || b.confidence - a.confidence);
+  const kept: TranscribedNote[] = [];
+
+  for (const n of sorted) {
+    // Check if an already kept note starts within 55ms — keep only the stronger fundamental
+    const simultaneousIdx = kept.findIndex((k) => Math.abs(k.startSec - n.startSec) < 0.055);
+    if (simultaneousIdx >= 0) {
+      const existing = kept[simultaneousIdx];
+      // Prefer lower fundamental when confidence is close (avoids 2nd harmonic jumping up an octave)
+      const isOctaveUp = n.midi === existing.midi + 12;
+      const nScore = isOctaveUp ? n.confidence * 0.8 : n.confidence;
+      if (nScore > existing.confidence) {
+        kept[simultaneousIdx] = n;
+      }
+      continue;
+    }
+
+    // Merge micro-stutter on exact same pitch separated by <45ms (common in vocal vibrato)
+    const prev = kept[kept.length - 1];
+    if (prev && prev.midi === n.midi && n.startSec - (prev.startSec + prev.durationSec) < 0.045) {
+      prev.durationSec = Math.min(4.0, n.startSec + n.durationSec - prev.startSec);
+      prev.confidence = Math.max(prev.confidence, n.confidence);
+      continue;
+    }
+
+    // Trim previous note's tail if it overlaps into the new note's attack
+    if (prev && prev.startSec + prev.durationSec > n.startSec) {
+      prev.durationSec = Math.max(0.05, n.startSec - prev.startSec);
+    }
+
+    kept.push({ ...n });
+  }
+
+  return kept;
+}
+
+/**
+ * Decodes Basic Pitch note & onset probability matrices ([totalFrames, 88]) into discrete notes
+ * using profile-specific thresholds, distortion harmonic pruning (+12/+19/+24 st), and mono enforcement.
  */
 function decodeBasicPitchFramesToNotes(
   noteFrames: Float32Array,
   onsetFrames: Float32Array,
   totalFrames: number,
-  instrument: InstrumentProfile
+  profile: ResolvedProfile,
+  tuningId?: GuitarTuningId
 ): TranscribedNote[] {
   const numPitches = 88;
-  const [minMidi, maxMidi] = getInstrumentPitchBounds(instrument);
+  const [minMidi, maxMidi] = getPitchBoundsForProfile(profile, tuningId);
   const minPitchIdx = Math.max(0, minMidi - BASIC_PITCH_MIN_MIDI);
   const maxPitchIdx = Math.min(numPitches - 1, maxMidi - BASIC_PITCH_MIN_MIDI);
 
-  const enhancedOnsets = buildInferredOnsets(noteFrames, onsetFrames, totalFrames);
+  const isDistorted = profile === 'guitar-distorted';
+  const isMono = profile === 'bass-mono' || profile === 'vocals-mono';
 
-  const onsetSeedThresh = 0.25;
-  const frameContThresh = 0.22;
-  const minNoteFrames = instrument === 'vocals' ? 5 : 4; // ~46-58ms minimum
-  const maxPolyphony = instrument === 'vocals' ? 1 : instrument === 'bass' ? 2 : 5;
+  // Distorted guitars benefit from less diff-inferred onset boosting so fuzz doesn't double-trigger
+  const enhancedOnsets = buildInferredOnsets(
+    noteFrames,
+    onsetFrames,
+    totalFrames,
+    isDistorted ? 0.52 : 0.85
+  );
+
+  const onsetSeedThresh = isDistorted ? 0.33 : isMono ? 0.27 : 0.24;
+  const frameContThresh = isDistorted ? 0.28 : isMono ? 0.24 : 0.21;
+  const strongSustainedThresh = isDistorted ? 0.52 : 0.42;
+  const reArticulateThresh = isDistorted ? 0.56 : 0.46;
+  const minNoteFrames = isDistorted || isMono ? 5 : 4; // ~46–58ms
+  const maxPolyphony = isMono ? 2 : isDistorted ? 4 : profile === 'piano-poly' ? 7 : 6;
 
   const candidates: TranscribedNote[] = [];
 
@@ -287,7 +472,7 @@ function decodeBasicPitchFramesToNotes(
         onsetVal >= enhancedOnsets[(f + 1) * numPitches + p];
 
       const isStrongSustained =
-        noteVal >= 0.42 &&
+        noteVal >= strongSustainedThresh &&
         noteFrames[(f - 1) * numPitches + p] < frameContThresh;
 
       if (!isOnsetPeak && !isStrongSustained) {
@@ -309,7 +494,7 @@ function decodeBasicPitchFramesToNotes(
         // Re-articulation (new strong onset on same pitch)
         if (
           endFrame - startFrame >= minNoteFrames &&
-          ov >= 0.45 &&
+          ov >= reArticulateThresh &&
           ov > onsetFrames[(endFrame - 1) * numPitches + p] &&
           ov >= (endFrame + 1 < totalFrames ? onsetFrames[(endFrame + 1) * numPitches + p] : 0)
         ) {
@@ -321,7 +506,7 @@ function decodeBasicPitchFramesToNotes(
           if (nv > peakConf) peakConf = nv;
           sumNote += nv;
           endFrame += 1;
-        } else if (gapFrames < 2) {
+        } else if (gapFrames < (isDistorted ? 1 : 2)) {
           gapFrames += 1;
           endFrame += 1;
         } else {
@@ -350,25 +535,36 @@ function decodeBasicPitchFramesToNotes(
     }
   }
 
-  // Sort chronologically and prune simultaneous overtone clutter beyond maxPolyphony
+  // Sort chronologically and prune harmonic overtone clutter
   candidates.sort((a, b) => a.startSec - b.startSec || b.confidence - a.confidence);
   const pruned: TranscribedNote[] = [];
 
   for (const n of candidates) {
     const concurrent = pruned.filter(
       (other) =>
-        other.startSec <= n.startSec + 0.035 &&
+        other.startSec <= n.startSec + 0.04 &&
         other.startSec + other.durationSec > n.startSec + 0.02
     );
 
-    // Suppress weak 1-octave-above harmonic ghost notes when fundamental is much stronger
-    const isWeakOctaveGhost = concurrent.some(
-      (other) =>
-        n.midi === other.midi + 12 &&
-        Math.abs(other.startSec - n.startSec) < 0.05 &&
-        n.confidence < other.confidence * 0.72
-    );
-    if (isWeakOctaveGhost) continue;
+    // Suppress harmonic overtone ghosts caused by string resonance & guitar distortion:
+    // +12 st (2nd harmonic / octave), +19 st (3rd harmonic / octave+5th — huge on distortion!), +24 st (4th harmonic)
+    const isHarmonicGhost = concurrent.some((other) => {
+      const interval = n.midi - other.midi;
+      const closeAttack = Math.abs(other.startSec - n.startSec) < 0.065;
+      if (!closeAttack) return false;
+      if (interval === 12) {
+        return n.confidence < other.confidence * (isDistorted ? 0.86 : 0.72);
+      }
+      if (isDistorted && (interval === 19 || interval === 24)) {
+        return n.confidence < other.confidence * 0.82;
+      }
+      // On distorted guitars, suppress weak semitone clashes (+1 / -1 st) next to a much stronger note
+      if (isDistorted && Math.abs(interval) === 1 && n.confidence < other.confidence * 0.75) {
+        return true;
+      }
+      return false;
+    });
+    if (isHarmonicGhost) continue;
 
     if (concurrent.length >= maxPolyphony) {
       const weakest = concurrent.reduce((min, item) =>
@@ -380,23 +576,33 @@ function decodeBasicPitchFramesToNotes(
     pruned.push(n);
   }
 
-  return pruned;
+  return isMono ? enforceMonophonicNotes(pruned) : pruned;
 }
 
 /**
- * Runs Spotify Basic Pitch (`nmp.onnx`) using Spotify's exact overlap-trim windowing.
+ * Runs Spotify Basic Pitch (`nmp.onnx`) with instrument-specific DSP pre-filtering,
+ * exact overlap-trim windowing, and self-verifying note/onset tensor resolution.
  */
 async function transcribeWithBasicPitchOnnx(
   buffer: AudioBuffer,
-  instrument: InstrumentProfile,
+  profile: ResolvedProfile,
+  tuningId: GuitarTuningId | undefined,
   onProgress?: (p: TranscriptionProgress) => void,
   signal?: AbortSignal
 ): Promise<TranscribedNote[]> {
   const { ort, session } = await getBasicPitchSession(onProgress, signal);
   if (signal?.aborted) throw new DOMException('Trascrizione annullata', 'AbortError');
 
-  onProgress?.({ label: 'Preparazione audio 22.05 kHz per Basic Pitch...', percent: 22 });
-  const mono = await resampleBufferToMono(buffer, BASIC_PITCH_SAMPLE_RATE);
+  onProgress?.({
+    label:
+      profile === 'guitar-distorted'
+        ? 'Pre-filtro EQ Chitarra Distorta (80 Hz–3.5 kHz)...'
+        : profile === 'bass-mono'
+          ? 'Pre-filtro EQ Basso (<880 Hz)...'
+          : 'Preparazione audio 22.05 kHz per Basic Pitch...',
+    percent: 22,
+  });
+  const mono = await preprocessBufferForBasicPitch(buffer, profile);
 
   const padSamples = BASIC_PITCH_HALF_OVERLAP * BASIC_PITCH_HOP_SAMPLES; // 3840
   const padded = new Float32Array(mono.length + padSamples * 2 + BASIC_PITCH_WINDOW_SAMPLES);
@@ -428,8 +634,16 @@ async function transcribeWithBasicPitchOnnx(
     const results = await session.run({ [inputName]: inputTensor });
 
     // Locate note & onset tensors reliably by name or shape ([1, 172, 88])
-    let noteTensor = results['StatefulPartitionedCall:1'] ?? null;
-    let onsetTensor = results['StatefulPartitionedCall:2'] ?? null;
+    let noteTensor =
+      results['StatefulPartitionedCall:1'] ??
+      results['note'] ??
+      results['notes'] ??
+      null;
+    let onsetTensor =
+      results['StatefulPartitionedCall:2'] ??
+      results['onset'] ??
+      results['onsets'] ??
+      null;
 
     if (!noteTensor || !onsetTensor) {
       const eightyEightTensors = session.outputNames
@@ -468,15 +682,31 @@ async function transcribeWithBasicPitchOnnx(
       percent: Math.min(92, pct),
     });
 
-    // Yield every 2 windows so UI remains fluid
     if (w % 2 === 1) {
       await new Promise<void>((r) => window.setTimeout(r, 0));
     }
   }
 
-  onProgress?.({ label: 'Decodifica note e diteggiatura tablatura...', percent: 95 });
-  const raw = decodeBasicPitchFramesToNotes(noteFrames, onsetFrames, totalFrames, instrument);
-  // Trim any trailing silence notes past actual audio duration
+  // Statistical sanity check: sustained note activations always have higher global mean than sparse onsets.
+  // Protects against mirror ONNX exports whose output tensor order is reversed!
+  let noteSum = 0;
+  let onsetSum = 0;
+  const checkStep = Math.max(1, Math.floor(noteFrames.length / 20_000));
+  for (let i = 0; i < noteFrames.length; i += checkStep) {
+    noteSum += noteFrames[i];
+    onsetSum += onsetFrames[i];
+  }
+  const finalNotes = onsetSum > noteSum * 1.45 ? onsetFrames : noteFrames;
+  const finalOnsets = onsetSum > noteSum * 1.45 ? noteFrames : onsetFrames;
+
+  onProgress?.({ label: 'Decodifica note e ottimizzazione Viterbi tablatura...', percent: 95 });
+  const raw = decodeBasicPitchFramesToNotes(
+    finalNotes,
+    finalOnsets,
+    totalFrames,
+    profile,
+    tuningId
+  );
   return raw.filter((n) => n.startSec < buffer.duration);
 }
 
@@ -485,13 +715,14 @@ async function transcribeWithBasicPitchOnnx(
  */
 async function transcribeWithDspFallback(
   buffer: AudioBuffer,
-  instrument: InstrumentProfile,
+  profile: ResolvedProfile,
+  tuningId: GuitarTuningId | undefined,
   onProgress?: (p: TranscriptionProgress) => void
 ): Promise<TranscribedNote[]> {
   onProgress?.({ label: 'Analisi intonazione DSP offline...', percent: 30 });
-  const sr = 22050;
-  const mono = await resampleBufferToMono(buffer, sr);
-  const [minMidi, maxMidi] = getInstrumentPitchBounds(instrument);
+  const sr = BASIC_PITCH_SAMPLE_RATE;
+  const mono = await preprocessBufferForBasicPitch(buffer, profile);
+  const [minMidi, maxMidi] = getPitchBoundsForProfile(profile, tuningId);
   const hop = 512;
   const winSize = 2048;
   const frameSec = hop / sr;
@@ -575,24 +806,53 @@ async function transcribeWithDspFallback(
 }
 
 /**
- * Multi-band / sub-stem percussion onset detector for isolated Drums stem.
+ * 6-Piece Multi-Band / Sub-Stem Drum Onset & Decay Transcriber:
+ * Kick, Snare, Tom (165 Hz tonal body), Closed Hi-Hat, Open Hi-Hat (sustained >130ms), and Crash (>240ms + loud).
  */
 async function transcribeDrumStem(
   track: SeparatedTrack,
   targetId: StemId,
   onProgress?: (p: TranscriptionProgress) => void
 ): Promise<TranscribedNote[]> {
-  onProgress?.({ label: 'Analisi transienti batteria (Cassa, Rullante, Piatti)...', percent: 35 });
+  onProgress?.({ label: 'Analisi transienti batteria 6 pezzi (Cassa, Rullante, Tom, Piatti)...', percent: 35 });
 
   const sr = 22050;
   const hasSubStems = Boolean(track.stems.kick && track.stems.snare && track.stems.hihat);
+  const hop = 256;
+  const hopSec = hop / sr;
+
+  const extractRmsEnv = (mono: Float32Array): Float32Array => {
+    const frames = Math.floor(mono.length / hop);
+    const env = new Float32Array(frames);
+    for (let f = 0; f < frames; f++) {
+      let s = 0;
+      const off = f * hop;
+      for (let i = 0; i < hop; i++) {
+        const v = mono[off + i];
+        s += v * v;
+      }
+      env[f] = Math.sqrt(s / hop);
+    }
+    return env;
+  };
+
+  const measureSustainFrames = (env: Float32Array, peakIdx: number, maxLook: number): number => {
+    const peakVal = env[peakIdx] || 1e-6;
+    const thresh = peakVal * 0.28;
+    let count = 0;
+    for (let k = peakIdx + 1; k < Math.min(env.length, peakIdx + maxLook); k++) {
+      if (env[k] >= thresh) count += 1;
+      else break;
+    }
+    return count;
+  };
 
   const detectBandPeaks = (
     env: Float32Array,
-    hopSec: number,
     piece: DrumPiece,
     minSpacingSec: number,
-    thresholdFactor: number
+    thresholdFactor: number,
+    classifyCymbalDecay = false
   ): TranscribedNote[] => {
     const n = env.length;
     if (n < 6) return [];
@@ -633,15 +893,28 @@ async function transcribeDrumStem(
         if (sec - lastHitSec < minSpacingSec) continue;
         lastHitSec = sec;
 
+        let resolvedPiece: DrumPiece = piece;
+        if (classifyCymbalDecay) {
+          const sustainFrames = measureSustainFrames(env, i, 32);
+          const sustainSec = sustainFrames * hopSec;
+          if (normStrength > 0.78 && sustainSec >= 0.18) {
+            resolvedPiece = 'crash';
+          } else if (sustainSec >= 0.12) {
+            resolvedPiece = 'openhat';
+          } else {
+            resolvedPiece = 'hihat';
+          }
+        }
+
         const conf = Math.min(
           1,
           Math.max(0.25, normStrength * 0.65 + Math.min(1, ratio / 4.2) * 0.35)
         );
-        const meta = DRUM_PIECE_META[piece];
+        const meta = DRUM_PIECE_META[resolvedPiece];
         hits.push({
           id: nextNoteId('drm'),
           midi: meta.midi,
-          drumPiece: piece,
+          drumPiece: resolvedPiece,
           startSec: sec,
           durationSec: 0.12,
           velocity: Math.min(1, Math.max(0.35, normStrength)),
@@ -650,24 +923,6 @@ async function transcribeDrumStem(
       }
     }
     return hits;
-  };
-
-  const hop = 256;
-  const hopSec = hop / sr;
-
-  const extractRmsEnv = (mono: Float32Array): Float32Array => {
-    const frames = Math.floor(mono.length / hop);
-    const env = new Float32Array(frames);
-    for (let f = 0; f < frames; f++) {
-      let s = 0;
-      const off = f * hop;
-      for (let i = 0; i < hop; i++) {
-        const v = mono[off + i];
-        s += v * v;
-      }
-      env[f] = Math.sqrt(s / hop);
-    }
-    return env;
   };
 
   const filterBufferMono = async (
@@ -695,49 +950,46 @@ async function transcribeDrumStem(
 
   if (targetId === 'kick' && track.stems.kick) {
     const env = extractRmsEnv(await resampleBufferToMono(track.stems.kick, sr));
-    allHits.push(...detectBandPeaks(env, hopSec, 'kick', 0.11, 1.55));
+    allHits.push(...detectBandPeaks(env, 'kick', 0.1, 1.55));
   } else if (targetId === 'snare' && track.stems.snare) {
     const env = extractRmsEnv(await resampleBufferToMono(track.stems.snare, sr));
-    allHits.push(...detectBandPeaks(env, hopSec, 'snare', 0.11, 1.6));
+    allHits.push(...detectBandPeaks(env, 'snare', 0.1, 1.6));
   } else if (targetId === 'hihat' && track.stems.hihat) {
     const env = extractRmsEnv(await resampleBufferToMono(track.stems.hihat, sr));
-    allHits.push(...detectBandPeaks(env, hopSec, 'hihat', 0.085, 1.45));
+    allHits.push(...detectBandPeaks(env, 'hihat', 0.08, 1.45, true));
   } else if (hasSubStems && targetId === 'drums') {
     const [kickMono, snareMono, cymMono] = await Promise.all([
       resampleBufferToMono(track.stems.kick!, sr),
       resampleBufferToMono(track.stems.snare!, sr),
       resampleBufferToMono(track.stems.hihat!, sr),
     ]);
-    onProgress?.({ label: 'Rilevamento colpi Cassa, Rullante e Hi-Hat...', percent: 72 });
-    allHits.push(...detectBandPeaks(extractRmsEnv(kickMono), hopSec, 'kick', 0.11, 1.55));
-    allHits.push(...detectBandPeaks(extractRmsEnv(snareMono), hopSec, 'snare', 0.12, 1.65));
-    const cymHits = detectBandPeaks(extractRmsEnv(cymMono), hopSec, 'hihat', 0.085, 1.45);
-    for (const h of cymHits) {
-      if (h.velocity > 0.86) {
-        h.drumPiece = 'crash';
-        h.midi = DRUM_PIECE_META.crash.midi;
-      }
-    }
-    allHits.push(...cymHits);
+    onProgress?.({ label: 'Classificazione Cassa, Rullante, Hi-Hat e Crash...', percent: 72 });
+    allHits.push(...detectBandPeaks(extractRmsEnv(kickMono), 'kick', 0.1, 1.55));
+    allHits.push(...detectBandPeaks(extractRmsEnv(snareMono), 'snare', 0.11, 1.65));
+    allHits.push(...detectBandPeaks(extractRmsEnv(cymMono), 'hihat', 0.08, 1.45, true));
   } else {
     const drumBuf = track.stems.drums ?? track.stems[targetId];
     if (!drumBuf) return [];
-    const [lowMono, midMono, highMono] = await Promise.all([
-      filterBufferMono(drumBuf, 'lowpass', 125, 0.9),
-      filterBufferMono(drumBuf, 'bandpass', 240, 1.3),
+    const [lowMono, tomMono, snareSnapMono, highMono] = await Promise.all([
+      filterBufferMono(drumBuf, 'lowpass', 115, 0.9),
+      filterBufferMono(drumBuf, 'bandpass', 165, 2.2),
+      filterBufferMono(drumBuf, 'bandpass', 950, 1.1),
       filterBufferMono(drumBuf, 'highpass', 5800, 0.8),
     ]);
-    onProgress?.({ label: 'Classificazione colpi batteria...', percent: 75 });
-    allHits.push(...detectBandPeaks(extractRmsEnv(lowMono), hopSec, 'kick', 0.11, 1.6));
-    allHits.push(...detectBandPeaks(extractRmsEnv(midMono), hopSec, 'snare', 0.13, 1.85));
-    const hiHits = detectBandPeaks(extractRmsEnv(highMono), hopSec, 'hihat', 0.085, 1.5);
-    for (const h of hiHits) {
-      if (h.velocity > 0.88) {
-        h.drumPiece = 'crash';
-        h.midi = DRUM_PIECE_META.crash.midi;
-      }
-    }
-    allHits.push(...hiHits);
+    onProgress?.({ label: 'Classificazione 6 pezzi batteria...', percent: 75 });
+    const kickHits = detectBandPeaks(extractRmsEnv(lowMono), 'kick', 0.1, 1.6);
+    const snareHits = detectBandPeaks(extractRmsEnv(snareSnapMono), 'snare', 0.12, 1.85);
+    const rawTomHits = detectBandPeaks(extractRmsEnv(tomMono), 'tom', 0.14, 2.05);
+
+    // Keep Tom hits only where neither Kick nor Snare fired within ±45ms (eliminates false tom bleed!)
+    const tomHits = rawTomHits.filter(
+      (t) =>
+        !kickHits.some((k) => Math.abs(k.startSec - t.startSec) < 0.045) &&
+        !snareHits.some((s) => Math.abs(s.startSec - t.startSec) < 0.045)
+    );
+    const cymHits = detectBandPeaks(extractRmsEnv(highMono), 'hihat', 0.08, 1.5, true);
+
+    allHits.push(...kickHits, ...snareHits, ...tomHits, ...cymHits);
   }
 
   allHits.sort((a, b) => a.startSec - b.startSec);
@@ -745,95 +997,263 @@ async function transcribeDrumStem(
   return allHits;
 }
 
+interface TabStateCandidate {
+  assignments: Array<{ string: number; fret: number; midi: number }>;
+  anchorFret: number;
+  avgString: number;
+  intrinsicCost: number;
+}
+
 /**
- * Ergonomic Guitar / Bass Tablature Solver
- * Assigns optimal (string, fret) positions minimizing hand movement while preventing string collisions on chords.
+ * Generates playable candidate (string, fret) fingerings for a single note or simultaneous chord.
+ */
+function buildChordFingeringCandidates(
+  chord: TranscribedNote[],
+  openMidi: number[],
+  maxFret: number,
+  zoneSpec: { centerFret: number; minFret: number; maxFret: number }
+): TabStateCandidate[] {
+  const lowestOpen = openMidi[openMidi.length - 1];
+  const highestPossible = openMidi[0] + maxFret;
+  const clampedNotes = chord.map((n) => {
+    let m = n.midi;
+    while (m < lowestOpen) m += 12;
+    while (m > highestPossible) m -= 12;
+    return m;
+  });
+
+  // Single note: every valid (string, fret) pair on the fretboard
+  if (clampedNotes.length === 1) {
+    const midi = clampedNotes[0];
+    const out: TabStateCandidate[] = [];
+    for (let sIdx = 0; sIdx < openMidi.length; sIdx++) {
+      const fret = midi - openMidi[sIdx];
+      if (fret < 0 || fret > maxFret) continue;
+      const stringNum = sIdx + 1;
+
+      const outsideZonePenalty =
+        fret === 0
+          ? zoneSpec.minFret > 0
+            ? 3.2
+            : 0.4
+          : fret < zoneSpec.minFret
+            ? (zoneSpec.minFret - fret) * 2.2
+            : fret > zoneSpec.maxFret
+              ? (fret - zoneSpec.maxFret) * 2.2
+              : Math.abs(fret - zoneSpec.centerFret) * 0.25;
+
+      const highFretPenalty = fret > 15 ? (fret - 15) * 0.7 : 0;
+      out.push({
+        assignments: [{ string: stringNum, fret, midi }],
+        anchorFret: fret === 0 ? Math.min(3, zoneSpec.centerFret) : fret,
+        avgString: stringNum,
+        intrinsicCost: outsideZonePenalty + highFretPenalty + fret * 0.04,
+      });
+    }
+    return out.length > 0
+      ? out
+      : [
+          {
+            assignments: [{ string: 1, fret: 0, midi: clampedNotes[0] }],
+            anchorFret: 0,
+            avgString: 1,
+            intrinsicCost: 10,
+          },
+        ];
+  }
+
+  // Multi-note chord (up to 6 notes): search up to 14 compact playable fingerings across fretboard anchors
+  const perNoteOpts: Array<Array<{ string: number; fret: number; midi: number }>> =
+    clampedNotes.map((midi) => {
+      const list: Array<{ string: number; fret: number; midi: number }> = [];
+      for (let sIdx = 0; sIdx < openMidi.length; sIdx++) {
+        const fret = midi - openMidi[sIdx];
+        if (fret >= 0 && fret <= maxFret) {
+          list.push({ string: sIdx + 1, fret, midi });
+        }
+      }
+      return list;
+    });
+
+  const candidates: TabStateCandidate[] = [];
+  const usedStrings = new Set<number>();
+  const current: Array<{ string: number; fret: number; midi: number }> = [];
+
+  const dfs = (idx: number, minF: number, maxF: number) => {
+    if (candidates.length >= 24) return;
+    if (idx === perNoteOpts.length) {
+      const fretted = current.filter((c) => c.fret > 0);
+      const span = fretted.length > 1 ? maxF - minF : 0;
+      if (span > 5) return; // unplayable >5-fret hand stretch
+      const anchor =
+        fretted.length > 0
+          ? fretted.reduce((s, c) => s + c.fret, 0) / fretted.length
+          : 0;
+      const avgStr = current.reduce((s, c) => s + c.string, 0) / current.length;
+      const zonePenalty =
+        anchor < zoneSpec.minFret
+          ? (zoneSpec.minFret - anchor) * 2.0
+          : anchor > zoneSpec.maxFret
+            ? (anchor - zoneSpec.maxFret) * 2.0
+            : Math.abs(anchor - zoneSpec.centerFret) * 0.25;
+
+      candidates.push({
+        assignments: current.map((c) => ({ ...c })),
+        anchorFret: anchor,
+        avgString: avgStr,
+        intrinsicCost: zonePenalty + span * 1.1 + anchor * 0.05,
+      });
+      return;
+    }
+
+    for (const opt of perNoteOpts[idx]) {
+      if (usedStrings.has(opt.string)) continue;
+      const nextMin = opt.fret > 0 ? Math.min(minF, opt.fret) : minF;
+      const nextMax = opt.fret > 0 ? Math.max(maxF, opt.fret) : maxF;
+      if (nextMax >= 0 && nextMin <= maxFret && nextMax - nextMin > 5) continue;
+
+      usedStrings.add(opt.string);
+      current.push(opt);
+      dfs(idx + 1, nextMin, nextMax);
+      current.pop();
+      usedStrings.delete(opt.string);
+    }
+  };
+
+  dfs(0, maxFret + 1, -1);
+
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => a.intrinsicCost - b.intrinsicCost);
+    return candidates.slice(0, 10);
+  }
+
+  // Fallback greedy assignment if chord has >6 notes or extreme spread
+  const fallbackUsed = new Set<number>();
+  const fallbackAssign: Array<{ string: number; fret: number; midi: number }> = [];
+  for (let idx = 0; idx < perNoteOpts.length; idx++) {
+    const pick =
+      perNoteOpts[idx].find((o) => !fallbackUsed.has(o.string)) ??
+      perNoteOpts[idx][0] ?? { string: 1, fret: 0, midi: clampedNotes[idx] };
+    fallbackUsed.add(pick.string);
+    fallbackAssign.push(pick);
+  }
+  return [
+    {
+      assignments: fallbackAssign,
+      anchorFret:
+        fallbackAssign.reduce((s, a) => s + a.fret, 0) / Math.max(1, fallbackAssign.length),
+      avgString:
+        fallbackAssign.reduce((s, a) => s + a.string, 0) / Math.max(1, fallbackAssign.length),
+      intrinsicCost: 6,
+    },
+  ];
+}
+
+/**
+ * Viterbi Dynamic Programming Guitar / Bass Tablature Solver
+ * Globally minimizes left-hand position shifts, awkward string jumps, and unplayable stretches
+ * across the entire phrase while respecting the user's preferred fretboard zone!
  */
 export function assignErgonomicTabPositions(
   notes: TranscribedNote[],
-  tuningId: GuitarTuningId
+  tuningId: GuitarTuningId,
+  zone: FretboardZone = 'auto'
 ): TranscribedNote[] {
+  if (notes.length === 0) return [];
   const tuning = GUITAR_TUNINGS[tuningId];
   const openMidi = tuning.openMidi;
   const maxFret = tuning.maxFret;
+  const zoneSpec =
+    FRETBOARD_ZONE_OPTIONS.find((z) => z.id === zone) ?? FRETBOARD_ZONE_OPTIONS[0];
 
   const sorted = [...notes].sort((a, b) => a.startSec - b.startSec || a.midi - b.midi);
-  let handAnchorFret = 4;
-  const result: TranscribedNote[] = [];
 
+  // Group simultaneous notes (<= 40ms apart) into chord events
+  const events: TranscribedNote[][] = [];
   let i = 0;
   while (i < sorted.length) {
     const groupStart = sorted[i].startSec;
-    const chord: TranscribedNote[] = [sorted[i]];
+    const group: TranscribedNote[] = [sorted[i]];
     let j = i + 1;
     while (j < sorted.length && sorted[j].startSec - groupStart <= 0.04) {
-      chord.push(sorted[j]);
+      group.push(sorted[j]);
       j += 1;
     }
-
-    const usedStrings = new Set<number>();
-    let chordFretSum = 0;
-    let chordFrettedCount = 0;
-
-    const orderedChord = [...chord].sort((a, b) => a.midi - b.midi);
-    for (const n of orderedChord) {
-      let midi = n.midi;
-      const lowestOpen = openMidi[openMidi.length - 1];
-      const highestPossible = openMidi[0] + maxFret;
-      while (midi < lowestOpen) midi += 12;
-      while (midi > highestPossible) midi -= 12;
-
-      let bestString = -1;
-      let bestFret = 0;
-      let bestCost = Infinity;
-
-      for (let sIdx = 0; sIdx < openMidi.length; sIdx++) {
-        const stringNum = sIdx + 1;
-        if (usedStrings.has(stringNum)) continue;
-        const fret = midi - openMidi[sIdx];
-        if (fret < 0 || fret > maxFret) continue;
-
-        const dist =
-          fret === 0
-            ? Math.abs(handAnchorFret - 2) * 0.45
-            : Math.abs(fret - handAnchorFret);
-        const highFretPenalty = fret > 14 ? (fret - 14) * 1.4 : 0;
-        const cost = dist + highFretPenalty + fret * 0.06;
-
-        if (cost < bestCost) {
-          bestCost = cost;
-          bestString = stringNum;
-          bestFret = fret;
-        }
-      }
-
-      if (bestString === -1) {
-        for (let sIdx = 0; sIdx < openMidi.length; sIdx++) {
-          const fret = midi - openMidi[sIdx];
-          if (fret >= 0 && fret <= maxFret) {
-            bestString = sIdx + 1;
-            bestFret = fret;
-            break;
-          }
-        }
-      }
-
-      if (bestString > 0) {
-        usedStrings.add(bestString);
-        if (bestFret > 0) {
-          chordFretSum += bestFret;
-          chordFrettedCount += 1;
-        }
-        result.push({ ...n, midi, string: bestString, fret: bestFret });
-      } else {
-        result.push({ ...n, midi, string: 1, fret: 0 });
-      }
-    }
-
-    if (chordFrettedCount > 0) {
-      handAnchorFret = handAnchorFret * 0.35 + (chordFretSum / chordFrettedCount) * 0.65;
-    }
+    events.push(group);
     i = j;
+  }
+
+  const allCandidates: TabStateCandidate[][] = events.map((ev) =>
+    buildChordFingeringCandidates(ev, openMidi, maxFret, zoneSpec)
+  );
+
+  // Forward Viterbi pass
+  const dpCosts: number[][] = allCandidates.map((cands) => new Array(cands.length).fill(Infinity));
+  const backPtr: number[][] = allCandidates.map((cands) => new Array(cands.length).fill(0));
+
+  for (let s = 0; s < allCandidates[0].length; s++) {
+    dpCosts[0][s] = allCandidates[0][s].intrinsicCost;
+  }
+
+  for (let t = 1; t < events.length; t++) {
+    const prevTime = events[t - 1][0].startSec;
+    const curTime = events[t][0].startSec;
+    // Long pauses (>0.9s) allow freer hand repositioning
+    const shiftWeight = curTime - prevTime > 0.9 ? 0.35 : 1.0;
+
+    const prevCands = allCandidates[t - 1];
+    const curCands = allCandidates[t];
+
+    for (let c = 0; c < curCands.length; c++) {
+      let bestCost = Infinity;
+      let bestPrev = 0;
+
+      for (let p = 0; p < prevCands.length; p++) {
+        const fretShift = Math.abs(curCands[c].anchorFret - prevCands[p].anchorFret);
+        const stringJump = Math.abs(curCands[c].avgString - prevCands[p].avgString);
+        const transCost = (fretShift * 1.15 + stringJump * 0.35) * shiftWeight;
+        const total = dpCosts[t - 1][p] + transCost + curCands[c].intrinsicCost;
+        if (total < bestCost) {
+          bestCost = total;
+          bestPrev = p;
+        }
+      }
+
+      dpCosts[t][c] = bestCost;
+      backPtr[t][c] = bestPrev;
+    }
+  }
+
+  // Backtrack optimal state sequence
+  const chosenIdx = new Array<number>(events.length).fill(0);
+  let lastBest = 0;
+  let lastMin = Infinity;
+  const lastRow = dpCosts[events.length - 1];
+  for (let c = 0; c < lastRow.length; c++) {
+    if (lastRow[c] < lastMin) {
+      lastMin = lastRow[c];
+      lastBest = c;
+    }
+  }
+  chosenIdx[events.length - 1] = lastBest;
+  for (let t = events.length - 1; t > 0; t--) {
+    chosenIdx[t - 1] = backPtr[t][chosenIdx[t]];
+  }
+
+  // Map chosen (string, fret) back onto TranscribedNote[]
+  const result: TranscribedNote[] = [];
+  for (let t = 0; t < events.length; t++) {
+    const ev = events[t];
+    const state = allCandidates[t][chosenIdx[t]];
+    for (let k = 0; k < ev.length; k++) {
+      const assign = state.assignments[k] ?? state.assignments[0];
+      result.push({
+        ...ev[k],
+        midi: assign.midi,
+        string: assign.string,
+        fret: assign.fret,
+      });
+    }
   }
 
   return result;
@@ -863,13 +1283,14 @@ export function moveNoteToAdjacentString(
 }
 
 /**
- * Filters raw candidate notes by real-time sensitivity (0.25..0.85) and assigns ergonomic tab positions.
+ * Filters raw candidate notes by real-time sensitivity (0.25..0.85) and assigns Viterbi ergonomic tab positions.
  */
 export function filterNotesBySensitivity(
   rawCandidates: TranscribedNote[],
   sensitivity: number,
   instrument: InstrumentProfile,
-  tuningId: GuitarTuningId
+  tuningId: GuitarTuningId,
+  zone: FretboardZone = 'auto'
 ): TranscribedNote[] {
   const cutoff = Math.max(0.22, Math.min(0.86, 1.05 - sensitivity));
   const filtered = rawCandidates
@@ -877,7 +1298,7 @@ export function filterNotesBySensitivity(
     .map((n) => ({ ...n }));
 
   if (instrument === 'guitar' || instrument === 'bass') {
-    return assignErgonomicTabPositions(filtered, tuningId);
+    return assignErgonomicTabPositions(filtered, tuningId, zone);
   }
   return filtered;
 }
@@ -893,23 +1314,38 @@ export async function transcribeStemToTrack(params: {
   ctx: AudioContext;
   sensitivity: number;
   tuningId?: GuitarTuningId;
+  styleProfile?: TranscriptionStyleProfile;
+  fretboardZone?: FretboardZone;
   onProgress?: (p: TranscriptionProgress) => void;
   signal?: AbortSignal;
 }): Promise<TranscribedTrackData> {
-  const { track, targetId, label, color, ctx, sensitivity, onProgress, signal } = params;
+  const {
+    track,
+    targetId,
+    label,
+    color,
+    ctx,
+    sensitivity,
+    styleProfile = 'auto',
+    fretboardZone = 'auto',
+    onProgress,
+    signal,
+  } = params;
   const instrument: InstrumentProfile =
     targetId === 'mix' ? 'piano' : stemIdToInstrument(targetId);
   const tuningId = params.tuningId ?? defaultTuningForInstrument(instrument);
 
   if (instrument === 'drums' && targetId !== 'mix') {
     const raw = await transcribeDrumStem(track, targetId, onProgress);
-    const filtered = filterNotesBySensitivity(raw, sensitivity, instrument, tuningId);
+    const filtered = filterNotesBySensitivity(raw, sensitivity, instrument, tuningId, fretboardZone);
     return {
       id: targetId,
       label,
       color,
       instrument,
       engineUsed: 'drum-onset-dsp',
+      styleProfile,
+      fretboardZone,
       tuningId,
       notes: filtered,
       rawCandidateNotes: raw,
@@ -925,13 +1361,15 @@ export async function transcribeStemToTrack(params: {
     throw new Error(`Audio non disponibile per la traccia ${label}.`);
   }
 
+  const resolvedProfile = resolveEffectiveProfile(instrument, styleProfile, audioBuffer);
   let rawCandidates: TranscribedNote[];
   let engineUsed: TranscribedTrackData['engineUsed'] = 'basic-pitch-onnx';
 
   try {
     rawCandidates = await transcribeWithBasicPitchOnnx(
       audioBuffer,
-      instrument,
+      resolvedProfile,
+      tuningId,
       onProgress,
       signal
     );
@@ -939,10 +1377,21 @@ export async function transcribeStemToTrack(params: {
     if (err instanceof DOMException && err.name === 'AbortError') throw err;
     console.warn('[StemForge Transcription] Basic Pitch ONNX non disponibile, uso fallback DSP:', err);
     engineUsed = 'polyphonic-dsp';
-    rawCandidates = await transcribeWithDspFallback(audioBuffer, instrument, onProgress);
+    rawCandidates = await transcribeWithDspFallback(
+      audioBuffer,
+      resolvedProfile,
+      tuningId,
+      onProgress
+    );
   }
 
-  const filtered = filterNotesBySensitivity(rawCandidates, sensitivity, instrument, tuningId);
+  const filtered = filterNotesBySensitivity(
+    rawCandidates,
+    sensitivity,
+    instrument,
+    tuningId,
+    fretboardZone
+  );
   onProgress?.({ label: `Trascrizione ${label} completata`, percent: 100 });
 
   return {
@@ -951,6 +1400,8 @@ export async function transcribeStemToTrack(params: {
     color,
     instrument,
     engineUsed,
+    styleProfile: resolvedProfile,
+    fretboardZone,
     tuningId,
     notes: filtered,
     rawCandidateNotes: rawCandidates,

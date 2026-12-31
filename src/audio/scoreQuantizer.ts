@@ -92,6 +92,48 @@ function decomposeStepsToDurations(
   return chunks;
 }
 
+function pushBeatAlignedRests(params: {
+  slots: QuantizedSlot[];
+  startStep: number;
+  endStep: number;
+  stepsPerBeat: number;
+  mStart: number;
+  sixteenthSec: number;
+}): void {
+  const { slots, startStep, endStep, stepsPerBeat, mStart, sixteenthSec } = params;
+  let cursor = startStep;
+  const safeBeat = Math.max(2, stepsPerBeat);
+
+  while (cursor < endStep) {
+    const rem = endStep - cursor;
+    // If cursor is off-beat and gap crosses the next beat boundary, fill up to the beat first
+    const offsetInBeat = cursor % safeBeat;
+    let chunkSize = rem;
+    if (offsetInBeat !== 0 && cursor + (safeBeat - offsetInBeat) < endStep) {
+      chunkSize = safeBeat - offsetInBeat;
+    } else if (offsetInBeat === 0 && rem > safeBeat && rem % safeBeat !== 0) {
+      // Keep whole beats grouped before any fractional tail
+      chunkSize = Math.floor(rem / safeBeat) * safeBeat;
+    }
+
+    const parts = decomposeStepsToDurations(chunkSize);
+    for (const rp of parts) {
+      slots.push({
+        step: cursor,
+        stepLength: rp.sixteenths,
+        vexDuration: `${rp.vexBase}${rp.dotted ? 'd' : ''}r`,
+        xmlType: rp.xmlType,
+        dotted: rp.dotted,
+        isRest: true,
+        startSec: mStart + cursor * sixteenthSec,
+        endSec: mStart + (cursor + rp.sixteenths) * sixteenthSec,
+        notes: [],
+      });
+      cursor += rp.sixteenths;
+    }
+  }
+}
+
 /**
  * Quantizes notes (and optional vocal lyrics) into full, exact-tick measures.
  */
@@ -121,6 +163,7 @@ export function quantizeTrackToMeasures(params: {
     4,
     Math.round(beatsPerMeasure * (16 / beatUnit))
   );
+  const stepsPerBeat = Math.max(2, Math.round(16 / beatUnit));
   const sixteenthSec = measureSec / sixteenthsPerMeasure;
 
   // Snap stride in 16th units: 1/4 -> 4, 1/8 -> 2, 1/16 -> 1
@@ -212,33 +255,32 @@ export function quantizeTrackToMeasures(params: {
         const nextStep =
           idx + 1 < occupiedSteps.length ? occupiedSteps[idx + 1] : sixteenthsPerMeasure;
 
-        // Fill leading rest gap before eventStep
+        // Fill leading rest gap before eventStep using clean beat boundaries
         if (eventStep > cursor) {
-          const restParts = decomposeStepsToDurations(eventStep - cursor);
-          for (const rp of restParts) {
-            slots.push({
-              step: cursor,
-              stepLength: rp.sixteenths,
-              vexDuration: `${rp.vexBase}${rp.dotted ? 'd' : ''}r`,
-              xmlType: rp.xmlType,
-              dotted: rp.dotted,
-              isRest: true,
-              startSec: mStart + cursor * sixteenthSec,
-              endSec: mStart + (cursor + rp.sixteenths) * sixteenthSec,
-              notes: [],
-            });
-            cursor += rp.sixteenths;
-          }
+          pushBeatAlignedRests({
+            slots,
+            startStep: cursor,
+            endStep: eventStep,
+            stepsPerBeat,
+            mStart,
+            sixteenthSec,
+          });
+          cursor = eventStep;
         }
 
         const chordNotes = buckets.get(`${m}:${eventStep}`) ?? [];
         const maxAvailable = Math.max(1, nextStep - eventStep);
         const avgDurSec =
           chordNotes.reduce((s, n) => s + n.durationSec, 0) / Math.max(1, chordNotes.length);
-        const desiredSteps = Math.max(
+        let desiredSteps = Math.max(
           gridStride,
           Math.min(maxAvailable, Math.round(avgDurSec / sixteenthSec))
         );
+
+        // Snap legato notes cleanly to nextStep when only 1 tiny leftover step remains (avoids messy 1/16 rests!)
+        if (maxAvailable - desiredSteps === 1 && desiredSteps >= 2 && avgDurSec / sixteenthSec >= maxAvailable - 1.35) {
+          desiredSteps = maxAvailable;
+        }
 
         // Pick largest clean single duration <= desiredSteps
         const noteParts = decomposeStepsToDurations(desiredSteps);
@@ -260,23 +302,16 @@ export function quantizeTrackToMeasures(params: {
         cursor = eventStep + primary.sixteenths;
       }
 
-      // Fill trailing rest until end of measure
+      // Fill trailing rest until end of measure using clean beat boundaries
       if (cursor < sixteenthsPerMeasure) {
-        const restParts = decomposeStepsToDurations(sixteenthsPerMeasure - cursor);
-        for (const rp of restParts) {
-          slots.push({
-            step: cursor,
-            stepLength: rp.sixteenths,
-            vexDuration: `${rp.vexBase}${rp.dotted ? 'd' : ''}r`,
-            xmlType: rp.xmlType,
-            dotted: rp.dotted,
-            isRest: true,
-            startSec: mStart + cursor * sixteenthSec,
-            endSec: mStart + (cursor + rp.sixteenths) * sixteenthSec,
-            notes: [],
-          });
-          cursor += rp.sixteenths;
-        }
+        pushBeatAlignedRests({
+          slots,
+          startStep: cursor,
+          endStep: sixteenthsPerMeasure,
+          stepsPerBeat,
+          mStart,
+          sixteenthSec,
+        });
       }
     }
 

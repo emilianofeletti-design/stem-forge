@@ -2410,10 +2410,15 @@ export default function App() {
                         track={track}
                         stemControls={stemControls}
                         clickSettings={clickSettings}
+                        clickGenerated={clickGenerated}
                         currentTime={currentTime}
                         isPlaying={isPlaying}
                         ensureAudioContext={() => engine.ensureContext()}
                         onSeek={handleSeek}
+                        onEnsureBeatGrid={async () => {
+                          await generateClickFromDrums(false);
+                        }}
+                        onUpdateClickSettings={handleUpdateClick}
                         isMaximized={isScoreMaximized}
                         onToggleMaximized={() => setScoreFocusMode((v) => !v)}
                       />

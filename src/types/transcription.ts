@@ -80,6 +80,42 @@ export type QuantizeGrid = 4 | 8 | 16;
 
 export type ScoreViewMode = 'both' | 'tab' | 'staff';
 
+export type TranscriptionStyleProfile =
+  | 'auto'
+  | 'guitar-distorted'
+  | 'guitar-clean'
+  | 'bass-mono'
+  | 'vocals-mono'
+  | 'piano-poly';
+
+export type FretboardZone = 'auto' | 'low' | 'mid' | 'high';
+
+export const TRANSCRIPTION_PROFILE_OPTIONS: Array<{
+  id: TranscriptionStyleProfile;
+  label: string;
+  hint: string;
+}> = [
+  { id: 'auto', label: 'Auto (per strumento)', hint: 'Sceglie filtro EQ e soglie ideali per la traccia' },
+  { id: 'guitar-distorted', label: 'Chitarra Distorta / Metal', hint: 'Taglia fizz e armonici fantasma (+12/+19 st) da overdrive' },
+  { id: 'guitar-clean', label: 'Chitarra Pulita / Acustica', hint: 'Massima sensibilità su arpeggi, fingerstyle e accordi puliti' },
+  { id: 'bass-mono', label: 'Basso Monofonico', hint: 'Filtro <850 Hz e linea singola pulita senza accordi fantasma' },
+  { id: 'vocals-mono', label: 'Voce Monofonica', hint: 'Isola la melodia vocale principale eliminando note doppie' },
+  { id: 'piano-poly', label: 'Piano / Polifonico', hint: 'Ampia estensione e polifonia fino a 7 note simultanee' },
+];
+
+export const FRETBOARD_ZONE_OPTIONS: Array<{
+  id: FretboardZone;
+  label: string;
+  centerFret: number;
+  minFret: number;
+  maxFret: number;
+}> = [
+  { id: 'auto', label: 'Manico: Libero', centerFret: 5, minFret: 0, maxFret: 22 },
+  { id: 'low', label: 'Tasti 0–5', centerFret: 2.5, minFret: 0, maxFret: 6 },
+  { id: 'mid', label: 'Tasti 5–12', centerFret: 8, minFret: 4, maxFret: 13 },
+  { id: 'high', label: 'Tasti 12–22', centerFret: 15, minFret: 11, maxFret: 22 },
+];
+
 export interface TranscribedNote {
   id: string;
   /** Standard MIDI pitch (21..108) or GM drum note (36, 38, 42, 45, 46, 49) */
@@ -110,6 +146,8 @@ export interface TranscribedTrackData {
   color: string;
   instrument: InstrumentProfile;
   engineUsed: 'basic-pitch-onnx' | 'drum-onset-dsp' | 'polyphonic-dsp' | 'manual';
+  styleProfile?: TranscriptionStyleProfile;
+  fretboardZone?: FretboardZone;
   tuningId: GuitarTuningId;
   /** Currently visible & user-edited notes */
   notes: TranscribedNote[];

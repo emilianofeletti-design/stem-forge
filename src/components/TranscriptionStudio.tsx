@@ -25,14 +25,18 @@ import type {
   SeparatedTrack,
   StemControlState,
   StemId,
+  TimeSignature,
 } from '../types/audio';
 import {
   DRUM_PIECE_META,
+  FRETBOARD_ZONE_OPTIONS,
   GUITAR_TUNINGS,
+  TRANSCRIPTION_PROFILE_OPTIONS,
   defaultTuningForInstrument,
   midiToNoteName,
   stemIdToInstrument,
   type DrumPiece,
+  type FretboardZone,
   type GuitarTuningId,
   type LyricWord,
   type QuantizeGrid,
@@ -40,6 +44,7 @@ import {
   type TranscribedNote,
   type TranscribedTrackData,
   type TranscriptionProgress,
+  type TranscriptionStyleProfile,
 } from '../types/transcription';
 import {
   assignErgonomicTabPositions,
@@ -68,10 +73,13 @@ interface TranscriptionStudioProps {
   track: SeparatedTrack;
   stemControls: Record<StemId, StemControlState>;
   clickSettings: ClickSettings;
+  clickGenerated?: boolean;
   currentTime: number;
   isPlaying: boolean;
   ensureAudioContext: () => AudioContext;
   onSeek: (sec: number) => void;
+  onEnsureBeatGrid?: () => Promise<void>;
+  onUpdateClickSettings?: (patch: Partial<ClickSettings>) => void;
   isMaximized?: boolean;
   onToggleMaximized?: () => void;
 }
@@ -85,14 +93,19 @@ const WHISPER_LANGUAGES = [
   { id: 'german', label: 'Tedesco' },
 ];
 
+const TIME_SIGNATURES: TimeSignature[] = ['4/4', '3/4', '6/8', '2/4', '5/4', '7/8'];
+
 export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   track,
   stemControls,
   clickSettings,
+  clickGenerated = false,
   currentTime,
   isPlaying,
   ensureAudioContext,
   onSeek,
+  onEnsureBeatGrid,
+  onUpdateClickSettings,
   isMaximized = false,
   onToggleMaximized,
 }) => {
@@ -116,6 +129,8 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
 
   const [quantize, setQuantize] = useState<QuantizeGrid>(8);
   const [sensitivity, setSensitivity] = useState<number>(0.52);
+  const [styleProfile, setStyleProfile] = useState<TranscriptionStyleProfile>('auto');
+  const [fretboardZone, setFretboardZone] = useState<FretboardZone>('auto');
   const [viewMode, setViewMode] = useState<ScoreViewMode>('both');
   const [workspaceLayout, setWorkspaceLayout] = useState<StudioWorkspaceLayout>('split');
   const [selectedNoteId, setSelectedNoteId] = useState<string | null>(null);
@@ -299,7 +314,8 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
                   td.rawCandidateNotes,
                   nextSens,
                   td.instrument,
-                  td.tuningId
+                  td.tuningId,
+                  td.fretboardZone ?? fretboardZone
                 ),
               };
       }
@@ -316,7 +332,29 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       [activeTrackData.id]: {
         ...prev[activeTrackData.id],
         tuningId: nextTuning,
-        notes: assignErgonomicTabPositions(prev[activeTrackData.id].notes, nextTuning),
+        notes: assignErgonomicTabPositions(
+          prev[activeTrackData.id].notes,
+          nextTuning,
+          prev[activeTrackData.id].fretboardZone ?? fretboardZone
+        ),
+      },
+    }));
+  };
+
+  const handleChangeFretboardZone = (nextZone: FretboardZone) => {
+    setFretboardZone(nextZone);
+    if (!activeTrackData) return;
+    pushUndoSnapshot(activeTrackData.id, activeTrackData.notes);
+    setTranscribedTracks((prev) => ({
+      ...prev,
+      [activeTrackData.id]: {
+        ...prev[activeTrackData.id],
+        fretboardZone: nextZone,
+        notes: assignErgonomicTabPositions(
+          prev[activeTrackData.id].notes,
+          prev[activeTrackData.id].tuningId,
+          nextZone
+        ),
       },
     }));
   };
@@ -328,6 +366,15 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
     setStatusError(null);
 
     try {
+      // Auto-detect real song BPM & beat offset from drums first so measures lock cleanly onto the groove!
+      if (!clickGenerated && onEnsureBeatGrid) {
+        setProgress({
+          label: 'Rilevamento BPM reale e griglia battute dalla batteria...',
+          percent: 3,
+        });
+        await onEnsureBeatGrid();
+      }
+
       const ctx = ensureAudioContext();
       const targets: StemId[] =
         selectedTarget === 'all' ? track.activeStems : [selectedTarget];
@@ -348,6 +395,8 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
           color: ctrl?.color ?? '#E85D2A',
           ctx,
           sensitivity,
+          styleProfile,
+          fretboardZone,
           tuningId: defaultTuningForInstrument(stemIdToInstrument(stemId)),
           signal: controller.signal,
           onProgress: (p) => {
@@ -460,6 +509,24 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
             ))}
           </select>
 
+          <select
+            aria-label="Profilo trascrizione AI"
+            title={
+              TRANSCRIPTION_PROFILE_OPTIONS.find((o) => o.id === styleProfile)?.hint ??
+              'Profilo di pre-filtraggio e decodifica AI'
+            }
+            value={styleProfile}
+            disabled={Boolean(progress)}
+            onChange={(e) => setStyleProfile(e.target.value as TranscriptionStyleProfile)}
+            className="h-7 rounded border border-white/[0.14] bg-[#1B1F26] px-2 text-xs text-[#E2E8F0] focus:border-[#E85D2A] focus:outline-none"
+          >
+            {TRANSCRIPTION_PROFILE_OPTIONS.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+
           <button
             type="button"
             disabled={Boolean(progress)}
@@ -473,6 +540,67 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
             )}
             {selectedTarget === 'all' ? 'Trascrivi Tutto' : 'Trascrivi Traccia'}
           </button>
+
+          {/* Compact Live BPM & Time Signature Grid Controls */}
+          {onUpdateClickSettings && (
+            <div className="flex items-center gap-1 rounded border border-white/[0.1] bg-[#1B1F26] px-1.5 py-0.5 text-[11px]">
+              <span className="font-mono text-[10px] text-[#9BA3B0]">BPM</span>
+              <input
+                aria-label="BPM spartito"
+                type="number"
+                min={40}
+                max={240}
+                value={Math.round(activeBpm)}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (Number.isFinite(v) && v >= 40 && v <= 240) {
+                    onUpdateClickSettings({ bpm: Math.round(v), followDrums: false });
+                  }
+                }}
+                className="h-5 w-12 rounded bg-[#262B33] px-1 text-center font-mono text-[11px] font-semibold text-[#FCD34D] focus:outline-none focus:ring-1 focus:ring-[#E85D2A]"
+              />
+              <button
+                type="button"
+                title="Dimezza BPM (half-time)"
+                onClick={() =>
+                  onUpdateClickSettings({
+                    bpm: Math.max(40, Math.round(activeBpm / 2)),
+                    followDrums: false,
+                  })
+                }
+                className="rounded px-1 font-mono text-[10px] text-[#9BA3B0] hover:bg-white/10 hover:text-white"
+              >
+                ÷2
+              </button>
+              <button
+                type="button"
+                title="Raddoppia BPM (double-time)"
+                onClick={() =>
+                  onUpdateClickSettings({
+                    bpm: Math.min(240, Math.round(activeBpm * 2)),
+                    followDrums: false,
+                  })
+                }
+                className="rounded px-1 font-mono text-[10px] text-[#9BA3B0] hover:bg-white/10 hover:text-white"
+              >
+                ×2
+              </button>
+              <select
+                aria-label="Metro battuta"
+                value={clickSettings.timeSignature}
+                onChange={(e) =>
+                  onUpdateClickSettings({ timeSignature: e.target.value as TimeSignature })
+                }
+                className="h-5 rounded bg-[#262B33] px-1 font-mono text-[10px] text-[#E2E8F0] focus:outline-none"
+              >
+                {TIME_SIGNATURES.map((ts) => (
+                  <option key={ts} value={ts} className="bg-[#1B1F26] text-white">
+                    {ts}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           {/* Synced Vocal Lyrics (Whisper) */}
           <div className="flex items-center gap-1 rounded border border-white/[0.1] bg-[#1B1F26] p-0.5">
@@ -771,6 +899,20 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
                     {Object.values(GUITAR_TUNINGS).map((t) => (
                       <option key={t.id} value={t.id}>
                         {t.label}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    aria-label="Zona preferita sul manico"
+                    title="Ottimizza la diteggiatura Viterbi nella zona del manico scelta"
+                    value={activeTrackData.fretboardZone ?? fretboardZone}
+                    onChange={(e) => handleChangeFretboardZone(e.target.value as FretboardZone)}
+                    className="h-6 rounded border border-white/[0.12] bg-[#1B1F26] px-1.5 text-[11px] text-[#E2E8F0]"
+                  >
+                    {FRETBOARD_ZONE_OPTIONS.map((z) => (
+                      <option key={z.id} value={z.id}>
+                        {z.label}
                       </option>
                     ))}
                   </select>
