@@ -254,9 +254,9 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
 
       {/* 6 Studio Compressor Parameters */}
       <div
-        className={`grid grid-cols-1 gap-x-4 gap-y-3.5 transition-opacity ${
-          docked ? 'sm:grid-cols-2' : 'sm:grid-cols-3'
-        } ${activeComp.enabled ? 'opacity-100' : 'opacity-45'}`}
+        className={`grid grid-cols-1 gap-x-5 gap-y-3 transition-opacity sm:grid-cols-3 ${
+          activeComp.enabled ? 'opacity-100' : 'opacity-45'
+        }`}
       >
               {/* Threshold */}
               <div className="flex flex-col gap-1.5">
@@ -804,7 +804,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
       eq={activeEq}
       engine={engine}
       isPlaying={isPlaying}
-      compact={docked}
+      compact={false}
       onUpdateBand={(bandId, patch) => onUpdateBand(safeTarget, bandId, patch)}
       onToggleGlobalEq={(enabled) => onToggleGlobalEq(safeTarget, enabled)}
       onApplyEqPreset={(bands) => onApplyEqPreset(safeTarget, bands)}
@@ -814,11 +814,15 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
 
   if (docked) {
     return (
-      <div id="effetti" className="flex flex-col gap-4">
-        <div className="border-b border-white/[0.07] pb-3">
-          <div className="mb-1.5 flex items-center justify-between text-[11px] text-[#7E8898]">
-            <span>Canale attivo</span>
-            <span className="font-mono font-medium text-[#CBD5E1]">{targetLabel}</span>
+      <div id="effetti" className="flex flex-col gap-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-2.5">
+          <div className="flex items-center gap-2 text-xs">
+            <span
+              className="h-3 w-1 rounded-full shrink-0"
+              style={{ backgroundColor: activeColor }}
+              aria-hidden="true"
+            />
+            <span className="font-semibold text-[#F1F5F9]">Canale: {targetLabel}</span>
           </div>
           {channelSwitcher}
         </div>

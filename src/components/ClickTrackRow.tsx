@@ -29,6 +29,7 @@ interface ClickTrackRowProps {
   level: number;
   isExporting: boolean;
   loopRange: [number, number] | null;
+  gridIntervalSec: number;
   onGenerateFromDrums: () => void;
   onUpdate: (patch: Partial<ClickSettings>) => void;
   onAlignDownbeatHere: () => void;
@@ -61,6 +62,7 @@ export const ClickTrackRow: React.FC<ClickTrackRowProps> = ({
   level,
   isExporting,
   loopRange,
+  gridIntervalSec,
   onGenerateFromDrums,
   onUpdate,
   onAlignDownbeatHere,
@@ -92,45 +94,46 @@ export const ClickTrackRow: React.FC<ClickTrackRowProps> = ({
   // Lazy on-demand placeholder before the user requests the Click track
   if (!isGenerated) {
     return (
-      <div className="flex flex-col gap-3 border-t border-white/[0.1] bg-[#11151C] px-4 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-5">
-        <div className="flex min-w-0 items-start gap-2.5">
-          <span
-            className="mt-1 h-3.5 w-1.5 shrink-0 rounded-full bg-[#475569]"
-            aria-hidden="true"
-          />
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <h3 className="text-sm font-semibold text-[#F3F5F7]">
-                Traccia Click (su richiesta)
-              </h3>
-              <span className="font-mono text-[11px] text-[#8A94A3]">
-                Da batteria isolata
-              </span>
-            </div>
-            <p className="mt-0.5 text-xs text-[#8A94A3]">
-              Analizza Cassa e Rullante isolati solo quando serve: separazione più veloce, meno RAM e metronomo agganciato ai colpi reali del batterista.
-            </p>
+      <div className="grid grid-cols-1 border-b border-[#5B626E] bg-[#959DA8] lg:grid-cols-[264px_1fr]">
+        <div className="flex items-center justify-between gap-2 border-b border-[#5B626E] px-3 py-2 lg:border-b-0 lg:border-r lg:border-[#242830]">
+          <div className="flex min-w-0 items-center gap-2">
+            <span
+              className="h-3.5 w-1.5 shrink-0 rounded-full bg-[#D97706]"
+              aria-hidden="true"
+            />
+            <span className="truncate text-xs font-bold text-[#14181F]">
+              Click Metronomo
+            </span>
           </div>
+          <span className="font-mono text-[10px] font-semibold text-[#334155]">
+            Su richiesta
+          </span>
         </div>
 
-        <button
-          type="button"
-          onClick={onGenerateFromDrums}
-          disabled={isGenerating}
-          className="inline-flex h-9 items-center justify-center gap-2 rounded-lg border border-[#FBBF24]/50 bg-[#FBBF24]/15 px-4 text-xs font-semibold text-[#FDE68A] transition-colors hover:bg-[#FBBF24]/25 disabled:opacity-60 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A]"
-        >
-          {isGenerating ? (
-            <>
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              Analisi batteria...
-            </>
-          ) : (
-            <>
-              <Activity className="h-3.5 w-3.5" />
-              Genera Metronomo da Batteria
-            </>
-          )}
-        </button>
+        <div className="flex flex-wrap items-center justify-between gap-2 bg-[#B5BCC6] px-3.5 py-2">
+          <span className="text-xs font-medium text-[#1E242E]">
+            Analizza Cassa e Rullante isolati solo quando serve per un metronomo agganciato ai colpi reali
+          </span>
+
+          <button
+            type="button"
+            onClick={onGenerateFromDrums}
+            disabled={isGenerating || duration <= 0}
+            className="inline-flex h-7 items-center justify-center gap-1.5 rounded border border-[#92400E] bg-[#F59E0B] px-3 text-[11px] font-bold text-[#111827] shadow-sm transition-colors hover:bg-[#FBBF24] disabled:opacity-45 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A]"
+          >
+            {isGenerating ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                Analisi batteria...
+              </>
+            ) : (
+              <>
+                <Activity className="h-3.5 w-3.5" />
+                Genera Metronomo da Batteria
+              </>
+            )}
+          </button>
+        </div>
       </div>
     );
   }
@@ -138,9 +141,9 @@ export const ClickTrackRow: React.FC<ClickTrackRowProps> = ({
   const isLiveDrumMode = settings.followDrums && hasTrackedBeats;
 
   return (
-    <div className="grid grid-cols-1 gap-3 border-t border-white/[0.1] bg-[#11151C] px-3.5 py-3 lg:grid-cols-[264px_1fr] lg:items-start lg:gap-4">
+    <div className="grid grid-cols-1 border-b border-[#5B626E] bg-[#959DA8] lg:grid-cols-[264px_1fr]">
       {/* Left Channel Strip */}
-      <div className="flex flex-col gap-2.5">
+      <div className="flex flex-col gap-2 border-b border-[#5B626E] bg-[#2C313A] px-3 py-2 lg:border-b-0 lg:border-r lg:border-[#1A1D22]">
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2.5">
             <span
@@ -270,7 +273,7 @@ export const ClickTrackRow: React.FC<ClickTrackRowProps> = ({
       </div>
 
       {/* Right Column: Click Grid Waveform + Studio Click Controls */}
-      <div className="flex flex-col gap-3">
+      <div className="flex flex-col">
         <WaveformCanvas
           peaks={peaks}
           duration={duration}
@@ -278,14 +281,16 @@ export const ClickTrackRow: React.FC<ClickTrackRowProps> = ({
           color={CLICK_COLOR}
           dimmed={!settings.enabled || settings.volume <= 0.001}
           gainScale={settings.volume}
-          height={54}
+          height={48}
           loopRange={loopRange}
+          clipStyle
+          gridIntervalSec={gridIntervalSec}
           onSeek={onSeek}
           ariaLabel="Forma d'onda traccia Click sincronizzata"
         />
 
         {/* Click Parameters Toolbar */}
-        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-white/[0.07] bg-[#0D1015] px-3 py-2 text-xs">
+        <div className="flex flex-wrap items-center gap-1.5 border-t border-[#1A1D22] bg-[#282D35] px-3 py-1.5 text-xs">
           {/* Dynamic Drum-Locked vs Fixed BPM Grid Mode Toggle */}
           {hasTrackedBeats && (
             <div

@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ChevronDown,
   FolderOpen,
-  PanelRightClose,
-  PanelRightOpen,
+  PanelBottomClose,
+  PanelBottomOpen,
   Scissors,
-  X,
+  Upload,
 } from 'lucide-react';
 import {
   ALL_STEM_IDS,
@@ -73,13 +74,15 @@ import { SourceInputPanel } from './components/SourceInputPanel';
 import { AudioTrimPanel } from './components/AudioTrimPanel';
 import { LocalAccessGuideModal } from './components/LocalAccessGuideModal';
 import { TransportBar, formatTimecode } from './components/TransportBar';
-import { WaveformCanvas } from './components/WaveformCanvas';
+import { ArrangementRuler, pickTimeGridInterval } from './components/ArrangementRuler';
 import { StemTrackRow } from './components/StemTrackRow';
 import { ClickTrackRow } from './components/ClickTrackRow';
+import { MixerConsole } from './components/MixerConsole';
 import { EffectsRack } from './components/EffectsRack';
 import { ExportPanel } from './components/ExportPanel';
 
 const ZERO_LEVELS: Record<StemId, number> = createZeroStemLevels();
+const EMPTY_PEAKS = new Float32Array(0);
 
 interface CachedAudioSource {
   buffer: AudioBuffer;
@@ -136,8 +139,10 @@ export default function App() {
   const [selectedFxTarget, setSelectedFxTarget] = useState<'master' | StemId>('master');
   const [activePresetId, setActivePresetId] = useState<string | null>('original');
   const [showSourceDrawer, setShowSourceDrawer] = useState(false);
-  const [showInspector, setShowInspector] = useState(true);
-  const [inspectorTab, setInspectorTab] = useState<'eq' | 'comp' | 'fx' | 'export'>('eq');
+  const [showBottomDock, setShowBottomDock] = useState(true);
+  const [dockTab, setDockTab] = useState<'mixer' | 'eq' | 'comp' | 'fx' | 'export'>('mixer');
+  const [dockSize, setDockSize] = useState<'compact' | 'normal' | 'tall'>('normal');
+  const [isDraggingOnTimeline, setIsDraggingOnTimeline] = useState(false);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -1417,18 +1422,55 @@ export default function App() {
   };
 
   const anySolo = activeStems.some((id) => stemControls[id].solo);
-  const isDawActive = Boolean(track);
+  const hasTrack = Boolean(track);
+  const activeEngine: SeparationEngine = track?.engineUsed ?? separationEngine;
+  const activeMode: SeparationMode = track?.mode ?? separationMode;
+  const currentDuration = track?.duration ?? 0;
+  const gridIntervalSec = track ? pickTimeGridInterval(track.duration) : 0;
   const sourceDrawerOpen =
-    !isDawActive || showSourceDrawer || Boolean(separationProgress) || Boolean(errorMessage);
+    showSourceDrawer || Boolean(separationProgress) || Boolean(errorMessage);
+
+  const dockHeightClass =
+    dockTab === 'mixer'
+      ? dockSize === 'compact'
+        ? 'lg:h-[262px]'
+        : dockSize === 'tall'
+          ? 'lg:h-[385px]'
+          : 'lg:h-[316px]'
+      : dockSize === 'compact'
+        ? 'lg:h-[300px]'
+        : dockSize === 'tall'
+          ? 'lg:h-[470px]'
+          : 'lg:h-[380px]';
+
+  const selectedChannelLabel =
+    selectedFxTarget === 'master'
+      ? 'Master'
+      : stemControls[selectedFxTarget]?.label ?? 'Master';
+
+  const handleTimelineDragOver = (e: React.DragEvent<HTMLElement>) => {
+    e.preventDefault();
+    if (!isDraggingOnTimeline) setIsDraggingOnTimeline(true);
+  };
+
+  const handleTimelineDragLeave = (e: React.DragEvent<HTMLElement>) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    setIsDraggingOnTimeline(false);
+  };
+
+  const handleTimelineDrop = (e: React.DragEvent<HTMLElement>) => {
+    e.preventDefault();
+    setIsDraggingOnTimeline(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file) {
+      void handleProcessAudioFile(file);
+    }
+  };
 
   return (
-    <div
-      className={`min-h-screen bg-[#0D0F12] text-[#F1F3F5] flex flex-col ${
-        isDawActive ? 'lg:h-screen lg:overflow-hidden' : ''
-      }`}
-    >
-      {/* Keep hidden file input mounted even when Source Drawer is collapsed in DAW mode */}
-      {isDawActive && !sourceDrawerOpen && (
+    <div className="min-h-screen lg:h-screen lg:overflow-hidden w-full bg-[#23272E] text-[#F1F3F5] flex flex-col">
+      {/* Keep hidden file input mounted even when Source Drawer is collapsed */}
+      {!sourceDrawerOpen && (
         <input
           ref={fileInputRef}
           type="file"
@@ -1444,43 +1486,29 @@ export default function App() {
         />
       )}
 
-      {/* Strictly 3-Zone Top Navigation Bar */}
-      <header className="sticky top-0 z-30 shrink-0 border-b border-white/[0.08] bg-[#0D0F12]/95 backdrop-blur-sm">
-        <div
-          className={`flex items-center justify-between gap-8 ${
-            isDawActive
-              ? 'w-full px-4 py-2.5 lg:px-5'
-              : 'mx-auto w-full max-w-[1320px] px-4 py-3 sm:px-6'
-          }`}
-        >
+      {/* Strictly 3-Zone Top Navigation Bar (Edge-to-Edge Studio Graphite) */}
+      <header className="sticky top-0 z-30 shrink-0 border-b border-[#171A20] bg-[#22262D]">
+        <div className="flex w-full items-center justify-between gap-8 px-4 py-2 lg:px-5">
           <a
             href="#studio"
             onClick={(e) => {
-              if (isDawActive) {
-                e.preventDefault();
-                setShowSourceDrawer(false);
-              }
+              e.preventDefault();
+              setShowSourceDrawer(false);
             }}
-            className="font-display text-base font-bold tracking-tight text-[#F8FAFC] whitespace-nowrap shrink-0"
+            className="font-display text-base font-bold tracking-tight text-[#F3F6FA] whitespace-nowrap shrink-0"
           >
             StemForge
           </a>
 
           <nav
             aria-label="Navigazione principale"
-            className="hidden items-center gap-7 text-xs font-medium text-[#94A3B8] md:flex"
+            className="hidden items-center gap-7 text-xs font-medium text-[#B8C0CC] md:flex"
           >
             <button
               type="button"
-              onClick={() => {
-                if (isDawActive) {
-                  setShowSourceDrawer((v) => !v);
-                } else {
-                  document.getElementById('studio')?.scrollIntoView({ behavior: 'smooth' });
-                }
-              }}
+              onClick={() => setShowSourceDrawer((v) => !v)}
               className={`transition-colors whitespace-nowrap shrink-0 ${
-                isDawActive && showSourceDrawer ? 'text-white' : 'hover:text-white'
+                showSourceDrawer ? 'text-white font-semibold' : 'hover:text-white'
               }`}
             >
               Sorgente
@@ -1489,55 +1517,46 @@ export default function App() {
               type="button"
               onClick={() => {
                 setShowSourceDrawer(false);
-                if (!isDawActive) {
-                  document.getElementById('studio')?.scrollIntoView({ behavior: 'smooth' });
-                }
+                setShowBottomDock(true);
+                setDockTab('mixer');
               }}
               className={`transition-colors whitespace-nowrap shrink-0 ${
-                isDawActive && !showSourceDrawer ? 'text-white' : 'hover:text-white'
+                showBottomDock && dockTab === 'mixer'
+                  ? 'text-white font-semibold'
+                  : 'hover:text-white'
               }`}
             >
-              Mixer
+              Console Mixer
             </button>
             <button
               type="button"
               onClick={() => {
-                if (isDawActive) {
-                  if (showInspector && inspectorTab !== 'export') {
-                    setShowInspector(false);
-                  } else {
-                    setShowInspector(true);
-                    if (inspectorTab === 'export') setInspectorTab('eq');
-                  }
-                } else {
-                  document.getElementById('effetti')?.scrollIntoView({ behavior: 'smooth' });
-                }
+                setShowBottomDock(true);
+                setDockTab(
+                  dockTab === 'eq' || dockTab === 'comp' || dockTab === 'fx' ? dockTab : 'eq'
+                );
               }}
               className={`transition-colors whitespace-nowrap shrink-0 ${
-                isDawActive && showInspector && inspectorTab !== 'export'
-                  ? 'text-white'
+                showBottomDock && (dockTab === 'eq' || dockTab === 'comp' || dockTab === 'fx')
+                  ? 'text-white font-semibold'
                   : 'hover:text-white'
               }`}
             >
-              Ispettore FX
+              FX &amp; EQ
             </button>
             <button
               type="button"
               onClick={() => {
-                if (isDawActive) {
-                  setShowInspector(true);
-                  setInspectorTab('export');
-                } else {
-                  document.getElementById('dettagli')?.scrollIntoView({ behavior: 'smooth' });
-                }
+                setShowBottomDock(true);
+                setDockTab('export');
               }}
               className={`transition-colors whitespace-nowrap shrink-0 ${
-                isDawActive && showInspector && inspectorTab === 'export'
-                  ? 'text-white'
+                showBottomDock && dockTab === 'export'
+                  ? 'text-white font-semibold'
                   : 'hover:text-white'
               }`}
             >
-              {isDawActive ? 'Esporta' : 'Come funziona'}
+              Esporta
             </button>
           </nav>
 
@@ -1545,7 +1564,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="rounded-lg bg-[#E85D2A] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#D45121] whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E85D2A]"
+              className="rounded-md bg-[#E85D2A] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#D45121] whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E85D2A]"
             >
               Carica file
             </button>
@@ -1553,21 +1572,21 @@ export default function App() {
         </div>
       </header>
 
-      {track ? (
-        /* Full-Viewport Edge-to-Edge Desktop DAW Workspace */
-        <main id="studio" className="flex flex-1 min-h-0 flex-col lg:overflow-hidden">
-          {/* Docked Session Strip: Track Info + Quick Source / Trim / Engine / Stem / Inspector Controls */}
-          <div className="shrink-0 flex flex-col gap-2 border-b border-white/[0.08] bg-[#111419] px-3.5 py-2 lg:flex-row lg:items-center lg:justify-between lg:px-4">
-            <div className="flex min-w-0 items-center gap-3">
-              <div className="min-w-0">
+      {/* Always-Active Edge-to-Edge Desktop DAW Workspace (100vw x 100vh) */}
+      <main id="studio" className="flex flex-1 min-h-0 w-full flex-col lg:overflow-hidden">
+        {/* Docked Session Strip: Track Info + Quick Source / Trim / Engine / Stem / Dock Controls */}
+        <div className="shrink-0 flex flex-col gap-2 border-b border-[#1A1D23] bg-[#2C313A] px-3.5 py-1.5 lg:flex-row lg:items-center lg:justify-between lg:px-4">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="min-w-0">
+              {track ? (
                 <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
                   <h1 className="truncate text-sm font-semibold text-[#F8FAFC]">
                     {track.title}
                   </h1>
-                  <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[#8A94A3]">
+                  <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[#AEB6C2]">
                     <span>{track.artist}</span>
                     <span aria-hidden="true">·</span>
-                    <span className="font-mono tabular-nums">
+                    <span className="font-mono tabular-nums text-[#D7DDE6]">
                       {formatTimecode(track.duration)}
                     </span>
                     <span aria-hidden="true">·</span>
@@ -1575,21 +1594,21 @@ export default function App() {
                       {(track.sampleRate / 1000).toFixed(1)} kHz
                     </span>
                     <span aria-hidden="true">·</span>
-                    <span className="font-mono tabular-nums text-[#CBD5E1]">
+                    <span className="font-mono tabular-nums text-[#E5E9F0]">
                       {track.activeStems.length} Stem
                     </span>
                     <span aria-hidden="true">·</span>
                     <span
                       className={`font-mono ${
                         track.engineUsed === 'server'
-                          ? 'text-[#A7F3D0]'
+                          ? 'text-[#6EE7B7]'
                           : track.engineUsed === 'cascade-fast'
-                            ? 'text-[#FBD3C2]'
+                            ? 'text-[#FDBA74]'
                             : track.engineUsed === 'cascade'
                               ? 'text-[#6EE7B7]'
                               : track.engineUsed === 'htdemucs'
                                 ? 'text-[#7DD3FC]'
-                                : 'text-[#94A3B8]'
+                                : 'text-[#CBD5E1]'
                       }`}
                     >
                       {track.engineUsed === 'server'
@@ -1605,474 +1624,610 @@ export default function App() {
                     {clickGenerated && (
                       <>
                         <span aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums text-[#FBBF24]">
+                        <span className="font-mono tabular-nums text-[#FCD34D]">
                           {clickSettings.bpm} BPM
                         </span>
                       </>
                     )}
                   </div>
                 </div>
-              </div>
+              ) : (
+                <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                  <h1 className="truncate text-sm font-semibold text-[#F8FAFC]">
+                    Nuova Sessione
+                  </h1>
+                  <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[#AEB6C2]">
+                    <span>Pronto</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums text-[#E5E9F0]">
+                      {activeStems.length} Tracce pronte
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono text-[#CBD5E1]">
+                      {activeEngine === 'server'
+                        ? 'Motore PC Locale (AI)'
+                        : activeEngine === 'cascade-fast'
+                          ? 'Cascata Veloce'
+                          : activeEngine === 'cascade'
+                            ? 'Cascata Max'
+                            : activeEngine === 'htdemucs'
+                              ? 'HTDemucs'
+                              : 'DSP Veloce'}
+                    </span>
+                  </div>
+                </div>
+              )}
             </div>
+          </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowSourceDrawer((v) => !v)}
+              className={`inline-flex h-7 items-center gap-1.5 rounded border px-2.5 text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                showSourceDrawer
+                  ? 'border-[#E85D2A] bg-[#E85D2A] text-white'
+                  : !hasTrack
+                    ? 'border-[#E85D2A]/80 bg-[#E85D2A]/20 text-[#FFD8C7] hover:bg-[#E85D2A]/35 hover:text-white'
+                    : 'border-white/[0.15] bg-[#3A404B] text-[#E8EDF4] hover:bg-[#464D5A] hover:text-white'
+              }`}
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+              {showSourceDrawer
+                ? 'Chiudi sorgente'
+                : hasTrack
+                  ? 'Nuovo brano'
+                  : 'Sorgente / YouTube / PC Locale'}
+            </button>
+
+            {(fullSourceRef.current || savedSourceInfo) && (
               <button
                 type="button"
-                onClick={() => setShowSourceDrawer((v) => !v)}
-                className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
-                  showSourceDrawer
-                    ? 'border-[#E85D2A]/60 bg-[#E85D2A]/15 text-[#FBD3C2]'
-                    : 'border-white/[0.1] bg-[#181C22] text-[#CBD5E1] hover:border-white/20 hover:text-white'
+                disabled={Boolean(separationProgress)}
+                onClick={() => void handleOpenTrimPanel()}
+                title="Seleziona un altro tratto Inizio–Fine dal brano originale e separalo in pochi secondi"
+                className="inline-flex h-7 items-center gap-1 rounded border border-[#E85D2A]/50 bg-[#E85D2A]/15 px-2.5 text-[11px] font-medium text-[#FFD8C7] transition-colors hover:bg-[#E85D2A]/25 disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <Scissors className="h-3 w-3" />
+                Taglia tratto
+              </button>
+            )}
+
+            <div
+              role="radiogroup"
+              aria-label="Motore di separazione"
+              className="flex flex-wrap items-center gap-0.5 rounded bg-[#1E2229] p-0.5 border border-black/30"
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={activeEngine === 'server'}
+                disabled={Boolean(separationProgress)}
+                onClick={() => handleChangeSeparationEngine('server')}
+                className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                  activeEngine === 'server'
+                    ? 'bg-[#10B981]/30 text-[#A7F3D0]'
+                    : 'text-[#A0A8B6] hover:text-white'
                 }`}
               >
-                <FolderOpen className="h-3.5 w-3.5" />
-                {showSourceDrawer ? 'Chiudi sorgente' : 'Nuovo brano'}
+                PC Locale
               </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={activeEngine === 'cascade-fast'}
+                disabled={Boolean(separationProgress)}
+                onClick={() => handleChangeSeparationEngine('cascade-fast')}
+                className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                  activeEngine === 'cascade-fast'
+                    ? 'bg-[#E85D2A]/30 text-[#FFD8C7]'
+                    : 'text-[#A0A8B6] hover:text-white'
+                }`}
+              >
+                Cascata Veloce
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={activeEngine === 'cascade'}
+                disabled={Boolean(separationProgress)}
+                onClick={() => handleChangeSeparationEngine('cascade')}
+                className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                  activeEngine === 'cascade'
+                    ? 'bg-[#10B981]/30 text-[#6EE7B7]'
+                    : 'text-[#A0A8B6] hover:text-white'
+                }`}
+              >
+                Cascata Max
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={activeEngine === 'htdemucs'}
+                disabled={Boolean(separationProgress)}
+                onClick={() => handleChangeSeparationEngine('htdemucs')}
+                className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                  activeEngine === 'htdemucs'
+                    ? 'bg-[#38BDF8]/25 text-[#BAE6FD]'
+                    : 'text-[#A0A8B6] hover:text-white'
+                }`}
+              >
+                HTDemucs
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={activeEngine === 'fast'}
+                disabled={Boolean(separationProgress)}
+                onClick={() => handleChangeSeparationEngine('fast')}
+                className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                  activeEngine === 'fast'
+                    ? 'bg-[#464E5C] text-white'
+                    : 'text-[#A0A8B6] hover:text-white'
+                }`}
+              >
+                DSP
+              </button>
+            </div>
 
-              {(fullSourceRef.current || savedSourceInfo) && (
-                <button
-                  type="button"
-                  disabled={Boolean(separationProgress)}
-                  onClick={() => void handleOpenTrimPanel()}
-                  title="Seleziona un altro tratto Inizio–Fine dal brano originale e separalo in pochi secondi"
-                  className="inline-flex h-7 items-center gap-1 rounded-md border border-[#E85D2A]/40 bg-[#E85D2A]/10 px-2.5 text-[11px] font-medium text-[#FBD3C2] transition-colors hover:bg-[#E85D2A]/20 disabled:opacity-50 whitespace-nowrap shrink-0"
-                >
-                  <Scissors className="h-3 w-3" />
-                  Taglia tratto
-                </button>
+            <div
+              role="radiogroup"
+              aria-label="Numero di stem"
+              className="flex items-center gap-0.5 rounded bg-[#1E2229] p-0.5 border border-black/30"
+            >
+              {SEPARATION_MODE_ORDER.map((modeId) => {
+                const cfg = SEPARATION_MODE_CONFIG[modeId];
+                const active = activeMode === modeId;
+                return (
+                  <button
+                    key={modeId}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    disabled={Boolean(separationProgress)}
+                    onClick={() => handleChangeSeparationMode(modeId)}
+                    className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                      active
+                        ? 'bg-[#464E5C] text-white'
+                        : 'text-[#A0A8B6] hover:text-white'
+                    }`}
+                  >
+                    {cfg.shortLabel}
+                  </button>
+                );
+              })}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowBottomDock((v) => !v)}
+              title={showBottomDock ? 'Nascondi Dock Console / FX' : 'Mostra Dock Console / FX'}
+              className={`inline-flex h-7 items-center gap-1.5 rounded border px-2.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                showBottomDock
+                  ? 'border-white/[0.18] bg-[#414854] text-white'
+                  : 'border-white/[0.1] bg-[#232830] text-[#AEB6C2] hover:text-white'
+              }`}
+            >
+              {showBottomDock ? (
+                <PanelBottomClose className="h-3.5 w-3.5" />
+              ) : (
+                <PanelBottomOpen className="h-3.5 w-3.5" />
+              )}
+              Console
+            </button>
+          </div>
+        </div>
+
+        {/* Docked Transport & Quick Mix Presets */}
+        <div className="shrink-0">
+          <TransportBar
+            isPlaying={isPlaying}
+            currentTime={currentTime}
+            duration={currentDuration}
+            masterVolume={masterFx.volume}
+            masterLevel={masterLevel}
+            playbackRate={masterFx.playbackRate}
+            pitchSemitones={masterFx.pitchSemitones}
+            loopEnabled={loopEnabled}
+            clickEnabled={clickSettings.enabled}
+            clickGenerated={clickGenerated}
+            clickGenerating={clickGenerating}
+            clickBpm={clickSettings.bpm}
+            activePresetId={activePresetId}
+            onTogglePlay={handleTogglePlay}
+            onRestart={() => handleSeek(0)}
+            onSkipBack={() => handleSeek(currentTime - 5)}
+            onToggleLoop={() => setLoopEnabled((v) => !v)}
+            onToggleClick={handleToggleClick}
+            onMasterVolumeChange={(val) =>
+              setMasterFx((prev) => ({ ...prev, volume: val }))
+            }
+            onPlaybackRateChange={(rate) =>
+              setMasterFx((prev) => ({ ...prev, playbackRate: rate }))
+            }
+            onPitchSemitonesChange={(semitones) =>
+              setMasterFx((prev) => ({ ...prev, pitchSemitones: semitones }))
+            }
+            onApplyPreset={handleApplyPreset}
+          />
+        </div>
+
+        {/* Collapsible Source Input & Pre-Separation Trim Drawer */}
+        {(sourceDrawerOpen || pendingTrimSource) && (
+          <div className="shrink-0 max-h-[58vh] overflow-y-auto border-b-2 border-[#181B20] bg-[#23272E] p-3.5 lg:px-4">
+            <div className="flex flex-col gap-3">
+              {sourceDrawerOpen && (
+                <SourceInputPanel
+                  separationMode={separationMode}
+                  onChangeSeparationMode={handleChangeSeparationMode}
+                  separationEngine={separationEngine}
+                  onChangeSeparationEngine={handleChangeSeparationEngine}
+                  stage1Profile={stage1Profile}
+                  onChangeStage1Profile={handleChangeStage1Profile}
+                  trimBeforeSeparate={trimBeforeSeparate}
+                  onChangeTrimBeforeSeparate={setTrimBeforeSeparate}
+                  serverPipeline={serverPipeline}
+                  serverHealth={serverHealth}
+                  serverChecking={serverChecking}
+                  localLaunching={localLaunching}
+                  localLaunchHint={localLaunchHint}
+                  onChangeServerPipeline={handleChangeServerPipeline}
+                  onCheckServer={() => void handleCheckServer(false)}
+                  onLaunchLocalServer={handleLaunchLocalServer}
+                  onShutdownLocalServer={() => void handleShutdownLocalServer()}
+                  onClearLocalServerConfig={handleClearLocalServerConfig}
+                  separationProgress={separationProgress}
+                  savedSourceInfo={savedSourceInfo}
+                  hasActiveTrack={hasTrack}
+                  onRetrySeparation={() => void handleRetrySeparation()}
+                  onOpenTrimSavedSource={() => void handleOpenTrimPanel()}
+                  onDownloadSavedSource={() => void handleDownloadSavedSourceWav()}
+                  onDiscardSavedSource={handleDiscardSavedSource}
+                  errorMessage={errorMessage}
+                  onDismissError={() => setErrorMessage(null)}
+                  onCancelSeparation={() => {
+                    abortRef.current?.abort();
+                    setSeparationProgress(null);
+                  }}
+                  ensureAudioContext={() => engine.ensureContext()}
+                  onProcessAudioFile={(file, meta) => void handleProcessAudioFile(file, meta)}
+                  onProcessArrayBuffer={(buf, meta) => void processArrayBuffer(buf, meta)}
+                  onProcessAudioBuffer={(audioBuf, meta) =>
+                    void processAudioBuffer(audioBuf, meta)
+                  }
+                  fileInputRef={fileInputRef}
+                />
               )}
 
-              <div
-                role="radiogroup"
-                aria-label="Cambia motore di separazione sul brano corrente"
-                className="flex flex-wrap items-center gap-0.5 rounded-md bg-[#0B0D10] p-0.5"
-              >
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={track.engineUsed === 'server'}
-                  disabled={Boolean(separationProgress)}
-                  onClick={() => handleChangeSeparationEngine('server')}
-                  className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
-                    track.engineUsed === 'server'
-                      ? 'bg-[#10B981]/25 text-[#A7F3D0]'
-                      : 'text-[#8A94A3] hover:text-white'
-                  }`}
-                >
-                  PC Locale
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={track.engineUsed === 'cascade-fast'}
-                  disabled={Boolean(separationProgress)}
-                  onClick={() => handleChangeSeparationEngine('cascade-fast')}
-                  className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
-                    track.engineUsed === 'cascade-fast'
-                      ? 'bg-[#E85D2A]/25 text-[#FBD3C2]'
-                      : 'text-[#8A94A3] hover:text-white'
-                  }`}
-                >
-                  Cascata Veloce
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={track.engineUsed === 'cascade'}
-                  disabled={Boolean(separationProgress)}
-                  onClick={() => handleChangeSeparationEngine('cascade')}
-                  className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
-                    track.engineUsed === 'cascade'
-                      ? 'bg-[#10B981]/25 text-[#6EE7B7]'
-                      : 'text-[#8A94A3] hover:text-white'
-                  }`}
-                >
-                  Cascata Max
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={track.engineUsed === 'htdemucs'}
-                  disabled={Boolean(separationProgress)}
-                  onClick={() => handleChangeSeparationEngine('htdemucs')}
-                  className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
-                    track.engineUsed === 'htdemucs'
-                      ? 'bg-[#38BDF8]/20 text-[#7DD3FC]'
-                      : 'text-[#8A94A3] hover:text-white'
-                  }`}
-                >
-                  HTDemucs
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={track.engineUsed === 'fast'}
-                  disabled={Boolean(separationProgress)}
-                  onClick={() => handleChangeSeparationEngine('fast')}
-                  className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
-                    track.engineUsed === 'fast'
-                      ? 'bg-[#22262E] text-white'
-                      : 'text-[#8A94A3] hover:text-white'
-                  }`}
-                >
-                  DSP
-                </button>
-              </div>
-
-              <div
-                role="radiogroup"
-                aria-label="Cambia numero di stem sul brano corrente"
-                className="flex items-center gap-0.5 rounded-md bg-[#0B0D10] p-0.5"
-              >
-                {SEPARATION_MODE_ORDER.map((modeId) => {
-                  const cfg = SEPARATION_MODE_CONFIG[modeId];
-                  const active = track.mode === modeId;
-                  return (
-                    <button
-                      key={modeId}
-                      type="button"
-                      role="radio"
-                      aria-checked={active}
-                      disabled={Boolean(separationProgress)}
-                      onClick={() => handleChangeSeparationMode(modeId)}
-                      className={`rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
-                        active
-                          ? 'bg-[#22262E] text-white'
-                          : 'text-[#8A94A3] hover:text-white'
-                      }`}
-                    >
-                      {cfg.shortLabel}
-                    </button>
-                  );
-                })}
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setShowInspector((v) => !v)}
-                title={showInspector ? 'Nascondi pannello Ispettore FX' : 'Mostra pannello Ispettore FX'}
-                className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
-                  showInspector
-                    ? 'border-white/[0.16] bg-[#22262E] text-white'
-                    : 'border-white/[0.09] bg-[#181C22] text-[#94A3B8] hover:text-white'
-                }`}
-              >
-                {showInspector ? (
-                  <PanelRightClose className="h-3.5 w-3.5" />
-                ) : (
-                  <PanelRightOpen className="h-3.5 w-3.5" />
-                )}
-                Ispettore
-              </button>
+              {pendingTrimSource && (
+                <AudioTrimPanel
+                  buffer={pendingTrimSource.source.buffer}
+                  title={pendingTrimSource.source.title}
+                  artist={pendingTrimSource.source.artist}
+                  initialRange={pendingTrimSource.initialRange}
+                  isBusy={Boolean(separationProgress)}
+                  ensureAudioContext={() => engine.ensureContext()}
+                  onSeparateRange={(startSec, endSec) =>
+                    void handleSeparateTrimmedRange(startSec, endSec)
+                  }
+                  onSeparateFull={() => void handleSeparateFullPending()}
+                  onCancel={() => setPendingTrimSource(null)}
+                />
+              )}
             </div>
           </div>
+        )}
 
-          {/* Docked Transport & Quick Mix Presets */}
-          <div className="shrink-0">
-            <TransportBar
-              isPlaying={isPlaying}
+        {/* REAPER-Style Vertical Split: Upper Arrangement (TCP + Ruler + Clips) | Lower Docked Console / FX / Export */}
+        <div className="flex flex-1 min-h-0 w-full flex-col lg:overflow-hidden">
+          {/* UPPER PANE: Light-Slate Multitrack Arrangement View */}
+          <section
+            aria-label="Arrangiamento tracce multitraccia"
+            onDragOver={handleTimelineDragOver}
+            onDragLeave={handleTimelineDragLeave}
+            onDrop={handleTimelineDrop}
+            className="relative flex flex-1 min-h-0 flex-col bg-[#B8BEC7] lg:overflow-y-auto"
+          >
+            <ArrangementRuler
+              duration={currentDuration}
               currentTime={currentTime}
-              duration={track.duration}
-              masterVolume={masterFx.volume}
-              masterLevel={masterLevel}
-              playbackRate={masterFx.playbackRate}
-              pitchSemitones={masterFx.pitchSemitones}
+              gridIntervalSec={gridIntervalSec}
               loopEnabled={loopEnabled}
-              clickEnabled={clickSettings.enabled}
-              clickGenerated={clickGenerated}
-              clickGenerating={clickGenerating}
-              clickBpm={clickSettings.bpm}
-              activePresetId={activePresetId}
-              onTogglePlay={handleTogglePlay}
-              onRestart={() => handleSeek(0)}
-              onSkipBack={() => handleSeek(currentTime - 5)}
-              onToggleLoop={() => setLoopEnabled((v) => !v)}
-              onToggleClick={handleToggleClick}
-              onMasterVolumeChange={(val) =>
-                setMasterFx((prev) => ({ ...prev, volume: val }))
-              }
-              onPlaybackRateChange={(rate) =>
-                setMasterFx((prev) => ({ ...prev, playbackRate: rate }))
-              }
-              onPitchSemitonesChange={(semitones) =>
-                setMasterFx((prev) => ({ ...prev, pitchSemitones: semitones }))
-              }
-              onApplyPreset={handleApplyPreset}
+              loopRange={loopRange}
+              stemCount={activeStems.length}
+              onSeek={handleSeek}
+              onChangeLoopRange={setLoopRange}
             />
-          </div>
 
-          {/* Collapsible Source Input & Pre-Separation Trim Drawer */}
-          {(sourceDrawerOpen || pendingTrimSource) && (
-            <div className="shrink-0 max-h-[55vh] overflow-y-auto border-b border-white/[0.1] bg-[#0F1216] p-3.5 lg:px-4">
-              <div className="flex flex-col gap-3">
-                {sourceDrawerOpen && (
-                  <SourceInputPanel
-                    separationMode={separationMode}
-                    onChangeSeparationMode={handleChangeSeparationMode}
-                    separationEngine={separationEngine}
-                    onChangeSeparationEngine={handleChangeSeparationEngine}
-                    stage1Profile={stage1Profile}
-                    onChangeStage1Profile={handleChangeStage1Profile}
-                    trimBeforeSeparate={trimBeforeSeparate}
-                    onChangeTrimBeforeSeparate={setTrimBeforeSeparate}
-                    serverPipeline={serverPipeline}
-                    serverHealth={serverHealth}
-                    serverChecking={serverChecking}
-                    localLaunching={localLaunching}
-                    localLaunchHint={localLaunchHint}
-                    onChangeServerPipeline={handleChangeServerPipeline}
-                    onCheckServer={() => void handleCheckServer(false)}
-                    onLaunchLocalServer={handleLaunchLocalServer}
-                    onShutdownLocalServer={() => void handleShutdownLocalServer()}
-                    onClearLocalServerConfig={handleClearLocalServerConfig}
-                    separationProgress={separationProgress}
-                    savedSourceInfo={savedSourceInfo}
-                    hasActiveTrack={Boolean(track)}
-                    onRetrySeparation={() => void handleRetrySeparation()}
-                    onOpenTrimSavedSource={() => void handleOpenTrimPanel()}
-                    onDownloadSavedSource={() => void handleDownloadSavedSourceWav()}
-                    onDiscardSavedSource={handleDiscardSavedSource}
-                    errorMessage={errorMessage}
-                    onDismissError={() => setErrorMessage(null)}
-                    onCancelSeparation={() => {
-                      abortRef.current?.abort();
-                      setSeparationProgress(null);
-                    }}
-                    ensureAudioContext={() => engine.ensureContext()}
-                    onProcessAudioFile={(file, meta) => void handleProcessAudioFile(file, meta)}
-                    onProcessArrayBuffer={(buf, meta) => void processArrayBuffer(buf, meta)}
-                    onProcessAudioBuffer={(audioBuf, meta) =>
-                      void processAudioBuffer(audioBuf, meta)
+            {/* Brushed Silver REAPER Track Rows + Light-Slate Timeline Lanes */}
+            <div>
+              {activeStems.map((id, idx) => (
+                <StemTrackRow
+                  key={id}
+                  trackIndex={idx + 1}
+                  stem={stemControls[id]}
+                  peaks={track?.peaks[id] ?? EMPTY_PEAKS}
+                  duration={currentDuration}
+                  currentTime={currentTime}
+                  level={stemLevels[id]}
+                  anySolo={anySolo}
+                  isSelectedForFx={selectedFxTarget === id}
+                  isExporting={exportingTarget === id}
+                  loopRange={loopEnabled && hasTrack ? loopRange : null}
+                  gridIntervalSec={gridIntervalSec}
+                  onVolumeChange={handleVolumeChange}
+                  onToggleMute={handleToggleMute}
+                  onToggleSolo={handleToggleSolo}
+                  onToggleEq={handleToggleStemEq}
+                  onToggleComp={handleToggleStemComp}
+                  onToggleFx={handleToggleStemFx}
+                  onSelectFx={(stemId) => {
+                    setSelectedFxTarget(stemId);
+                    setShowBottomDock(true);
+                    if (dockTab === 'mixer' || dockTab === 'export') {
+                      setDockTab('eq');
                     }
-                    fileInputRef={fileInputRef}
-                  />
-                )}
-
-                {pendingTrimSource && (
-                  <AudioTrimPanel
-                    buffer={pendingTrimSource.source.buffer}
-                    title={pendingTrimSource.source.title}
-                    artist={pendingTrimSource.source.artist}
-                    initialRange={pendingTrimSource.initialRange}
-                    isBusy={Boolean(separationProgress)}
-                    ensureAudioContext={() => engine.ensureContext()}
-                    onSeparateRange={(startSec, endSec) =>
-                      void handleSeparateTrimmedRange(startSec, endSec)
-                    }
-                    onSeparateFull={() => void handleSeparateFullPending()}
-                    onCancel={() => setPendingTrimSource(null)}
-                  />
-                )}
-              </div>
+                  }}
+                  onDownloadStem={(stemId) => void handleExport(stemId)}
+                  onSeek={handleSeek}
+                />
+              ))}
             </div>
-          )}
 
-          {/* 2-Pane Split Desktop Workspace: Left = Multitrack Arrangement | Right = Docked Studio Inspector */}
-          <div className="flex flex-1 min-h-0 flex-col lg:flex-row lg:overflow-hidden">
-            {/* Left/Center Main Multitrack Arrangement (Independently Scrollable) */}
+            {/* Synchronized Click Track Row */}
+            <ClickTrackRow
+              isGenerated={clickGenerated}
+              isGenerating={clickGenerating}
+              sourceLabel={clickSourceLabel}
+              hasTempoDrift={clickHasDrift}
+              hasTrackedBeats={trackedBeats.length >= 4}
+              settings={clickSettings}
+              detectedBpm={detectedBpm}
+              detectedOffset={detectedOffset}
+              peaks={clickPeaks}
+              duration={currentDuration}
+              currentTime={currentTime}
+              level={clickLevel}
+              isExporting={exportingTarget === 'click'}
+              loopRange={loopEnabled && hasTrack ? loopRange : null}
+              gridIntervalSec={gridIntervalSec}
+              onGenerateFromDrums={() => void generateClickFromDrums(true)}
+              onUpdate={handleUpdateClick}
+              onAlignDownbeatHere={handleAlignDownbeatHere}
+              onDownloadClick={() => void handleExport('click')}
+              onSeek={handleSeek}
+            />
+
+            {/* Compact Floating Quick-Import Action Bar on Empty Timeline Canvas */}
+            {!hasTrack && !sourceDrawerOpen && !pendingTrimSource && (
+              <div className="pointer-events-none flex flex-1 items-center justify-center p-4 lg:pl-[280px]">
+                <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-3 rounded-lg border border-[#1E222A]/40 bg-[#282D36]/92 px-4 py-2.5 text-[#F1F5F9] shadow-lg backdrop-blur-sm">
+                  <div className="flex items-center gap-2 text-xs text-[#D5DCE6]">
+                    <Upload className="h-4 w-4 text-[#E85D2A] shrink-0" />
+                    <span>Trascina un file audio sulla timeline oppure importa una sorgente</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="rounded bg-[#E85D2A] px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#D45121] whitespace-nowrap"
+                    >
+                      Carica file audio
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowSourceDrawer(true)}
+                      className="rounded border border-white/20 bg-[#383F4B] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] transition-colors hover:bg-[#474F5E] whitespace-nowrap"
+                    >
+                      YouTube / Registra / PC Locale (AI)
+                    </button>
+                    {savedSourceInfo && (
+                      <button
+                        type="button"
+                        onClick={() => void handleRetrySeparation()}
+                        className="rounded border border-[#10B981]/50 bg-[#10B981]/15 px-3 py-1.5 text-xs font-medium text-[#A7F3D0] transition-colors hover:bg-[#10B981]/25 whitespace-nowrap"
+                      >
+                        Riprendi &ldquo;{savedSourceInfo.title}&rdquo;
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Drag-and-Drop Overlay directly on the Arrangement */}
+            {isDraggingOnTimeline && (
+              <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center border-2 border-dashed border-[#E85D2A] bg-[#23272E]/75 backdrop-blur-[1px]">
+                <div className="rounded-lg bg-[#1E2229] px-5 py-3 text-sm font-semibold text-white shadow-xl">
+                  Rilascia il file audio per separare subito gli stem
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* LOWER DOCK: REAPER Vertical Mixing Console (MCP) + Full-Width EQ / Comp / FX / Export */}
+          {showBottomDock && (
             <section
-              aria-label="Mixer tracce separate"
-              className="flex flex-1 min-w-0 flex-col bg-[#13161B] lg:h-full lg:overflow-y-auto"
+              aria-label="Console Mixer e Rack Effetti"
+              className={`flex w-full shrink-0 flex-col border-t-2 border-[#171A20] bg-[#23272E] lg:overflow-hidden ${dockHeightClass}`}
             >
-              {/* Sticky Master Overview Timeline + Optional Loop A-B Sliders */}
-              <div className="sticky top-0 z-10 border-b border-white/[0.08] bg-[#101317]/95 px-3.5 py-2 backdrop-blur-sm">
-                <div className="mb-1 flex items-center justify-between gap-2 text-[11px] text-[#7E8898]">
-                  <span className="truncate">
-                    Timeline Master · Spazio: Play · C: Click · 1–
-                    {track.activeStems.length === 10 ? '0' : track.activeStems.length}: Mute · Shift: Solo
-                  </span>
-                  <span className="font-mono tabular-nums shrink-0 text-[#CBD5E1]">
-                    {formatTimecode(currentTime)} / {formatTimecode(track.duration)}
-                  </span>
+              {/* REAPER-Style Bottom Docker Tab Bar */}
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#181B21] bg-[#262B33] px-3 py-1">
+                <div
+                  role="tablist"
+                  aria-label="Sezioni dock studio"
+                  className="flex flex-wrap items-center gap-1 rounded bg-[#1B1F26] p-0.5 border border-black/30"
+                >
+                  {(
+                    [
+                      { id: 'mixer', label: 'Mixer Console' },
+                      { id: 'eq', label: 'EQ 6 Bande' },
+                      { id: 'comp', label: 'Compressore' },
+                      { id: 'fx', label: 'FX & Pitch' },
+                      { id: 'export', label: 'Esporta WAV' },
+                    ] as const
+                  ).map((tab) => {
+                    const active = dockTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => setDockTab(tab.id)}
+                        className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                          active
+                            ? 'bg-[#464E5C] text-white'
+                            : 'text-[#AEB6C2] hover:text-white'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    );
+                  })}
                 </div>
 
-                <WaveformCanvas
-                  peaks={track.masterPeaks}
-                  duration={track.duration}
-                  currentTime={currentTime}
-                  color="#E2E8F0"
-                  height={34}
-                  loopRange={loopEnabled ? loopRange : null}
-                  onSeek={handleSeek}
-                  ariaLabel="Timeline master interattiva"
-                />
+                <div className="flex items-center gap-2.5">
+                  <span className="hidden font-mono text-[11px] text-[#9BA3B0] sm:inline">
+                    Canale: <span className="text-[#EEF2F7]">{selectedChannelLabel}</span>
+                  </span>
 
-                {loopEnabled && (
-                  <div className="mt-2.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div className="flex items-center gap-2.5 text-xs">
-                      <span className="w-14 font-medium text-[#CBD5E1]">Inizio A</span>
-                      <input
-                        type="range"
-                        min={0}
-                        max={Math.max(0.5, loopRange[1] - 0.5)}
-                        step={0.1}
-                        value={loopRange[0]}
-                        onChange={(e) => {
-                          const nextA = parseFloat(e.target.value);
-                          setLoopRange([nextA, loopRange[1]]);
-                        }}
-                        className="studio-slider flex-1"
-                      />
-                      <span className="w-12 text-right font-mono text-[11px] tabular-nums text-[#8A94A3]">
-                        {formatTimecode(loopRange[0])}
-                      </span>
-                    </div>
-
-                    <div className="flex items-center gap-2.5 text-xs">
-                      <span className="w-14 font-medium text-[#CBD5E1]">Fine B</span>
-                      <input
-                        type="range"
-                        min={Math.min(track.duration - 0.2, loopRange[0] + 0.5)}
-                        max={track.duration}
-                        step={0.1}
-                        value={loopRange[1]}
-                        onChange={(e) => {
-                          const nextB = parseFloat(e.target.value);
-                          setLoopRange([loopRange[0], nextB]);
-                        }}
-                        className="studio-slider flex-1"
-                      />
-                      <span className="w-12 text-right font-mono text-[11px] tabular-nums text-[#8A94A3]">
-                        {formatTimecode(loopRange[1])}
-                      </span>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Dynamic 4, 6, 8, or 10 Interactive Stem Tracks */}
-              <div className="divide-y divide-white/[0.06]">
-                {track.activeStems.map((id) => {
-                  const stemPeaks = track.peaks[id];
-                  if (!stemPeaks) return null;
-                  return (
-                    <StemTrackRow
-                      key={id}
-                      stem={stemControls[id]}
-                      peaks={stemPeaks}
-                      duration={track.duration}
-                      currentTime={currentTime}
-                      level={stemLevels[id]}
-                      anySolo={anySolo}
-                      isSelectedForFx={selectedFxTarget === id}
-                      isExporting={exportingTarget === id}
-                      loopRange={loopEnabled ? loopRange : null}
-                      onVolumeChange={handleVolumeChange}
-                      onToggleMute={handleToggleMute}
-                      onToggleSolo={handleToggleSolo}
-                      onToggleEq={handleToggleStemEq}
-                      onToggleComp={handleToggleStemComp}
-                      onToggleFx={handleToggleStemFx}
-                      onSelectFx={(stemId) => {
-                        setSelectedFxTarget(stemId);
-                        setShowInspector(true);
-                        if (inspectorTab === 'export') {
-                          setInspectorTab('eq');
-                        }
-                      }}
-                      onDownloadStem={(stemId) => void handleExport(stemId)}
-                      onSeek={handleSeek}
-                    />
-                  );
-                })}
-              </div>
-
-              {/* Dedicated Synchronized Click Track Channel Strip (On-Demand from Isolated Drums) */}
-              <ClickTrackRow
-                isGenerated={clickGenerated}
-                isGenerating={clickGenerating}
-                sourceLabel={clickSourceLabel}
-                hasTempoDrift={clickHasDrift}
-                hasTrackedBeats={trackedBeats.length >= 4}
-                settings={clickSettings}
-                detectedBpm={detectedBpm}
-                detectedOffset={detectedOffset}
-                peaks={clickPeaks}
-                duration={track.duration}
-                currentTime={currentTime}
-                level={clickLevel}
-                isExporting={exportingTarget === 'click'}
-                loopRange={loopEnabled ? loopRange : null}
-                onGenerateFromDrums={() => void generateClickFromDrums(true)}
-                onUpdate={handleUpdateClick}
-                onAlignDownbeatHere={handleAlignDownbeatHere}
-                onDownloadClick={() => void handleExport('click')}
-                onSeek={handleSeek}
-              />
-            </section>
-
-            {/* Right Docked Studio Inspector (EQ | Compressore | FX & Pitch | Esporta) */}
-            {showInspector && (
-              <aside
-                aria-label="Ispettore Effetti ed Esportazione"
-                className="flex w-full shrink-0 flex-col border-t border-white/[0.08] bg-[#12151B] lg:h-full lg:w-[460px] lg:overflow-hidden lg:border-t-0 lg:border-l xl:w-[510px] 2xl:w-[550px]"
-              >
-                {/* Pinned Inspector Tabs */}
-                <div className="flex shrink-0 items-center justify-between gap-2 border-b border-white/[0.08] bg-[#0F1217] px-3 py-2">
                   <div
-                    role="tablist"
-                    aria-label="Sezioni ispettore studio"
-                    className="flex items-center gap-1 rounded-md bg-[#0A0C10] p-0.5"
+                    role="radiogroup"
+                    aria-label="Altezza pannello inferiore"
+                    className="hidden items-center gap-0.5 rounded bg-[#1B1F26] p-0.5 border border-black/30 lg:flex"
                   >
                     {(
                       [
-                        { id: 'eq', label: 'EQ 6 Bande' },
-                        { id: 'comp', label: 'Compressore' },
-                        { id: 'fx', label: 'FX & Pitch' },
-                        { id: 'export', label: 'Esporta WAV' },
+                        { id: 'compact', label: 'S' },
+                        { id: 'normal', label: 'M' },
+                        { id: 'tall', label: 'L' },
                       ] as const
-                    ).map((tab) => {
-                      const active = inspectorTab === tab.id;
-                      return (
-                        <button
-                          key={tab.id}
-                          type="button"
-                          role="tab"
-                          aria-selected={active}
-                          onClick={() => setInspectorTab(tab.id)}
-                          className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
-                            active
-                              ? 'bg-[#22262E] text-white'
-                              : 'text-[#8A94A3] hover:text-white'
-                          }`}
-                        >
-                          {tab.label}
-                        </button>
-                      );
-                    })}
+                    ).map((sz) => (
+                      <button
+                        key={sz.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={dockSize === sz.id}
+                        onClick={() => setDockSize(sz.id)}
+                        title={`Altezza dock ${sz.label}`}
+                        className={`h-6 w-6 rounded font-mono text-[10px] font-semibold transition-colors ${
+                          dockSize === sz.id
+                            ? 'bg-[#464E5C] text-white'
+                            : 'text-[#9BA3B0] hover:text-white'
+                        }`}
+                      >
+                        {sz.label}
+                      </button>
+                    ))}
                   </div>
 
                   <button
                     type="button"
-                    onClick={() => setShowInspector(false)}
-                    title="Chiudi pannello ispettore"
-                    aria-label="Chiudi pannello ispettore"
-                    className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#8A94A3] transition-colors hover:bg-white/[0.06] hover:text-white shrink-0"
+                    onClick={() => setShowBottomDock(false)}
+                    title="Nascondi dock inferiore"
+                    aria-label="Nascondi dock inferiore"
+                    className="inline-flex h-6 w-6 items-center justify-center rounded text-[#AEB6C2] transition-colors hover:bg-white/[0.08] hover:text-white"
                   >
-                    <X className="h-3.5 w-3.5" />
+                    <ChevronDown className="h-4 w-4" />
                   </button>
                 </div>
+              </div>
 
-                {/* Independently Scrollable Inspector Content */}
-                <div className="flex-1 min-h-0 overflow-y-auto p-3.5 lg:p-4">
-                  {inspectorTab === 'export' ? (
-                    <ExportPanel
-                      docked
-                      trackTitle={track.title}
-                      sampleRate={track.sampleRate}
-                      activeStems={track.activeStems}
-                      clickSettings={clickSettings}
-                      clickGenerated={clickGenerated}
-                      includeFx={includeFxInExport}
-                      exportingTarget={exportingTarget}
-                      stemControls={stemControls}
-                      onToggleIncludeFx={setIncludeFxInExport}
-                      onExport={(target) => void handleExport(target)}
-                    />
+              {/* Dock Content */}
+              {dockTab === 'mixer' ? (
+                <div className="min-h-[256px] flex-1 overflow-hidden lg:min-h-0">
+                  <MixerConsole
+                    hasTrack={hasTrack}
+                    activeStems={activeStems}
+                    stemControls={stemControls}
+                    stemLevels={stemLevels}
+                    masterFx={masterFx}
+                    masterLevel={masterLevel}
+                    selectedFxTarget={selectedFxTarget}
+                    anySolo={anySolo}
+                    exportingTarget={exportingTarget}
+                    clickSettings={clickSettings}
+                    clickGenerated={clickGenerated}
+                    clickGenerating={clickGenerating}
+                    clickLevel={clickLevel}
+                    onSelectChannel={setSelectedFxTarget}
+                    onOpenChannelFx={(target, tab = 'eq') => {
+                      setSelectedFxTarget(target);
+                      setDockTab(tab);
+                    }}
+                    onMasterVolumeChange={(val) =>
+                      setMasterFx((prev) => ({ ...prev, volume: val }))
+                    }
+                    onToggleMasterEq={() =>
+                      handleToggleGlobalEq('master', !masterFx.eq.enabled)
+                    }
+                    onToggleMasterComp={() =>
+                      handleUpdateCompressor('master', {
+                        enabled: !masterFx.compressor.enabled,
+                      })
+                    }
+                    onToggleMasterReverb={() =>
+                      handleUpdateReverb({ enabled: !masterFx.reverb.enabled })
+                    }
+                    onVolumeChange={handleVolumeChange}
+                    onPanChange={handleUpdateStemPan}
+                    onReverbSendChange={handleUpdateStemReverbSend}
+                    onToggleMute={handleToggleMute}
+                    onToggleSolo={handleToggleSolo}
+                    onToggleEq={handleToggleStemEq}
+                    onToggleComp={handleToggleStemComp}
+                    onToggleFx={handleToggleStemFx}
+                    onDownloadStem={(id) => void handleExport(id)}
+                    onToggleClick={handleToggleClick}
+                    onUpdateClickVolume={(vol) => handleUpdateClick({ volume: vol })}
+                    onDownloadClick={() => void handleExport('click')}
+                  />
+                </div>
+              ) : (
+                <div className="flex-1 min-h-0 overflow-y-auto bg-[#23272E] p-3.5 lg:px-5 lg:py-3.5">
+                  {dockTab === 'export' ? (
+                    track ? (
+                      <ExportPanel
+                        docked
+                        trackTitle={track.title}
+                        sampleRate={track.sampleRate}
+                        activeStems={track.activeStems}
+                        clickSettings={clickSettings}
+                        clickGenerated={clickGenerated}
+                        includeFx={includeFxInExport}
+                        exportingTarget={exportingTarget}
+                        stemControls={stemControls}
+                        onToggleIncludeFx={setIncludeFxInExport}
+                        onExport={(target) => void handleExport(target)}
+                      />
+                    ) : (
+                      <div className="flex h-full min-h-[180px] flex-col items-center justify-center gap-3 text-center">
+                        <p className="text-sm font-medium text-[#E2E8F0]">
+                          Carica e separa un brano per esportare gli stem o il mix in WAV.
+                        </p>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => fileInputRef.current?.click()}
+                            className="rounded bg-[#E85D2A] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#D45121]"
+                          >
+                            Carica file audio
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setShowSourceDrawer(true)}
+                            className="rounded border border-white/15 bg-[#343A46] px-3.5 py-1.5 text-xs font-medium text-[#E2E8F0] transition-colors hover:bg-[#434B59]"
+                          >
+                            Apri sorgente / PC Locale
+                          </button>
+                        </div>
+                      </div>
+                    )
                   ) : (
                     <EffectsRack
                       docked
-                      activeTab={inspectorTab}
+                      activeTab={dockTab}
                       activeStems={activeStems}
                       selectedTarget={selectedFxTarget}
                       onSelectTarget={setSelectedFxTarget}
@@ -2096,132 +2251,11 @@ export default function App() {
                     />
                   )}
                 </div>
-              </aside>
-            )}
-          </div>
-        </main>
-      ) : (
-        /* Empty Import Workspace (No Track Loaded Yet) */
-        <>
-          <main
-            id="studio"
-            className="mx-auto flex w-full max-w-[1320px] flex-1 flex-col gap-6 px-4 py-6 sm:px-6"
-          >
-            <SourceInputPanel
-              separationMode={separationMode}
-              onChangeSeparationMode={handleChangeSeparationMode}
-              separationEngine={separationEngine}
-              onChangeSeparationEngine={handleChangeSeparationEngine}
-              stage1Profile={stage1Profile}
-              onChangeStage1Profile={handleChangeStage1Profile}
-              trimBeforeSeparate={trimBeforeSeparate}
-              onChangeTrimBeforeSeparate={setTrimBeforeSeparate}
-              serverPipeline={serverPipeline}
-              serverHealth={serverHealth}
-              serverChecking={serverChecking}
-              localLaunching={localLaunching}
-              localLaunchHint={localLaunchHint}
-              onChangeServerPipeline={handleChangeServerPipeline}
-              onCheckServer={() => void handleCheckServer(false)}
-              onLaunchLocalServer={handleLaunchLocalServer}
-              onShutdownLocalServer={() => void handleShutdownLocalServer()}
-              onClearLocalServerConfig={handleClearLocalServerConfig}
-              separationProgress={separationProgress}
-              savedSourceInfo={savedSourceInfo}
-              hasActiveTrack={false}
-              onRetrySeparation={() => void handleRetrySeparation()}
-              onOpenTrimSavedSource={() => void handleOpenTrimPanel()}
-              onDownloadSavedSource={() => void handleDownloadSavedSourceWav()}
-              onDiscardSavedSource={handleDiscardSavedSource}
-              errorMessage={errorMessage}
-              onDismissError={() => setErrorMessage(null)}
-              onCancelSeparation={() => {
-                abortRef.current?.abort();
-                setSeparationProgress(null);
-              }}
-              ensureAudioContext={() => engine.ensureContext()}
-              onProcessAudioFile={(file, meta) => void handleProcessAudioFile(file, meta)}
-              onProcessArrayBuffer={(buf, meta) => void processArrayBuffer(buf, meta)}
-              onProcessAudioBuffer={(audioBuf, meta) =>
-                void processAudioBuffer(audioBuf, meta)
-              }
-              fileInputRef={fileInputRef}
-            />
-
-            {pendingTrimSource && (
-              <AudioTrimPanel
-                buffer={pendingTrimSource.source.buffer}
-                title={pendingTrimSource.source.title}
-                artist={pendingTrimSource.source.artist}
-                initialRange={pendingTrimSource.initialRange}
-                isBusy={Boolean(separationProgress)}
-                ensureAudioContext={() => engine.ensureContext()}
-                onSeparateRange={(startSec, endSec) =>
-                  void handleSeparateTrimmedRange(startSec, endSec)
-                }
-                onSeparateFull={() => void handleSeparateFullPending()}
-                onCancel={() => setPendingTrimSource(null)}
-              />
-            )}
-
-            <section
-              aria-label="Nessuna traccia caricata"
-              className="flex flex-col items-center justify-center rounded-xl border border-dashed border-white/[0.1] bg-[#14171C]/60 px-6 py-12 text-center"
-            >
-              <h2 className="text-base font-semibold text-[#F3F5F7]">
-                Nessun brano caricato nel mixer
-              </h2>
-              <p className="mt-1.5 max-w-xl text-sm text-[#8A94A3]">
-                Carica un file audio o registra una scheda per aprire la vista DAW a schermo intero con tracce multitraccia, ispettore EQ/Compressore/FX laterale e metronomo sincronizzato dalla batteria.
-              </p>
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="mt-5 rounded-lg bg-[#E85D2A] px-5 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#D45121] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E85D2A]"
-              >
-                Carica file audio
-              </button>
+              )}
             </section>
-
-            <section
-              id="dettagli"
-              className="grid grid-cols-1 gap-6 border-t border-white/[0.07] pt-6 md:grid-cols-3"
-            >
-              <div>
-                <h3 className="text-sm font-semibold text-[#F3F5F7]">
-                  Pipeline a Cascata UVR + BS-RoFormer (4→10 Stem)
-                </h3>
-                <p className="mt-1.5 text-xs leading-relaxed text-[#8A94A3]">
-                  Di default separa in 4 stem con pipeline sequenziale stile MVSEP/UVR5 e cache OPFS/locale per espandere rapidamente a 6, 8 o 10 stem senza ricaricare l’audio.
-                </p>
-              </div>
-              <div>
-                <h3 className="text-sm font-semibold text-[#F3F5F7]">
-                  EQ 6 Bande, Compressore &amp; Pitch Shifter
-                </h3>
-                <p className="mt-1.5 text-xs leading-relaxed text-[#8A94A3]">
-                  Motore Web Audio sincronizzato al campione con EQ parametrico 6 bande e compressore dinamico con GR meter per ogni canale, pitch ±12 semitoni / 432 Hz e riverbero Convolver stereo.
-                </p>
-              </div>
-              <div>
-                <h3 className="text-sm font-semibold text-[#F3F5F7]">
-                  Pronto per GitHub Pages
-                </h3>
-                <p className="mt-1.5 text-xs leading-relaxed text-[#8A94A3]">
-                  Nessun backend remoto: i file restano sul tuo dispositivo e il rendering WAV offline di ogni stem, click o mix completo gira con OfflineAudioContext.
-                </p>
-              </div>
-            </section>
-          </main>
-
-          <footer className="mt-6 border-t border-white/[0.06] py-4">
-            <div className="mx-auto flex max-w-[1320px] flex-wrap items-center justify-between gap-4 px-4 text-xs text-[#64748B] sm:px-6">
-              <span>StemForge · Web Audio API Studio</span>
-              <span>100% lato client · Compatibile con GitHub Pages</span>
-            </div>
-          </footer>
-        </>
-      )}
+          )}
+        </div>
+      </main>
 
       <LocalAccessGuideModal
         isOpen={showLocalAccessGuide}

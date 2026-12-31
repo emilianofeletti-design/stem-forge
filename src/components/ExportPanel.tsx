@@ -34,25 +34,21 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
       id="esporta"
       className={
         docked
-          ? 'flex flex-col gap-4'
+          ? 'flex flex-col gap-3.5'
           : 'rounded-xl border border-white/[0.08] bg-[#14171C] p-5 sm:p-6'
       }
     >
-      <div
-        className={`flex flex-col gap-3.5 border-b border-white/[0.07] pb-4 ${
-          docked ? '' : 'lg:flex-row lg:items-center lg:justify-between'
-        }`}
-      >
+      <div className="flex flex-col gap-3 border-b border-white/[0.07] pb-3.5 lg:flex-row lg:items-center lg:justify-between">
         <div className="min-w-0">
           <h2 className="text-sm font-semibold text-[#F3F5F7]">
-            Esportazione WAV ({activeStems.length} Stem + Click)
+            Esportazione Tracce WAV ({activeStems.length} Stem + Click)
           </h2>
           <p className="mt-0.5 truncate text-[11px] text-[#8A94A3]">
-            {trackTitle} · PCM 16-bit · {(sampleRate / 1000).toFixed(1)} kHz Stereo
+            {trackTitle} · PCM 16-bit · {(sampleRate / 1000).toFixed(1)} kHz Stereo · Rendering offline nel browser
           </p>
         </div>
 
-        <div className={`flex flex-wrap items-center gap-3 ${docked ? 'flex-col items-stretch' : ''}`}>
+        <div className="flex flex-wrap items-center gap-3.5">
           <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[#CBD5E1] select-none">
             <input
               type="checkbox"
@@ -67,9 +63,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
             type="button"
             disabled={exportingTarget !== null}
             onClick={() => onExport('mix')}
-            className={`inline-flex items-center justify-center gap-2 rounded-lg bg-[#E85D2A] px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#D45121] disabled:opacity-50 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E85D2A] ${
-              docked ? 'w-full' : ''
-            }`}
+            className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#E85D2A] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#D45121] disabled:opacity-50 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E85D2A]"
           >
             {exportingTarget === 'mix' ? (
               <>
@@ -88,15 +82,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
         </div>
       </div>
 
-      <div
-        className={`grid grid-cols-1 gap-2 sm:grid-cols-2 ${
-          docked
-            ? ''
-            : activeStems.length === 6
-              ? 'mt-4 lg:grid-cols-3'
-              : 'mt-4 lg:grid-cols-4'
-        }`}
-      >
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-5">
         {activeStems.map((id) => {
           const stem = stemControls[id];
           const busy = exportingTarget === id;
@@ -138,9 +124,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
           type="button"
           disabled={exportingTarget !== null}
           onClick={() => onExport('click')}
-          className={`flex items-center justify-between gap-2 rounded-lg border border-[#FBBF24]/25 bg-[#12161E] px-3 py-2.5 text-left transition-colors hover:border-[#FBBF24]/50 hover:bg-[#181D27] disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
-            docked ? 'sm:col-span-2' : ''
-          }`}
+          className="flex items-center justify-between gap-2 rounded-lg border border-[#FBBF24]/25 bg-[#12161E] px-3 py-2.5 text-left transition-colors hover:border-[#FBBF24]/50 hover:bg-[#181D27] disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[#E85D2A]"
         >
           <div className="flex min-w-0 items-center gap-2.5">
             <span
@@ -157,8 +141,8 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
                       clickSettings.followDrums
                         ? 'Live Batteria'
                         : clickSettings.timeSignature
-                    } · WAV`
-                  : 'Genera da Batteria · WAV'}
+                    }`
+                  : 'Genera da Batteria'}
               </div>
             </div>
           </div>
