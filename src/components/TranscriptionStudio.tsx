@@ -128,7 +128,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   const [editingLyrics, setEditingLyrics] = useState(false);
 
   const [quantize, setQuantize] = useState<QuantizeGrid>(8);
-  const [sensitivity, setSensitivity] = useState<number>(0.52);
+  const [sensitivity, setSensitivity] = useState<number>(0.55);
   const [styleProfile, setStyleProfile] = useState<TranscriptionStyleProfile>('auto');
   const [fretboardZone, setFretboardZone] = useState<FretboardZone>('auto');
   const [viewMode, setViewMode] = useState<ScoreViewMode>('both');
@@ -718,34 +718,26 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={() => {
-              if (onToggleMaximized) {
-                onToggleMaximized();
-              } else {
-                setLocalExpanded((v) => !v);
-              }
-            }}
-            title={
-              (onToggleMaximized ? isMaximized : isExpanded)
-                ? 'Mostra anche le tracce audio sopra'
-                : 'Espandi trascrizione a tutto schermo'
-            }
-            className="inline-flex h-7 items-center gap-1 rounded border border-white/[0.14] bg-[#2D323B] px-2.5 text-[11px] font-medium text-[#CBD5E1] transition-colors hover:bg-[#3D4452] hover:text-white"
-          >
-            {(onToggleMaximized ? isMaximized : isExpanded) ? (
-              <>
-                <Minimize2 className="h-3.5 w-3.5" />
-                Mostra tracce
-              </>
-            ) : (
-              <>
-                <Maximize2 className="h-3.5 w-3.5" />
-                Tutto schermo
-              </>
-            )}
-          </button>
+          {!onToggleMaximized && (
+            <button
+              type="button"
+              onClick={() => setLocalExpanded((v) => !v)}
+              title={isExpanded ? 'Torna al dock inferiore' : 'Espandi trascrizione a tutto schermo'}
+              className="inline-flex h-7 items-center gap-1 rounded border border-white/[0.14] bg-[#2D323B] px-2.5 text-[11px] font-medium text-[#CBD5E1] transition-colors hover:bg-[#3D4452] hover:text-white"
+            >
+              {isExpanded ? (
+                <>
+                  <Minimize2 className="h-3.5 w-3.5" />
+                  Riduci
+                </>
+              ) : (
+                <>
+                  <Maximize2 className="h-3.5 w-3.5" />
+                  Tutto schermo
+                </>
+              )}
+            </button>
+          )}
         </div>
       </div>
 
@@ -1169,7 +1161,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
                     className={
                       workspaceLayout === 'editor'
                         ? 'flex flex-1 min-h-0 flex-col overflow-hidden'
-                        : 'h-[260px] shrink-0 overflow-hidden'
+                        : 'h-[214px] shrink-0 overflow-hidden'
                     }
                   >
                     <ScoreQuickEditor

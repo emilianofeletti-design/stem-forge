@@ -4,7 +4,6 @@ import {
   ChevronDown,
   Download,
   FolderOpen,
-  Layers,
   Loader2,
   Maximize2,
   Minimize2,
@@ -1638,7 +1637,8 @@ export default function App() {
 
       {/* Always-Active Edge-to-Edge Desktop DAW Workspace (100vw x 100vh) */}
       <main id="studio" className="flex flex-1 min-h-0 w-full flex-col lg:overflow-hidden">
-        {/* Docked Session Strip: Track Info + Quick Source / Trim / Engine / Stem / Dock Controls */}
+        {/* Docked Session Strip: hidden when Trascrizione is maximized to give sheet music maximum height */}
+        {!isScoreMaximized && (
         <div className="shrink-0 flex flex-col gap-2 border-b border-[#1A1D23] bg-[#2C313A] px-3.5 py-1.5 lg:flex-row lg:items-center lg:justify-between lg:px-4">
           <div className="flex min-w-0 items-center gap-3">
             <div className="min-w-0">
@@ -1881,10 +1881,12 @@ export default function App() {
             </button>
           </div>
         </div>
+        )}
 
         {/* Docked Transport & Quick Mix Presets */}
         <div className="shrink-0">
           <TransportBar
+            compact={isScoreMaximized}
             isPlaying={isPlaying}
             currentTime={currentTime}
             duration={currentDuration}
@@ -2002,101 +2004,8 @@ export default function App() {
 
         {/* REAPER-Style Vertical Split: Upper Arrangement (TCP + Ruler + Clips) | Lower Docked Console / FX / Export */}
         <div className="flex flex-1 min-h-0 w-full flex-col lg:overflow-hidden">
-          {/* UPPER PANE: Miniaturized Strip when Trascrizione is Maximized, or Full Multitrack Arrangement */}
-          {isScoreMaximized ? (
-            <div
-              aria-label="Tracce multitraccia miniaturizzate"
-              className="shrink-0 flex flex-wrap items-center justify-between gap-3 border-b border-[#171A20] bg-[#262B33] px-3.5 py-1.5 text-[11px]"
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <span className="inline-flex items-center gap-1.5 font-medium text-[#D5DCE6] whitespace-nowrap">
-                  <Layers className="h-3.5 w-3.5 text-[#E85D2A]" />
-                  Tracce miniaturizzate
-                </span>
-                <div className="hidden items-center gap-1 sm:flex">
-                  {activeStems.map((id) => {
-                    const ctrl = stemControls[id];
-                    const dimmed = ctrl.muted || (anySolo && !ctrl.solo);
-                    return (
-                      <button
-                        key={id}
-                        type="button"
-                        onClick={() => handleToggleSolo(id)}
-                        title={
-                          ctrl.solo
-                            ? `Disattiva Solo su ${ctrl.label}`
-                            : `Ascolta solo ${ctrl.label}`
-                        }
-                        className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] transition-colors ${
-                          ctrl.solo
-                            ? 'bg-[#E85D2A]/25 text-white ring-1 ring-[#E85D2A]/70'
-                            : dimmed
-                              ? 'bg-[#1B1F26] opacity-40 text-[#9BA3B0] hover:opacity-80'
-                              : 'bg-[#1B1F26] text-[#E2E8F0] hover:bg-[#2B313C]'
-                        }`}
-                      >
-                        <span
-                          className="h-1.5 w-1.5 rounded-full"
-                          style={{ backgroundColor: ctrl.color }}
-                        />
-                        {ctrl.label}
-                        {ctrl.solo && (
-                          <span className="font-mono text-[9px] font-bold text-[#FDBA74]">S</span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Interactive Mini Timeline Scrubber */}
-              {currentDuration > 0 && (
-                <div
-                  role="slider"
-                  aria-label="Posizione nel brano"
-                  aria-valuemin={0}
-                  aria-valuemax={Math.round(currentDuration)}
-                  aria-valuenow={Math.round(currentTime)}
-                  tabIndex={0}
-                  onClick={(e) => {
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    const ratio = Math.max(
-                      0,
-                      Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))
-                    );
-                    handleSeek(ratio * currentDuration);
-                  }}
-                  className="relative hidden h-2 flex-1 min-w-[140px] max-w-[360px] cursor-pointer overflow-hidden rounded-full bg-[#15181E] md:block"
-                  title="Clicca per spostare la riproduzione"
-                >
-                  <div
-                    className="h-full bg-[#E85D2A]"
-                    style={{
-                      width: `${Math.max(0, Math.min(100, (currentTime / currentDuration) * 100))}%`,
-                    }}
-                  />
-                </div>
-              )}
-
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setScoreFocusMode(false)}
-                  className="inline-flex h-6 items-center gap-1 rounded border border-white/[0.14] bg-[#323844] px-2 text-[10px] font-medium text-[#E8EDF4] transition-colors hover:bg-[#414959] hover:text-white"
-                >
-                  <Minimize2 className="h-3 w-3" />
-                  Mostra tracce
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDockTab('mixer')}
-                  className="inline-flex h-6 items-center gap-1 rounded border border-white/[0.1] bg-[#1E2229] px-2 text-[10px] font-medium text-[#CBD5E1] transition-colors hover:bg-[#2F3541] hover:text-white"
-                >
-                  Torna al Mixer
-                </button>
-              </div>
-            </div>
-          ) : (
+          {/* UPPER PANE: Collapsed completely when Trascrizione is maximized (stem Solo pills move into the Dock Bar) */}
+          {!isScoreMaximized && (
             <section
               aria-label="Arrangiamento tracce multitraccia"
               onDragOver={handleTimelineDragOver}
@@ -2272,10 +2181,50 @@ export default function App() {
                   })}
                 </div>
 
-                <div className="flex items-center gap-2.5">
-                  <span className="hidden font-mono text-[11px] text-[#9BA3B0] sm:inline">
-                    Canale: <span className="text-[#EEF2F7]">{selectedChannelLabel}</span>
-                  </span>
+                {/* Compact Solo Stem Chips integrated directly inside the Dock Bar when Trascrizione is Maximized */}
+                {isScoreMaximized && (
+                  <div className="hidden items-center gap-1 xl:flex">
+                    {activeStems.map((id) => {
+                      const ctrl = stemControls[id];
+                      const dimmed = ctrl.muted || (anySolo && !ctrl.solo);
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          onClick={() => handleToggleSolo(id)}
+                          title={
+                            ctrl.solo
+                              ? `Disattiva Solo su ${ctrl.label}`
+                              : `Ascolta solo ${ctrl.label}`
+                          }
+                          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] transition-colors ${
+                            ctrl.solo
+                              ? 'bg-[#E85D2A]/25 text-white ring-1 ring-[#E85D2A]/70'
+                              : dimmed
+                                ? 'bg-[#1B1F26] opacity-40 text-[#9BA3B0] hover:opacity-80'
+                                : 'bg-[#1B1F26] text-[#E2E8F0] hover:bg-[#2B313C]'
+                          }`}
+                        >
+                          <span
+                            className="h-1.5 w-1.5 rounded-full"
+                            style={{ backgroundColor: ctrl.color }}
+                          />
+                          {ctrl.label}
+                          {ctrl.solo && (
+                            <span className="font-mono text-[9px] font-bold text-[#FDBA74]">S</span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="flex items-center gap-2">
+                  {!isScoreMaximized && (
+                    <span className="hidden font-mono text-[11px] text-[#9BA3B0] sm:inline">
+                      Canale: <span className="text-[#EEF2F7]">{selectedChannelLabel}</span>
+                    </span>
+                  )}
 
                   {dockTab === 'score' && (
                     <button

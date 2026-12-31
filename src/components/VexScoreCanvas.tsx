@@ -63,10 +63,17 @@ const MeasureCard: React.FC<MeasureCardProps> = React.memo(
     const showStaff = !isGuitarOrBass || viewMode === 'both' || viewMode === 'staff';
     const showTab = isGuitarOrBass && (viewMode === 'both' || viewMode === 'tab');
     const tuning = GUITAR_TUNINGS[tuningId];
-    // Generous vertical spacing so notation notes/stems never collide with tab lines
-    const tabY = showStaff ? 144 : 22;
-    const tabHeight = tuning.openMidi.length * 13 + 38;
-    const height = showStaff && showTab ? tabY + tabHeight : showTab ? tabHeight + 24 : 138;
+    const numStrings = tuning.openMidi.length;
+    const tabLineSpacing = 13;
+    // With explicit spaceAboveStaffLn: 1 on TabStave, string 1 starts at tabY + 13 and string N ends at tabY + N * 13
+    const tabY = showStaff ? 120 : 8;
+    const tabBlockHeight = numStrings * tabLineSpacing + 32;
+    const height =
+      showStaff && showTab
+        ? tabY + tabBlockHeight
+        : showTab
+          ? tabY + tabBlockHeight
+          : 128;
 
     useEffect(() => {
       const host = containerRef.current;
@@ -91,14 +98,17 @@ const MeasureCard: React.FC<MeasureCardProps> = React.memo(
               : 'treble';
 
         // Standard guitar & bass notation is written 1 octave (+12 semitones) above sounding pitch
-        // (Treble 8vb / Bass 8vb) — avoids 7 ledger lines crashing into the Tablature below!
+        // (Treble 8vb / Bass 8vb) so low notes read naturally without crashing into the TAB below.
         const staffDisplayShift = isGuitarOrBass ? 12 : 0;
 
         let notationStave: Stave | null = null;
         let tabStave: TabStave | null = null;
 
         if (showStaff) {
-          notationStave = new Stave(staveX, 20, staveW);
+          notationStave = new Stave(staveX, 12, staveW, {
+            spaceAboveStaffLn: 2,
+            spaceBelowStaffLn: 2,
+          });
           if (isFirstInRow) notationStave.addClef(clef);
           if (isFirstMeasure) notationStave.addTimeSignature(timeSignature);
           notationStave.setContext(context).draw();
@@ -106,8 +116,12 @@ const MeasureCard: React.FC<MeasureCardProps> = React.memo(
 
         if (showTab) {
           tabStave = new TabStave(staveX, tabY, staveW, {
-            numLines: tuning.openMidi.length,
+            numLines: numStrings,
+            spacingBetweenLinesPx: tabLineSpacing,
+            spaceAboveStaffLn: 1,
+            spaceBelowStaffLn: 1,
           });
+          tabStave.setNumLines(numStrings);
           if (isFirstInRow) tabStave.addTabGlyph();
           tabStave.setContext(context).draw();
         }
@@ -323,7 +337,7 @@ const MeasureCard: React.FC<MeasureCardProps> = React.memo(
       instrument,
       isGuitarOrBass,
       tuningId,
-      tuning.openMidi.length,
+      numStrings,
       tuning.maxFret,
       viewMode,
       timeSignature,

@@ -34,6 +34,7 @@ interface TransportBarProps {
   onPlaybackRateChange: (rate: number) => void;
   onPitchSemitonesChange: (semitones: number) => void;
   onApplyPreset: (preset: MixPreset) => void;
+  compact?: boolean;
 }
 
 export function formatTimecode(seconds: number): string {
@@ -69,9 +70,14 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   onPlaybackRateChange,
   onPitchSemitonesChange,
   onApplyPreset,
+  compact = false,
 }) => {
   return (
-    <div className="flex flex-col gap-1.5 border-b border-[#1A1D22] bg-[#2C313A] px-3 py-2 lg:px-4">
+    <div
+      className={`flex flex-col border-b border-[#1A1D22] bg-[#2C313A] px-3 lg:px-4 ${
+        compact ? 'py-1.5' : 'gap-1.5 py-2'
+      }`}
+    >
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         {/* Primary Playback Controls & LCD Timecode */}
         <div className="flex items-center gap-1.5">
@@ -251,28 +257,30 @@ export const TransportBar: React.FC<TransportBarProps> = ({
         </div>
       </div>
 
-      {/* Quick Mix Presets Row */}
-      <div className="flex flex-wrap items-center gap-1.5 border-t border-white/[0.08] pt-1.5">
-        <span className="mr-1 text-[11px] font-medium text-[#A0AAB8]">Preset mix</span>
-        {MIX_PRESETS.map((preset) => {
-          const active = activePresetId === preset.id;
-          return (
-            <button
-              key={preset.id}
-              type="button"
-              onClick={() => onApplyPreset(preset)}
-              title={preset.description}
-              className={`rounded border px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
-                active
-                  ? 'border-[#22C55E] bg-[#16A34A]/25 text-[#BBF7D0]'
-                  : 'border-white/[0.12] bg-[#373D48] text-[#D8DFE8] hover:bg-[#454C5A] hover:text-white'
-              }`}
-            >
-              {preset.name}
-            </button>
-          );
-        })}
-      </div>
+      {/* Quick Mix Presets Row (hidden in compact full-screen Transcription mode) */}
+      {!compact && (
+        <div className="flex flex-wrap items-center gap-1.5 border-t border-white/[0.08] pt-1.5">
+          <span className="mr-1 text-[11px] font-medium text-[#A0AAB8]">Preset mix</span>
+          {MIX_PRESETS.map((preset) => {
+            const active = activePresetId === preset.id;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                onClick={() => onApplyPreset(preset)}
+                title={preset.description}
+                className={`rounded border px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
+                  active
+                    ? 'border-[#22C55E] bg-[#16A34A]/25 text-[#BBF7D0]'
+                    : 'border-white/[0.12] bg-[#373D48] text-[#D8DFE8] hover:bg-[#454C5A] hover:text-white'
+                }`}
+              >
+                {preset.name}
+              </button>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 };

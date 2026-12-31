@@ -611,7 +611,7 @@ export const ScoreQuickEditor: React.FC<ScoreQuickEditorProps> = ({
                   <div
                     key={stringNum}
                     className="flex items-center border-b border-white/[0.06] last:border-b-0"
-                    style={{ height: 32 }}
+                    style={{ height: 26 }}
                   >
                     <div className="sticky left-0 z-20 flex h-full w-14 shrink-0 items-center justify-between border-r border-[#111419] bg-[#262B33] px-2 font-mono text-xs font-bold text-[#E2E8F0]">
                       <span className="text-[10px] text-[#8E98A8]">{stringNum}</span>
@@ -742,7 +742,7 @@ export const ScoreQuickEditor: React.FC<ScoreQuickEditorProps> = ({
                   <div
                     key={piece}
                     className="flex items-center border-b border-white/[0.06] last:border-b-0"
-                    style={{ height: 30 }}
+                    style={{ height: 25 }}
                   >
                     <button
                       type="button"
