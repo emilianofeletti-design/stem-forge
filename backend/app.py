@@ -417,7 +417,7 @@ async def lifespan(_app: FastAPI):
     _purge_all_temp_jobs()
 
 
-app = FastAPI(title="StemForge Local AI Engine", version="1.2.7", lifespan=lifespan)
+app = FastAPI(title="StemForge Local AI Engine", version="1.2.8", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -839,11 +839,12 @@ def _run_async_job_worker(
 def _purge_finished_jobs_except(keep_job_id: str) -> None:
     """Deletes previous finished job folders when a new song starts so disk never accumulates."""
     with _jobs_lock:
-        active_ids = {
+        active_ids = {keep_job_id} if keep_job_id else set()
+        active_ids.update(
             jid
             for jid, info in _jobs_state.items()
-            if jid == keep_job_id or info.get("status") in ("queued", "running")
-        }
+            if info.get("status") in ("queued", "running")
+        )
         old_ids = [jid for jid in list(_jobs_state.keys()) if jid not in active_ids]
         for jid in old_ids:
             _jobs_state.pop(jid, None)
@@ -861,14 +862,13 @@ def _purge_finished_jobs_except(keep_job_id: str) -> None:
 def _enqueue_job(
     input_path: Path, job_id: str, job_dir: Path, pipeline: str, mode: str
 ) -> Dict[str, object]:
-    _purge_finished_jobs_except(job_id)
     now = time.time()
     with _jobs_lock:
         _jobs_state[job_id] = {
             "jobId": job_id,
             "status": "queued",
             "stage": "queued",
-            "stageLabel": "File ricevuto: avvio separazione sul server...",
+            "stageLabel": "File ricevuto: avvio separazione sul PC Locale...",
             "percent": 16,
             "startedAt": now,
             "updatedAt": now,
@@ -878,6 +878,7 @@ def _enqueue_job(
             "result": None,
             "error": None,
         }
+    _purge_finished_jobs_except(job_id)
 
     # Count job immediately so idle watchdog can never fire before thread starts
     manager.begin_job()
