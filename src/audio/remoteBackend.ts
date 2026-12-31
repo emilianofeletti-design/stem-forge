@@ -1,10 +1,8 @@
 import {
   SEPARATION_MODE_CONFIG,
-  createInitialClickSettings,
   type SeparatedTrack,
   type StemId,
 } from '../types/audio';
-import { detectBpmAndOffset, generateClickBuffer } from './clickTrack';
 import {
   extractPeaks,
   splitDrumsStem,
@@ -1360,25 +1358,14 @@ export async function separateViaRemoteServer(
 
   onProgress?.({
     stage: 'finalizing',
-    label: 'Rilevamento BPM, griglia Click e forme d’onda...',
+    label: 'Generazione forme d’onda e caricamento mixer...',
     percent: 97,
   });
-
-  const rhythmRef = outBuffers.drums ?? outBuffers.kick ?? sourceBuffer;
-  const { bpm, beatOffset } = detectBpmAndOffset(rhythmRef);
-  const initialClick = createInitialClickSettings(bpm, beatOffset);
-  const clickBuffer = generateClickBuffer(
-    audioCtx,
-    sixResult.stems.vocals.duration,
-    sixResult.sampleRate,
-    initialClick
-  );
 
   const peaks: Partial<Record<StemId, Float32Array>> = {};
   for (const id of activeStems) {
     if (outBuffers[id]) peaks[id] = extractPeaks(outBuffers[id]!);
   }
-  const clickPeaks = extractPeaks(clickBuffer);
   const masterPeaks = extractPeaks(sourceBuffer);
 
   onProgress?.({
@@ -1396,16 +1383,16 @@ export async function separateViaRemoteServer(
     thumbnailUrl: options.thumbnailUrl,
     duration: sixResult.stems.vocals.duration,
     sampleRate: sixResult.sampleRate,
-    bpm,
-    beatOffset,
+    bpm: null,
+    beatOffset: 0,
     mode,
     engineUsed: 'server',
     engineBackend: 'server',
     activeStems,
     stems: outBuffers,
     peaks,
-    clickBuffer,
-    clickPeaks,
+    clickBuffer: null,
+    clickPeaks: null,
     masterPeaks,
   };
 }

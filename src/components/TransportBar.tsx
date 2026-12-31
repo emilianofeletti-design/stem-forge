@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   Activity,
+  Loader2,
   Pause,
   Play,
   Repeat,
@@ -20,6 +21,8 @@ interface TransportBarProps {
   pitchSemitones: number;
   loopEnabled: boolean;
   clickEnabled: boolean;
+  clickGenerated: boolean;
+  clickGenerating: boolean;
   clickBpm: number;
   activePresetId: string | null;
   onTogglePlay: () => void;
@@ -53,6 +56,8 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   pitchSemitones,
   loopEnabled,
   clickEnabled,
+  clickGenerated,
+  clickGenerating,
   clickBpm,
   activePresetId,
   onTogglePlay,
@@ -124,19 +129,30 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           <button
             type="button"
             onClick={onToggleClick}
-            aria-pressed={clickEnabled}
-            title="Attiva o disattiva la traccia Click sincronizzata"
-            className={`inline-flex h-10 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
-              clickEnabled
+            disabled={clickGenerating}
+            aria-pressed={clickGenerated && clickEnabled}
+            title={
+              clickGenerated
+                ? 'Attiva o disattiva la traccia Click sincronizzata (tasto C)'
+                : 'Genera e attiva il metronomo dalla batteria isolata (tasto C)'
+            }
+            className={`inline-flex h-10 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors disabled:opacity-60 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
+              clickGenerated && clickEnabled
                 ? 'border-[#FBBF24]/70 bg-[#FBBF24]/15 text-[#FDE68A]'
                 : 'border-white/[0.09] bg-[#1A1E25] text-[#94A3B8] hover:border-white/20 hover:text-white'
             }`}
           >
-            <Activity className="h-3.5 w-3.5" />
-            <span>Click</span>
-            <span className="font-mono text-[11px] tabular-nums opacity-85">
-              {clickBpm}
-            </span>
+            {clickGenerating ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#FBBF24]" />
+            ) : (
+              <Activity className="h-3.5 w-3.5" />
+            )}
+            <span>{clickGenerating ? 'Click...' : 'Click'}</span>
+            {clickGenerated && !clickGenerating && (
+              <span className="font-mono text-[11px] tabular-nums opacity-85">
+                {clickBpm}
+              </span>
+            )}
           </button>
 
           <div className="ml-1 hidden items-baseline gap-1.5 font-mono text-sm tabular-nums sm:flex">

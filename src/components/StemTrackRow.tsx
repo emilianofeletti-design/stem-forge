@@ -16,6 +16,9 @@ interface StemTrackRowProps {
   onVolumeChange: (id: StemId, volume: number) => void;
   onToggleMute: (id: StemId) => void;
   onToggleSolo: (id: StemId) => void;
+  onToggleEq: (id: StemId) => void;
+  onToggleComp: (id: StemId) => void;
+  onToggleFx: (id: StemId) => void;
   onSelectFx: (id: StemId) => void;
   onDownloadStem: (id: StemId) => void;
   onSeek: (seconds: number) => void;
@@ -40,12 +43,16 @@ export const StemTrackRow: React.FC<StemTrackRowProps> = ({
   onVolumeChange,
   onToggleMute,
   onToggleSolo,
+  onToggleEq,
+  onToggleComp,
+  onToggleFx,
   onSelectFx,
   onDownloadStem,
   onSeek,
 }) => {
   const isAudible = anySolo ? stem.solo && !stem.muted : !stem.muted;
-  const hasCustomFx = isEqModified(stem.eq) || Math.abs(stem.pan) > 0.02;
+  const eqModified = isEqModified(stem.eq);
+  const fxHasSend = stem.reverbSend > 0.005;
 
   return (
     <div
@@ -63,14 +70,9 @@ export const StemTrackRow: React.FC<StemTrackRowProps> = ({
               aria-hidden="true"
             />
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h3 className="truncate text-sm font-semibold text-[#F3F5F7]">
-                  {stem.label}
-                </h3>
-                {hasCustomFx && (
-                  <span className="font-mono text-[11px] text-[#E85D2A]">EQ</span>
-                )}
-              </div>
+              <h3 className="truncate text-sm font-semibold text-[#F3F5F7]">
+                {stem.label}
+              </h3>
               <p className="truncate text-xs text-[#8A94A3]">{stem.shortDesc}</p>
             </div>
           </div>
@@ -106,7 +108,7 @@ export const StemTrackRow: React.FC<StemTrackRowProps> = ({
               type="button"
               onClick={() => onSelectFx(stem.id)}
               aria-pressed={isSelectedForFx}
-              title={`Apri EQ ed effetti per ${stem.label}`}
+              title={`Apri EQ, Compressore ed effetti per ${stem.label}`}
               className={`flex h-8 w-8 items-center justify-center rounded-md border transition-colors shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
                 isSelectedForFx
                   ? 'border-[#E85D2A] bg-[#E85D2A]/15 text-[#F59E7C]'
@@ -131,7 +133,7 @@ export const StemTrackRow: React.FC<StemTrackRowProps> = ({
           </div>
         </div>
 
-        {/* Volume Slider + Tabular dB + Live Level Meter */}
+        {/* Volume Slider + Tabular dB */}
         <div className="flex items-center gap-2.5">
           <button
             type="button"
@@ -173,6 +175,85 @@ export const StemTrackRow: React.FC<StemTrackRowProps> = ({
             }}
           />
         </div>
+
+        {/* Per-Track Quick Bypass Controls: EQ, COMP, FX */}
+        <div className="grid grid-cols-3 gap-1.5 pt-0.5">
+          <button
+            type="button"
+            onClick={() => onToggleEq(stem.id)}
+            aria-pressed={stem.eq.enabled}
+            title={
+              stem.eq.enabled
+                ? `Disabilita EQ su ${stem.label}`
+                : `Abilita EQ su ${stem.label}`
+            }
+            className={`inline-flex h-6 items-center justify-center gap-1 rounded border font-mono text-[10px] font-semibold tracking-wide transition-colors focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
+              stem.eq.enabled
+                ? eqModified
+                  ? 'border-[#E85D2A]/60 bg-[#E85D2A]/15 text-[#FBD3C2]'
+                  : 'border-white/[0.14] bg-[#1C2129] text-[#E2E8F0] hover:border-white/25'
+                : 'border-white/[0.06] bg-[#101318] text-[#64748B] line-through hover:text-[#94A3B8]'
+            }`}
+          >
+            <span>EQ</span>
+            {eqModified && stem.eq.enabled && (
+              <span
+                className="h-1.5 w-1.5 rounded-full bg-[#E85D2A]"
+                aria-hidden="true"
+              />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onToggleComp(stem.id)}
+            aria-pressed={stem.compressor.enabled}
+            title={
+              stem.compressor.enabled
+                ? `Disabilita Compressore su ${stem.label}`
+                : `Abilita Compressore su ${stem.label}`
+            }
+            className={`inline-flex h-6 items-center justify-center gap-1 rounded border font-mono text-[10px] font-semibold tracking-wide transition-colors focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
+              stem.compressor.enabled
+                ? 'border-[#38BDF8]/60 bg-[#38BDF8]/15 text-[#BAE6FD]'
+                : 'border-white/[0.06] bg-[#101318] text-[#64748B] hover:border-white/[0.15] hover:text-[#94A3B8]'
+            }`}
+          >
+            <span>COMP</span>
+            {stem.compressor.enabled && (
+              <span
+                className="h-1.5 w-1.5 rounded-full bg-[#38BDF8]"
+                aria-hidden="true"
+              />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onToggleFx(stem.id)}
+            aria-pressed={stem.fxEnabled}
+            title={
+              stem.fxEnabled
+                ? `Disabilita effetti (Riverbero ${Math.round(stem.reverbSend * 100)}%) su ${stem.label}`
+                : `Riattiva effetti (Riverbero ${Math.round(stem.reverbSend * 100)}%) su ${stem.label}`
+            }
+            className={`inline-flex h-6 items-center justify-center gap-1 rounded border font-mono text-[10px] font-semibold tracking-wide transition-colors focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
+              stem.fxEnabled
+                ? fxHasSend
+                  ? 'border-[#A78BFA]/55 bg-[#A78BFA]/15 text-[#DDD6FE]'
+                  : 'border-white/[0.14] bg-[#1C2129] text-[#CBD5E1] hover:border-white/25'
+                : 'border-white/[0.06] bg-[#101318] text-[#64748B] line-through hover:text-[#94A3B8]'
+            }`}
+          >
+            <span>FX</span>
+            {stem.fxEnabled && fxHasSend && (
+              <span
+                className="h-1.5 w-1.5 rounded-full bg-[#A78BFA]"
+                aria-hidden="true"
+              />
+            )}
+          </button>
+        </div>
       </div>
 
       {/* Right Interactive Waveform */}
@@ -183,7 +264,7 @@ export const StemTrackRow: React.FC<StemTrackRowProps> = ({
         color={stem.color}
         dimmed={!isAudible || stem.volume <= 0.001}
         gainScale={stem.volume}
-        height={66}
+        height={72}
         loopRange={loopRange}
         onSeek={onSeek}
         ariaLabel={`Forma d'onda ${stem.label}, clicca o trascina per spostare la riproduzione`}

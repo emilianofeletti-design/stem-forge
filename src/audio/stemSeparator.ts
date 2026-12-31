@@ -1,12 +1,10 @@
 import {
   SEPARATION_MODE_CONFIG,
-  createInitialClickSettings,
   type SeparatedTrack,
   type SeparationMode,
   type SeparationProgress,
   type StemId,
 } from '../types/audio';
-import { detectBpmAndOffset, generateClickBuffer } from './clickTrack';
 
 const FFT_SIZE = 2048;
 const HOP_SIZE = 1024;
@@ -943,27 +941,15 @@ export async function separateAudioBuffer(
 
   onProgress?.({
     stage: 'finalizing',
-    label: 'Rilevamento BPM, griglia Click e forme d’onda...',
+    label: 'Generazione forme d’onda e caricamento mixer...',
     percent: 96,
   });
   await yieldToUI();
-
-  // Detect BPM & Beat-1 phase using isolated percussion stem when available for sharpest onset peaks
-  const rhythmRef = outBuffers.drums ?? outBuffers.kick ?? sourceBuffer;
-  const { bpm, beatOffset } = detectBpmAndOffset(rhythmRef);
-  const initialClick = createInitialClickSettings(bpm, beatOffset);
-  const clickBuffer = generateClickBuffer(
-    audioCtx,
-    sourceBuffer.duration,
-    sampleRate,
-    initialClick
-  );
 
   const peaks: Partial<Record<StemId, Float32Array>> = {};
   for (const id of activeStems) {
     peaks[id] = extractPeaks(outBuffers[id]!);
   }
-  const clickPeaks = extractPeaks(clickBuffer);
   const masterPeaks = extractPeaks(sourceBuffer);
 
   onProgress?.({
@@ -981,16 +967,16 @@ export async function separateAudioBuffer(
     thumbnailUrl: options.thumbnailUrl,
     duration: sourceBuffer.duration,
     sampleRate,
-    bpm,
-    beatOffset,
+    bpm: null,
+    beatOffset: 0,
     mode,
     engineUsed: 'fast',
     engineBackend: 'dsp',
     activeStems,
     stems: outBuffers,
     peaks,
-    clickBuffer,
-    clickPeaks,
+    clickBuffer: null,
+    clickPeaks: null,
     masterPeaks,
   };
 }

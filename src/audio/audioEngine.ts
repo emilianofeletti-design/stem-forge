@@ -2,6 +2,7 @@ import {
   ALL_STEM_IDS,
   createZeroStemLevels,
   type ClickSettings,
+  type CompressorSettings,
   type EQBand,
   type EQFilterType,
   type MasterEffectsState,
@@ -22,12 +23,60 @@ const NUM_EQ_BANDS = 6;
 interface StemChain {
   inputGain: GainNode;
   eqNodes: BiquadFilterNode[];
+  compressor: DynamicsCompressorNode;
+  compMakeup: GainNode;
   panner: StereoPannerNode;
   faderGain: GainNode;
   reverbSend: GainNode;
   analyser: AnalyserNode;
   meterData: Float32Array<ArrayBuffer>;
   freqData: Uint8Array<ArrayBuffer>;
+}
+
+/**
+ * Applies CompressorSettings to a DynamicsCompressorNode + makeup GainNode.
+ * When disabled, smoothly resets to neutral 1:1 / 0 dB bypass without audio glitches.
+ */
+export function applyCompressorToNodes(
+  compNode: DynamicsCompressorNode,
+  makeupNode: GainNode,
+  settings: CompressorSettings,
+  now?: number
+): void {
+  const threshold = settings.enabled
+    ? Math.max(-50, Math.min(0, settings.threshold))
+    : 0;
+  const ratio = settings.enabled
+    ? Math.max(1, Math.min(20, settings.ratio))
+    : 1;
+  const knee = settings.enabled
+    ? Math.max(0, Math.min(40, settings.knee))
+    : 0;
+  const attack = settings.enabled
+    ? Math.max(0.001, Math.min(0.2, settings.attack))
+    : 0.003;
+  const release = settings.enabled
+    ? Math.max(0.02, Math.min(1.0, settings.release))
+    : 0.05;
+  const makeupLinear = settings.enabled
+    ? Math.pow(10, Math.max(-6, Math.min(18, settings.makeupGainDb)) / 20)
+    : 1;
+
+  if (typeof now === 'number') {
+    compNode.threshold.setTargetAtTime(threshold, now, 0.015);
+    compNode.ratio.setTargetAtTime(ratio, now, 0.015);
+    compNode.knee.setTargetAtTime(knee, now, 0.015);
+    compNode.attack.setTargetAtTime(attack, now, 0.015);
+    compNode.release.setTargetAtTime(release, now, 0.015);
+    makeupNode.gain.setTargetAtTime(makeupLinear, now, 0.015);
+  } else {
+    compNode.threshold.value = threshold;
+    compNode.ratio.value = ratio;
+    compNode.knee.value = knee;
+    compNode.attack.value = attack;
+    compNode.release.value = release;
+    makeupNode.gain.value = makeupLinear;
+  }
 }
 
 /**
@@ -135,6 +184,8 @@ export class StemAudioEngine {
   private reverbWet: GainNode | null = null;
 
   private masterEqNodes: BiquadFilterNode[] = [];
+  private masterCompressor: DynamicsCompressorNode | null = null;
+  private masterCompMakeup: GainNode | null = null;
   private pitchWorkletNode: AudioWorkletNode | null = null;
   private pitchWorkletReady = false;
   private pitchWorkletLoading = false;
@@ -191,7 +242,7 @@ export class StemAudioEngine {
     this.pitchWorkletLoading = true;
     try {
       await ctx.audioWorklet.addModule(getPitchWorkletBlobUrl());
-      if (this.ctx !== ctx || !this.compressor || this.masterEqNodes.length === 0) return;
+      if (this.ctx !== ctx || !this.compressor || !this.masterCompMakeup) return;
 
       const node = new AudioWorkletNode(ctx, 'stemforge-pitch-processor', {
         numberOfInputs: 1,
@@ -199,9 +250,8 @@ export class StemAudioEngine {
         outputChannelCount: [2],
       });
 
-      const lastEq = this.masterEqNodes[this.masterEqNodes.length - 1];
-      lastEq.disconnect(this.compressor);
-      lastEq.connect(node);
+      this.masterCompMakeup.disconnect(this.compressor);
+      this.masterCompMakeup.connect(node);
       node.connect(this.compressor);
 
       this.pitchWorkletNode = node;
@@ -244,6 +294,16 @@ export class StemAudioEngine {
 
     this.masterEqNodes = this.createEqChain(ctx);
 
+    this.masterCompressor = ctx.createDynamicsCompressor();
+    this.masterCompressor.threshold.value = 0;
+    this.masterCompressor.knee.value = 0;
+    this.masterCompressor.ratio.value = 1;
+    this.masterCompressor.attack.value = 0.003;
+    this.masterCompressor.release.value = 0.05;
+
+    this.masterCompMakeup = ctx.createGain();
+    this.masterCompMakeup.gain.value = 1;
+
     this.compressor = ctx.createDynamicsCompressor();
     this.compressor.threshold.value = -3;
     this.compressor.knee.value = 12;
@@ -264,19 +324,21 @@ export class StemAudioEngine {
       new ArrayBuffer(this.masterAnalyser.fftSize * 4)
     );
 
-    // Master routing (pitchWorkletNode inserts seamlessly between lastEq and compressor once loaded)
+    // Master routing (pitchWorkletNode inserts seamlessly between masterCompMakeup and safety limiter)
     this.dryBus.connect(this.masterEqNodes[0]);
     this.reverbInput.connect(this.reverbDamping);
     this.reverbDamping.connect(this.convolver);
     this.convolver.connect(this.reverbWet);
     this.reverbWet.connect(this.masterEqNodes[0]);
 
-    this.masterEqNodes[this.masterEqNodes.length - 1].connect(this.compressor);
+    this.masterEqNodes[this.masterEqNodes.length - 1].connect(this.masterCompressor);
+    this.masterCompressor.connect(this.masterCompMakeup);
+    this.masterCompMakeup.connect(this.compressor);
     this.compressor.connect(this.masterGain);
     this.masterGain.connect(this.masterAnalyser);
     this.masterAnalyser.connect(ctx.destination);
 
-    // Click Track bus connects directly to compressor (stays dry & un-pitched)
+    // Click Track bus connects directly to safety limiter (stays dry, un-compressed, & un-pitched)
     this.clickPanner = ctx.createStereoPanner();
     this.clickGain = ctx.createGain();
     this.clickGain.gain.value = 0;
@@ -295,11 +357,19 @@ export class StemAudioEngine {
     this.lastReverbPreset = 'studio';
     this.lastReverbDecay = 1.8;
 
-    // Per-stem channel strips (allocated once for all 4/6/8-stem modes)
+    // Per-stem channel strips (allocated once for all 4/6/8/10-stem modes)
     const chains = {} as Record<StemId, StemChain>;
     for (const id of ALL_STEM_IDS) {
       const inputGain = ctx.createGain();
       const eqNodes = this.createEqChain(ctx);
+      const compressor = ctx.createDynamicsCompressor();
+      compressor.threshold.value = 0;
+      compressor.knee.value = 0;
+      compressor.ratio.value = 1;
+      compressor.attack.value = 0.003;
+      compressor.release.value = 0.05;
+      const compMakeup = ctx.createGain();
+      compMakeup.gain.value = 1;
       const panner = ctx.createStereoPanner();
       const faderGain = ctx.createGain();
       const reverbSend = ctx.createGain();
@@ -311,7 +381,9 @@ export class StemAudioEngine {
       const freqData = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
 
       inputGain.connect(eqNodes[0]);
-      eqNodes[eqNodes.length - 1].connect(panner);
+      eqNodes[eqNodes.length - 1].connect(compressor);
+      compressor.connect(compMakeup);
+      compMakeup.connect(panner);
       panner.connect(faderGain);
 
       faderGain.connect(this.dryBus);
@@ -322,6 +394,8 @@ export class StemAudioEngine {
       chains[id] = {
         inputGain,
         eqNodes,
+        compressor,
+        compMakeup,
         panner,
         faderGain,
         reverbSend,
@@ -392,8 +466,12 @@ export class StemAudioEngine {
     this.offsetSeconds = 0;
   }
 
-  public updateClickBuffer(buffer: AudioBuffer): void {
+  public updateClickBuffer(buffer: AudioBuffer | null): void {
     this.clickBuffer = buffer;
+    if (!buffer) {
+      this.stopClickSource();
+      return;
+    }
     if (this.isPlaying && this.ctx && this.clickPanner) {
       this.stopClickSource();
       const pos = this.getCurrentTime();
@@ -464,10 +542,12 @@ export class StemAudioEngine {
       chain.faderGain.gain.setTargetAtTime(targetVol, now, 0.015);
       chain.panner.pan.setTargetAtTime(ctrl.pan, now, 0.015);
       chain.reverbSend.gain.setTargetAtTime(
-        soloStemTarget ? 0 : ctrl.reverbSend,
+        soloStemTarget || !ctrl.fxEnabled ? 0 : ctrl.reverbSend,
         now,
         0.02
       );
+
+      applyCompressorToNodes(chain.compressor, chain.compMakeup, ctrl.compressor, now);
 
       if (this.eqSolo && this.eqSolo.target === id) {
         applySoloAuditionToChain(chain.eqNodes, this.eqSolo.band, now);
@@ -493,6 +573,15 @@ export class StemAudioEngine {
       applySoloAuditionToChain(this.masterEqNodes, this.eqSolo.band, now);
     } else {
       this.applyParametricEq(this.masterEqNodes, master.eq, now);
+    }
+
+    if (this.masterCompressor && this.masterCompMakeup) {
+      applyCompressorToNodes(
+        this.masterCompressor,
+        this.masterCompMakeup,
+        master.compressor,
+        now
+      );
     }
 
     if (this.reverbWet && this.reverbDamping && this.convolver) {
@@ -677,6 +766,20 @@ export class StemAudioEngine {
       sum += this.masterTimeData[i] * this.masterTimeData[i];
     }
     return Math.min(1, Math.sqrt(sum / this.masterTimeData.length) * 2.6);
+  }
+
+  /**
+   * Returns current compressor gain reduction in dB (<= 0, e.g. -6.2 dB) for live GR metering.
+   */
+  public getCompressorReduction(target: 'master' | StemId): number {
+    if (!this.isPlaying) return 0;
+    if (target === 'master') {
+      if (!this.masterCompressor || !this.lastMasterFx?.compressor.enabled) return 0;
+      return Math.min(0, this.masterCompressor.reduction || 0);
+    }
+    const chain = this.chains?.[target];
+    if (!chain || !this.lastStemControls?.[target]?.compressor.enabled) return 0;
+    return Math.min(0, chain.compressor.reduction || 0);
   }
 
   public computeParametricCurves(

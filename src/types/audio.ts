@@ -291,6 +291,109 @@ export const EQ_PRESETS: EQPreset[] = [
   },
 ];
 
+export interface CompressorSettings {
+  enabled: boolean;
+  threshold: number; // -50 to 0 dB
+  ratio: number; // 1 to 20
+  attack: number; // 0.001 to 0.12 s
+  release: number; // 0.02 to 1.0 s
+  knee: number; // 0 to 40 dB
+  makeupGainDb: number; // -6 to +18 dB
+}
+
+export interface CompressorPreset {
+  id: string;
+  name: string;
+  settings: Omit<CompressorSettings, 'enabled'>;
+}
+
+export function createDefaultCompressor(): CompressorSettings {
+  return {
+    enabled: false,
+    threshold: -18,
+    ratio: 3.5,
+    attack: 0.01,
+    release: 0.15,
+    knee: 10,
+    makeupGainDb: 0,
+  };
+}
+
+export const COMPRESSOR_PRESETS: CompressorPreset[] = [
+  {
+    id: 'vocal-studio',
+    name: 'Voce Studio',
+    settings: {
+      threshold: -20,
+      ratio: 4,
+      attack: 0.008,
+      release: 0.14,
+      knee: 12,
+      makeupGainDb: 3,
+    },
+  },
+  {
+    id: 'drums-punch',
+    name: 'Batteria Punch',
+    settings: {
+      threshold: -16,
+      ratio: 4.5,
+      attack: 0.018,
+      release: 0.1,
+      knee: 6,
+      makeupGainDb: 2.5,
+    },
+  },
+  {
+    id: 'bass-tight',
+    name: 'Basso Solido',
+    settings: {
+      threshold: -22,
+      ratio: 5,
+      attack: 0.012,
+      release: 0.16,
+      knee: 8,
+      makeupGainDb: 3.5,
+    },
+  },
+  {
+    id: 'guitar-tight',
+    name: 'Chitarra Compatta',
+    settings: {
+      threshold: -18,
+      ratio: 3.5,
+      attack: 0.015,
+      release: 0.18,
+      knee: 10,
+      makeupGainDb: 2,
+    },
+  },
+  {
+    id: 'master-glue',
+    name: 'Master Colla',
+    settings: {
+      threshold: -14,
+      ratio: 2.2,
+      attack: 0.025,
+      release: 0.22,
+      knee: 14,
+      makeupGainDb: 1.5,
+    },
+  },
+  {
+    id: 'limiter-hard',
+    name: 'Limiter Spinto',
+    settings: {
+      threshold: -8,
+      ratio: 12,
+      attack: 0.002,
+      release: 0.08,
+      knee: 2,
+      makeupGainDb: 4,
+    },
+  },
+];
+
 export interface StemControlState {
   id: StemId;
   label: string;
@@ -302,7 +405,9 @@ export interface StemControlState {
   muted: boolean;
   solo: boolean;
   reverbSend: number; // 0 to 1
+  fxEnabled: boolean; // non-destructive bypass for per-stem reverb/FX send
   eq: ParametricEQ;
+  compressor: CompressorSettings;
 }
 
 export type ReverbPresetId = 'studio' | 'hall' | 'plate' | 'ambient';
@@ -322,6 +427,7 @@ export interface MasterEffectsState {
   pitchCents: number; // -50 to +50 fine tune cents
   pitchPreserveTempo: boolean; // true = independent pitch shift, false = analog varispeed
   eq: ParametricEQ;
+  compressor: CompressorSettings;
   reverb: ReverbSettings;
 }
 
@@ -331,6 +437,7 @@ export type TimeSignature = '4/4' | '3/4' | '6/8' | '2/4' | '5/4' | '7/8';
 export interface ClickSettings {
   enabled: boolean;
   bpm: number; // 40 to 240
+  followDrums: boolean; // true = dynamic beat-locked to isolated drums, false = fixed BPM grid
   timeSignature: TimeSignature;
   subdivision: 1 | 2; // 1 = quarters, 2 = eighths
   sound: ClickSoundStyle;
@@ -343,11 +450,13 @@ export interface ClickSettings {
 
 export function createInitialClickSettings(
   bpm = 120,
-  beatOffsetSec = 0
+  beatOffsetSec = 0,
+  followDrums = true
 ): ClickSettings {
   return {
     enabled: false,
     bpm,
+    followDrums,
     timeSignature: '4/4',
     subdivision: 1,
     sound: 'wood',
@@ -368,7 +477,7 @@ export interface SeparatedTrack {
   thumbnailUrl?: string;
   duration: number;
   sampleRate: number;
-  bpm: number;
+  bpm: number | null;
   beatOffset: number;
   mode: SeparationMode;
   engineUsed: SeparationEngine;
@@ -376,8 +485,8 @@ export interface SeparatedTrack {
   activeStems: StemId[];
   stems: Partial<Record<StemId, AudioBuffer>>;
   peaks: Partial<Record<StemId, Float32Array>>;
-  clickBuffer: AudioBuffer;
-  clickPeaks: Float32Array;
+  clickBuffer: AudioBuffer | null;
+  clickPeaks: Float32Array | null;
   masterPeaks: Float32Array;
 }
 
@@ -435,7 +544,9 @@ export function createInitialStemControls(): Record<StemId, StemControlState> {
       muted: false,
       solo: false,
       reverbSend: 0.2,
+      fxEnabled: true,
       eq: createDefaultEq(),
+      compressor: createDefaultCompressor(),
     },
     drums: {
       id: 'drums',
@@ -448,7 +559,9 @@ export function createInitialStemControls(): Record<StemId, StemControlState> {
       muted: false,
       solo: false,
       reverbSend: 0.08,
+      fxEnabled: true,
       eq: createDefaultEq(),
+      compressor: createDefaultCompressor(),
     },
     kick: {
       id: 'kick',
@@ -461,7 +574,9 @@ export function createInitialStemControls(): Record<StemId, StemControlState> {
       muted: false,
       solo: false,
       reverbSend: 0,
+      fxEnabled: true,
       eq: createDefaultEq(),
+      compressor: createDefaultCompressor(),
     },
     snare: {
       id: 'snare',
@@ -474,7 +589,9 @@ export function createInitialStemControls(): Record<StemId, StemControlState> {
       muted: false,
       solo: false,
       reverbSend: 0.14,
+      fxEnabled: true,
       eq: createDefaultEq(),
+      compressor: createDefaultCompressor(),
     },
     hihat: {
       id: 'hihat',
@@ -487,7 +604,9 @@ export function createInitialStemControls(): Record<StemId, StemControlState> {
       muted: false,
       solo: false,
       reverbSend: 0.1,
+      fxEnabled: true,
       eq: createDefaultEq(),
+      compressor: createDefaultCompressor(),
     },
     bass: {
       id: 'bass',
@@ -500,7 +619,9 @@ export function createInitialStemControls(): Record<StemId, StemControlState> {
       muted: false,
       solo: false,
       reverbSend: 0,
+      fxEnabled: true,
       eq: createDefaultEq(),
+      compressor: createDefaultCompressor(),
     },
     guitar: {
       id: 'guitar',
@@ -513,7 +634,9 @@ export function createInitialStemControls(): Record<StemId, StemControlState> {
       muted: false,
       solo: false,
       reverbSend: 0.22,
+      fxEnabled: true,
       eq: createDefaultEq(),
+      compressor: createDefaultCompressor(),
     },
     guitarL: {
       id: 'guitarL',
@@ -526,7 +649,9 @@ export function createInitialStemControls(): Record<StemId, StemControlState> {
       muted: false,
       solo: false,
       reverbSend: 0.18,
+      fxEnabled: true,
       eq: createDefaultEq(),
+      compressor: createDefaultCompressor(),
     },
     guitarR: {
       id: 'guitarR',
@@ -539,7 +664,9 @@ export function createInitialStemControls(): Record<StemId, StemControlState> {
       muted: false,
       solo: false,
       reverbSend: 0.18,
+      fxEnabled: true,
       eq: createDefaultEq(),
+      compressor: createDefaultCompressor(),
     },
     guitarLead: {
       id: 'guitarLead',
@@ -552,7 +679,9 @@ export function createInitialStemControls(): Record<StemId, StemControlState> {
       muted: false,
       solo: false,
       reverbSend: 0.28,
+      fxEnabled: true,
       eq: createDefaultEq(),
+      compressor: createDefaultCompressor(),
     },
     piano: {
       id: 'piano',
@@ -565,7 +694,9 @@ export function createInitialStemControls(): Record<StemId, StemControlState> {
       muted: false,
       solo: false,
       reverbSend: 0.26,
+      fxEnabled: true,
       eq: createDefaultEq(),
+      compressor: createDefaultCompressor(),
     },
     other: {
       id: 'other',
@@ -578,7 +709,9 @@ export function createInitialStemControls(): Record<StemId, StemControlState> {
       muted: false,
       solo: false,
       reverbSend: 0.28,
+      fxEnabled: true,
       eq: createDefaultEq(),
+      compressor: createDefaultCompressor(),
     },
   };
 }
@@ -591,6 +724,7 @@ export function createInitialMasterFx(): MasterEffectsState {
     pitchCents: 0,
     pitchPreserveTempo: true,
     eq: createDefaultEq(),
+    compressor: createDefaultCompressor(),
     reverb: {
       enabled: true,
       preset: 'studio',

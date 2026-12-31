@@ -7,6 +7,7 @@ interface ExportPanelProps {
   sampleRate: number;
   activeStems: StemId[];
   clickSettings: ClickSettings;
+  clickGenerated: boolean;
   includeFx: boolean;
   exportingTarget: 'mix' | 'click' | StemId | null;
   stemControls: Record<StemId, StemControlState>;
@@ -19,6 +20,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
   sampleRate,
   activeStems,
   clickSettings,
+  clickGenerated,
   includeFx,
   exportingTarget,
   stemControls,
@@ -48,7 +50,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
               onChange={(e) => onToggleIncludeFx(e.target.checked)}
               className="h-4 w-4 rounded border-white/20 bg-[#0D0F12] accent-[#E85D2A]"
             />
-            Includi EQ, Pitch, Pan, Riverbero e velocità attivi
+            Includi EQ, Compressore, Pitch, Pan, Riverbero e velocità attivi
           </label>
 
           <button
@@ -65,7 +67,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
             ) : (
               <>
                 <Download className="h-4 w-4" />
-                {clickSettings.enabled
+                {clickGenerated && clickSettings.enabled
                   ? 'Scarica Mix + Click'
                   : 'Scarica Mix Completo'}
               </>
@@ -132,7 +134,13 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
                 Traccia Click
               </div>
               <div className="font-mono text-[11px] tabular-nums text-[#8A94A3]">
-                {clickSettings.bpm} BPM · {clickSettings.timeSignature} · WAV
+                {clickGenerated
+                  ? `${clickSettings.bpm} BPM · ${
+                      clickSettings.followDrums
+                        ? 'Live Batteria'
+                        : clickSettings.timeSignature
+                    } · WAV`
+                  : 'Genera da Batteria · WAV'}
               </div>
             </div>
           </div>

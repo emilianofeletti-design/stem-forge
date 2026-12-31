@@ -49,3 +49,32 @@ export function formatShortDuration(totalSec: number): string {
   const secs = safe % 60;
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
+
+export function formatPreciseDuration(totalSec: number): string {
+  const safe = Math.max(0, totalSec);
+  const mins = Math.floor(safe / 60);
+  const secs = Math.floor(safe % 60);
+  const tenths = Math.floor((safe - Math.floor(safe)) * 10);
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${tenths}`;
+}
+
+/**
+ * Parses "mm:ss", "mm:ss.d", or plain seconds ("95", "95.5") into seconds.
+ */
+export function parseTimecode(raw: string): number | null {
+  const clean = raw.trim().replace(',', '.');
+  if (!clean) return null;
+  if (clean.includes(':')) {
+    const parts = clean.split(':');
+    if (parts.length !== 2) return null;
+    const mins = Number(parts[0]);
+    const secs = Number(parts[1]);
+    if (!Number.isFinite(mins) || !Number.isFinite(secs) || mins < 0 || secs < 0) {
+      return null;
+    }
+    return mins * 60 + secs;
+  }
+  const num = Number(clean);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return num;
+}

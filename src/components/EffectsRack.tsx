@@ -1,11 +1,14 @@
-import React from 'react';
-import type {
-  EQBand,
-  MasterEffectsState,
-  ParametricEQ,
-  ReverbPresetId,
-  StemControlState,
-  StemId,
+import React, { useEffect, useRef } from 'react';
+import { RotateCcw } from 'lucide-react';
+import {
+  COMPRESSOR_PRESETS,
+  type CompressorSettings,
+  type EQBand,
+  type MasterEffectsState,
+  type ParametricEQ,
+  type ReverbPresetId,
+  type StemControlState,
+  type StemId,
 } from '../types/audio';
 import { REVERB_PRESETS } from '../audio/reverbIR';
 import type { StemAudioEngine } from '../audio/audioEngine';
@@ -23,8 +26,14 @@ interface EffectsRackProps {
   onToggleGlobalEq: (target: 'master' | StemId, enabled: boolean) => void;
   onApplyEqPreset: (target: 'master' | StemId, bands: EQBand[]) => void;
   onResetCurrentEq: () => void;
+  onUpdateCompressor: (
+    target: 'master' | StemId,
+    patch: Partial<CompressorSettings>
+  ) => void;
+  onResetCurrentCompressor: () => void;
   onUpdateStemPan: (id: StemId, pan: number) => void;
   onUpdateStemReverbSend: (id: StemId, send: number) => void;
+  onToggleStemFx: (id: StemId) => void;
   onUpdateReverb: (patch: Partial<MasterEffectsState['reverb']>) => void;
   onUpdatePitch: (patch: {
     pitchSemitones?: number;
@@ -47,8 +56,11 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
   onToggleGlobalEq,
   onApplyEqPreset,
   onResetCurrentEq,
+  onUpdateCompressor,
+  onResetCurrentCompressor,
   onUpdateStemPan,
   onUpdateStemReverbSend,
+  onToggleStemFx,
   onUpdateReverb,
   onUpdatePitch,
 }) => {
@@ -60,6 +72,11 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
   const activeEq: ParametricEQ =
     safeTarget === 'master' ? masterFx.eq : stemControls[safeTarget].eq;
 
+  const activeComp: CompressorSettings =
+    safeTarget === 'master'
+      ? masterFx.compressor
+      : stemControls[safeTarget].compressor;
+
   const activeColor =
     safeTarget === 'master' ? '#E85D2A' : stemControls[safeTarget].color;
 
@@ -67,6 +84,33 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
     safeTarget === 'master' ? 'Master' : stemControls[safeTarget].label;
 
   const selectedStem = safeTarget !== 'master' ? stemControls[safeTarget] : null;
+
+  // Live Gain Reduction (GR) meter driven via DOM refs so 60fps metering triggers zero React re-renders
+  const grBarRef = useRef<HTMLDivElement | null>(null);
+  const grTextRef = useRef<HTMLSpanElement | null>(null);
+
+  useEffect(() => {
+    if (!isPlaying || !activeComp.enabled) {
+      if (grBarRef.current) grBarRef.current.style.transform = 'scaleX(0)';
+      if (grTextRef.current) grTextRef.current.textContent = '0.0 dB';
+      return;
+    }
+
+    let rafId = 0;
+    const tick = () => {
+      const redDb = engine.getCompressorReduction(safeTarget);
+      const norm = Math.min(1, Math.abs(redDb) / 20);
+      if (grBarRef.current) {
+        grBarRef.current.style.transform = `scaleX(${norm})`;
+      }
+      if (grTextRef.current) {
+        grTextRef.current.textContent = `${redDb < -0.05 ? redDb.toFixed(1) : '0.0'} dB`;
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [engine, isPlaying, activeComp.enabled, safeTarget]);
 
   const targetTabs: Array<{ id: 'master' | StemId; label: string; color: string }> = [
     { id: 'master', label: 'Master', color: '#E85D2A' },
@@ -86,16 +130,16 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
       <div className="flex flex-col gap-4 border-b border-white/[0.07] pb-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h2 className="text-base font-semibold text-[#F3F5F7]">
-            Processore Effetti · EQ Parametrico, Pitch &amp; Riverbero
+            Processore Effetti · EQ Parametrico, Compressore, Pitch &amp; Riverbero
           </h2>
           <p className="mt-0.5 text-xs text-[#8A94A3]">
-            EQ 6 bande personalizzabile per canale, spostamento tonalità in tempo reale e riverbero Convolver stereo
+            EQ 6 bande e compressore dinamico per canale, spostamento tonalità e riverbero Convolver stereo
           </p>
         </div>
 
         <div
           role="tablist"
-          aria-label="Seleziona canale per EQ ed effetti"
+          aria-label="Seleziona canale per EQ, compressore ed effetti"
           className="flex flex-wrap items-center gap-1 rounded-lg bg-[#0D0F12] p-1"
         >
           {targetTabs.map((tab) => {
@@ -125,23 +169,282 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
         </div>
       </div>
 
-      {/* Main Rack: Wide Pro Parametric EQ + Studio Reverb & Pan */}
+      {/* Main Rack: Left = 6-Band Parametric EQ + Dynamics Compressor | Right = Reverb, Pitch & Pan */}
       <div className="mt-5 grid grid-cols-1 gap-6 xl:grid-cols-[1.45fr_1fr] xl:gap-8">
-        {/* Left: Full 6-Band Parametric EQ */}
-        <ParametricEqEditor
-          target={safeTarget}
-          targetLabel={targetLabel}
-          accentColor={activeColor}
-          eq={activeEq}
-          engine={engine}
-          isPlaying={isPlaying}
-          onUpdateBand={(bandId, patch) => onUpdateBand(safeTarget, bandId, patch)}
-          onToggleGlobalEq={(enabled) => onToggleGlobalEq(safeTarget, enabled)}
-          onApplyEqPreset={(bands) => onApplyEqPreset(safeTarget, bands)}
-          onResetEq={onResetCurrentEq}
-        />
+        {/* Left Column: 6-Band Parametric EQ + Per-Channel Dynamics Compressor */}
+        <div className="flex flex-col gap-6">
+          <ParametricEqEditor
+            target={safeTarget}
+            targetLabel={targetLabel}
+            accentColor={activeColor}
+            eq={activeEq}
+            engine={engine}
+            isPlaying={isPlaying}
+            onUpdateBand={(bandId, patch) => onUpdateBand(safeTarget, bandId, patch)}
+            onToggleGlobalEq={(enabled) => onToggleGlobalEq(safeTarget, enabled)}
+            onApplyEqPreset={(bands) => onApplyEqPreset(safeTarget, bands)}
+            onResetEq={onResetCurrentEq}
+          />
 
-        {/* Right: Reverb Convolver + Per-Stem Pan & Reverb Sends */}
+          {/* Per-Channel Dynamics Compressor Module */}
+          <div className="flex flex-col gap-4 border-t border-white/[0.07] pt-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span
+                    className="h-3 w-1 rounded-full shrink-0"
+                    style={{ backgroundColor: activeColor }}
+                    aria-hidden="true"
+                  />
+                  <span className="text-sm font-medium text-[#E2E8F0]">
+                    Compressore Dinamico · {targetLabel}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-xs text-[#8A94A3]">
+                  Controllo dinamica, punch e makeup gain in tempo reale e nell’export WAV
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {/* Live Gain Reduction Meter */}
+                <div className="flex items-center gap-2 rounded-md border border-white/[0.07] bg-[#0D0F12] px-2.5 py-1.5">
+                  <span className="font-mono text-[10px] text-[#7E8898]">GR</span>
+                  <div className="h-1.5 w-16 overflow-hidden rounded-full bg-white/[0.06]">
+                    <div
+                      ref={grBarRef}
+                      className="h-full origin-right rounded-full bg-[#38BDF8] transition-transform duration-75"
+                      style={{ transform: 'scaleX(0)' }}
+                    />
+                  </div>
+                  <span
+                    ref={grTextRef}
+                    className="w-12 text-right font-mono text-[11px] tabular-nums text-[#BAE6FD]"
+                  >
+                    0.0 dB
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={onResetCurrentCompressor}
+                  title="Ripristina parametri compressore predefiniti"
+                  className="inline-flex h-8 items-center gap-1 rounded-md border border-white/[0.09] bg-[#181C22] px-2.5 text-xs text-[#94A3B8] transition-colors hover:border-white/20 hover:text-white whitespace-nowrap shrink-0"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  Reset
+                </button>
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={activeComp.enabled}
+                  onClick={() =>
+                    onUpdateCompressor(safeTarget, { enabled: !activeComp.enabled })
+                  }
+                  className={`h-8 rounded-md border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A] ${
+                    activeComp.enabled
+                      ? 'border-[#38BDF8]/70 bg-[#38BDF8]/15 text-[#BAE6FD]'
+                      : 'border-white/[0.1] bg-[#181C22] text-[#8A94A3] hover:text-white'
+                  }`}
+                >
+                  {activeComp.enabled ? 'Attivo' : 'Disattivo'}
+                </button>
+              </div>
+            </div>
+
+            {/* Compressor Quick Presets */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="mr-1 text-[11px] text-[#7E8898]">Preset</span>
+              {COMPRESSOR_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() =>
+                    onUpdateCompressor(safeTarget, {
+                      ...preset.settings,
+                      enabled: true,
+                    })
+                  }
+                  className="rounded-md border border-white/[0.08] bg-[#101318] px-2.5 py-1 text-[11px] font-medium text-[#94A3B8] transition-colors hover:border-[#38BDF8]/50 hover:text-white whitespace-nowrap shrink-0"
+                >
+                  {preset.name}
+                </button>
+              ))}
+            </div>
+
+            {/* 6 Studio Compressor Parameters */}
+            <div
+              className={`grid grid-cols-1 gap-x-5 gap-y-3.5 transition-opacity sm:grid-cols-3 ${
+                activeComp.enabled ? 'opacity-100' : 'opacity-45'
+              }`}
+            >
+              {/* Threshold */}
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-baseline justify-between text-xs">
+                  <span className="font-medium text-[#CBD5E1]">Soglia</span>
+                  <span className="font-mono text-[11px] tabular-nums text-[#F1F5F9]">
+                    {activeComp.threshold.toFixed(1)} dB
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={-50}
+                  max={0}
+                  step={0.5}
+                  value={activeComp.threshold}
+                  aria-label="Soglia compressore in dB"
+                  onChange={(e) =>
+                    onUpdateCompressor(safeTarget, {
+                      threshold: parseFloat(e.target.value),
+                      enabled: true,
+                    })
+                  }
+                  onDoubleClick={() =>
+                    onUpdateCompressor(safeTarget, { threshold: -18 })
+                  }
+                  className="studio-slider w-full"
+                />
+              </div>
+
+              {/* Ratio */}
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-baseline justify-between text-xs">
+                  <span className="font-medium text-[#CBD5E1]">Rapporto</span>
+                  <span className="font-mono text-[11px] tabular-nums text-[#F1F5F9]">
+                    {activeComp.ratio.toFixed(1)}:1
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={1}
+                  max={20}
+                  step={0.1}
+                  value={activeComp.ratio}
+                  aria-label="Rapporto di compressione"
+                  onChange={(e) =>
+                    onUpdateCompressor(safeTarget, {
+                      ratio: parseFloat(e.target.value),
+                      enabled: true,
+                    })
+                  }
+                  onDoubleClick={() => onUpdateCompressor(safeTarget, { ratio: 3.5 })}
+                  className="studio-slider w-full"
+                />
+              </div>
+
+              {/* Makeup Gain */}
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-baseline justify-between text-xs">
+                  <span className="font-medium text-[#CBD5E1]">Makeup Gain</span>
+                  <span className="font-mono text-[11px] tabular-nums text-[#F1F5F9]">
+                    {activeComp.makeupGainDb > 0 ? '+' : ''}
+                    {activeComp.makeupGainDb.toFixed(1)} dB
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={-6}
+                  max={18}
+                  step={0.5}
+                  value={activeComp.makeupGainDb}
+                  aria-label="Makeup gain compressore in dB"
+                  onChange={(e) =>
+                    onUpdateCompressor(safeTarget, {
+                      makeupGainDb: parseFloat(e.target.value),
+                      enabled: true,
+                    })
+                  }
+                  onDoubleClick={() =>
+                    onUpdateCompressor(safeTarget, { makeupGainDb: 0 })
+                  }
+                  className="studio-slider w-full"
+                />
+              </div>
+
+              {/* Attack */}
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-baseline justify-between text-xs">
+                  <span className="font-medium text-[#CBD5E1]">Attacco</span>
+                  <span className="font-mono text-[11px] tabular-nums text-[#8A94A3]">
+                    {Math.round(activeComp.attack * 1000)} ms
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={1}
+                  max={120}
+                  step={1}
+                  value={Math.round(activeComp.attack * 1000)}
+                  aria-label="Tempo di attacco compressore in millisecondi"
+                  onChange={(e) =>
+                    onUpdateCompressor(safeTarget, {
+                      attack: parseInt(e.target.value, 10) / 1000,
+                      enabled: true,
+                    })
+                  }
+                  onDoubleClick={() => onUpdateCompressor(safeTarget, { attack: 0.01 })}
+                  className="studio-slider w-full"
+                />
+              </div>
+
+              {/* Release */}
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-baseline justify-between text-xs">
+                  <span className="font-medium text-[#CBD5E1]">Rilascio</span>
+                  <span className="font-mono text-[11px] tabular-nums text-[#8A94A3]">
+                    {Math.round(activeComp.release * 1000)} ms
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={20}
+                  max={1000}
+                  step={5}
+                  value={Math.round(activeComp.release * 1000)}
+                  aria-label="Tempo di rilascio compressore in millisecondi"
+                  onChange={(e) =>
+                    onUpdateCompressor(safeTarget, {
+                      release: parseInt(e.target.value, 10) / 1000,
+                      enabled: true,
+                    })
+                  }
+                  onDoubleClick={() =>
+                    onUpdateCompressor(safeTarget, { release: 0.15 })
+                  }
+                  className="studio-slider w-full"
+                />
+              </div>
+
+              {/* Knee */}
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-baseline justify-between text-xs">
+                  <span className="font-medium text-[#CBD5E1]">Curva (Knee)</span>
+                  <span className="font-mono text-[11px] tabular-nums text-[#8A94A3]">
+                    {Math.round(activeComp.knee)} dB
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={40}
+                  step={1}
+                  value={Math.round(activeComp.knee)}
+                  aria-label="Curva knee del compressore in dB"
+                  onChange={(e) =>
+                    onUpdateCompressor(safeTarget, {
+                      knee: parseInt(e.target.value, 10),
+                      enabled: true,
+                    })
+                  }
+                  onDoubleClick={() => onUpdateCompressor(safeTarget, { knee: 10 })}
+                  className="studio-slider w-full"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Right: Reverb Convolver + Pitch Shifter + Per-Stem Pan & Reverb Sends */}
         <div className="flex flex-col gap-5 border-t border-white/[0.07] pt-5 xl:border-t-0 xl:border-l xl:pt-0 xl:pl-8">
           <div className="flex items-center justify-between">
             <div>
@@ -429,13 +732,24 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               </div>
 
               <div className="flex flex-col gap-1.5">
-                <div className="flex items-baseline justify-between text-xs">
+                <div className="flex items-baseline justify-between gap-2 text-xs">
                   <span className="font-medium text-[#CBD5E1]">
                     Mandata Riverbero · {selectedStem.label}
                   </span>
-                  <span className="font-mono text-[11px] tabular-nums text-[#8A94A3]">
-                    {Math.round(selectedStem.reverbSend * 100)}%
-                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {!selectedStem.fxEnabled && (
+                      <button
+                        type="button"
+                        onClick={() => onToggleStemFx(selectedStem.id)}
+                        className="rounded border border-[#A78BFA]/40 bg-[#A78BFA]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#DDD6FE] hover:bg-[#A78BFA]/20"
+                      >
+                        FX OFF
+                      </button>
+                    )}
+                    <span className="font-mono text-[11px] tabular-nums text-[#8A94A3]">
+                      {Math.round(selectedStem.reverbSend * 100)}%
+                    </span>
+                  </div>
                 </div>
                 <input
                   type="range"
@@ -447,7 +761,9 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                   onChange={(e) =>
                     onUpdateStemReverbSend(selectedStem.id, parseFloat(e.target.value))
                   }
-                  className="studio-slider w-full"
+                  className={`studio-slider w-full ${
+                    selectedStem.fxEnabled ? '' : 'opacity-45'
+                  }`}
                 />
               </div>
             </div>
@@ -462,9 +778,15 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                   return (
                     <div key={id} className="flex flex-col gap-1">
                       <div className="flex items-center justify-between text-[11px]">
-                        <span className="text-[#CBD5E1]">{s.label}</span>
+                        <span
+                          className={
+                            s.fxEnabled ? 'text-[#CBD5E1]' : 'text-[#64748B] line-through'
+                          }
+                        >
+                          {s.label}
+                        </span>
                         <span className="font-mono tabular-nums text-[#8A94A3]">
-                          {Math.round(s.reverbSend * 100)}%
+                          {s.fxEnabled ? `${Math.round(s.reverbSend * 100)}%` : 'OFF'}
                         </span>
                       </div>
                       <input
@@ -477,7 +799,9 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                         onChange={(e) =>
                           onUpdateStemReverbSend(id, parseFloat(e.target.value))
                         }
-                        className="studio-slider w-full"
+                        className={`studio-slider w-full ${
+                          s.fxEnabled ? '' : 'opacity-45'
+                        }`}
                       />
                     </div>
                   );

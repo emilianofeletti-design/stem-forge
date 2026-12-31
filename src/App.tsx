@@ -5,12 +5,14 @@ import {
   EQ_PRESETS,
   SEPARATION_MODE_CONFIG,
   SEPARATION_MODE_ORDER,
+  createDefaultCompressor,
   createDefaultEq,
   createInitialClickSettings,
   createInitialMasterFx,
   createInitialStemControls,
   createZeroStemLevels,
   type ClickSettings,
+  type CompressorSettings,
   type EQBand,
   type MasterEffectsState,
   type MixPreset,
@@ -23,7 +25,7 @@ import {
   type StemId,
 } from './types/audio';
 import { StemAudioEngine } from './audio/audioEngine';
-import { generateClickBuffer } from './audio/clickTrack';
+import { analyzeDrumsForClick, generateClickBuffer } from './audio/clickTrack';
 import { separateAudioBufferNeural } from './audio/neuralSeparator';
 import { triggerStemForgeProtocolStart } from './audio/localLauncher';
 import {
@@ -139,6 +141,14 @@ export default function App() {
   );
   const [clickBuffer, setClickBuffer] = useState<AudioBuffer | null>(null);
   const [clickPeaks, setClickPeaks] = useState<Float32Array>(() => new Float32Array(0));
+  const [clickGenerated, setClickGenerated] = useState(false);
+  const [clickGenerating, setClickGenerating] = useState(false);
+  const [trackedBeats, setTrackedBeats] = useState<number[]>([]);
+  const [detectedBpm, setDetectedBpm] = useState(120);
+  const [detectedOffset, setDetectedOffset] = useState(0);
+  const [clickSourceLabel, setClickSourceLabel] = useState('Batteria isolata');
+  const [clickHasDrift, setClickHasDrift] = useState(false);
+  const toggleClickRef = useRef<() => void>(() => {});
 
   const [loopEnabled, setLoopEnabled] = useState(false);
   const [loopRange, setLoopRange] = useState<[number, number]>([0, 8]);
@@ -507,8 +517,9 @@ export default function App() {
         const freshStems = createInitialStemControls();
         const freshMaster = createInitialMasterFx();
         const freshClick = createInitialClickSettings(
-          separated.bpm,
-          separated.beatOffset
+          separated.bpm ?? 120,
+          separated.beatOffset,
+          true
         );
         engine.loadTrack(separated);
         engine.applyStemControls(freshStems);
@@ -520,7 +531,14 @@ export default function App() {
         setMasterFx(freshMaster);
         setClickSettings(freshClick);
         setClickBuffer(separated.clickBuffer);
-        setClickPeaks(separated.clickPeaks);
+        setClickPeaks(separated.clickPeaks ?? new Float32Array(0));
+        setClickGenerated(Boolean(separated.clickBuffer));
+        setClickGenerating(false);
+        setTrackedBeats([]);
+        setDetectedBpm(separated.bpm ?? 120);
+        setDetectedOffset(separated.beatOffset);
+        setClickSourceLabel('Batteria isolata');
+        setClickHasDrift(false);
         setSelectedFxTarget((prev) =>
           prev === 'master' || separated.activeStems.includes(prev) ? prev : 'master'
         );
@@ -998,7 +1016,7 @@ export default function App() {
         handleTogglePlay();
       } else if (e.key.toLowerCase() === 'c' && track) {
         e.preventDefault();
-        setClickSettings((prev) => ({ ...prev, enabled: !prev.enabled }));
+        toggleClickRef.current();
       } else if (e.code === 'ArrowRight' && track) {
         e.preventDefault();
         handleSeek(currentTime + 5);
@@ -1119,8 +1137,74 @@ export default function App() {
     setActivePresetId(null);
     setStemControls((prev) => ({
       ...prev,
-      [id]: { ...prev[id], reverbSend },
+      [id]: { ...prev[id], reverbSend, fxEnabled: true },
     }));
+  };
+
+  const handleToggleStemEq = (id: StemId) => {
+    setActivePresetId(null);
+    setStemControls((prev) => ({
+      ...prev,
+      [id]: {
+        ...prev[id],
+        eq: { ...prev[id].eq, enabled: !prev[id].eq.enabled },
+      },
+    }));
+  };
+
+  const handleToggleStemComp = (id: StemId) => {
+    setActivePresetId(null);
+    setStemControls((prev) => ({
+      ...prev,
+      [id]: {
+        ...prev[id],
+        compressor: {
+          ...prev[id].compressor,
+          enabled: !prev[id].compressor.enabled,
+        },
+      },
+    }));
+  };
+
+  const handleToggleStemFx = (id: StemId) => {
+    setActivePresetId(null);
+    setStemControls((prev) => ({
+      ...prev,
+      [id]: { ...prev[id], fxEnabled: !prev[id].fxEnabled },
+    }));
+  };
+
+  const handleUpdateCompressor = (
+    target: 'master' | StemId,
+    patch: Partial<CompressorSettings>
+  ) => {
+    setActivePresetId(null);
+    if (target === 'master') {
+      setMasterFx((prev) => ({
+        ...prev,
+        compressor: { ...prev.compressor, ...patch },
+      }));
+    } else {
+      setStemControls((prev) => ({
+        ...prev,
+        [target]: {
+          ...prev[target],
+          compressor: { ...prev[target].compressor, ...patch },
+        },
+      }));
+    }
+  };
+
+  const handleResetCurrentCompressor = () => {
+    const fresh = createDefaultCompressor();
+    if (selectedFxTarget === 'master') {
+      setMasterFx((prev) => ({ ...prev, compressor: fresh }));
+    } else {
+      setStemControls((prev) => ({
+        ...prev,
+        [selectedFxTarget]: { ...prev[selectedFxTarget], compressor: fresh },
+      }));
+    }
   };
 
   const handleUpdateReverb = (patch: Partial<MasterEffectsState['reverb']>) => {
@@ -1155,6 +1239,7 @@ export default function App() {
           muted: vol === 0,
           solo: false,
           reverbSend: preset.stemReverb[id],
+          fxEnabled: true,
         };
       }
       return next;
@@ -1173,6 +1258,84 @@ export default function App() {
     }));
   };
 
+  const generateClickFromDrums = useCallback(
+    async (
+      autoEnable = true
+    ): Promise<{ buffer: AudioBuffer; settings: ClickSettings } | null> => {
+      if (!track || clickGenerating) return null;
+      setClickGenerating(true);
+
+      // Yield 1 frame so the UI renders the spinner smoothly before DSP analysis (~100-200ms)
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 16));
+
+      try {
+        const fallbackStem =
+          track.stems.bass ??
+          track.stems.other ??
+          Object.values(track.stems).find((b): b is AudioBuffer => Boolean(b));
+
+        const analysis = analyzeDrumsForClick({
+          drums: track.stems.drums,
+          kick: track.stems.kick,
+          snare: track.stems.snare,
+          fallback: fallbackStem,
+        });
+
+        const hasBeats = analysis.beatTimes.length >= 4;
+        const nextSettings: ClickSettings = {
+          ...clickSettings,
+          enabled: autoEnable ? true : clickSettings.enabled,
+          bpm: analysis.bpm,
+          followDrums: hasBeats,
+          beatOffsetSec: analysis.beatOffset,
+          offsetMs: 0,
+        };
+
+        const ctx = engine.ensureContext();
+        const newBuf = generateClickBuffer(
+          ctx,
+          track.duration,
+          track.sampleRate,
+          nextSettings,
+          analysis.beatTimes
+        );
+        const newPeaks = extractPeaks(newBuf);
+
+        engine.updateClickBuffer(newBuf);
+        engine.applyClickSettings(nextSettings);
+
+        setTrackedBeats(analysis.beatTimes);
+        setDetectedBpm(analysis.bpm);
+        setDetectedOffset(analysis.beatOffset);
+        setClickSourceLabel(analysis.sourceLabel);
+        setClickHasDrift(analysis.hasTempoDrift);
+        setClickSettings(nextSettings);
+        setClickBuffer(newBuf);
+        setClickPeaks(newPeaks);
+        setClickGenerated(true);
+
+        return { buffer: newBuf, settings: nextSettings };
+      } catch (err) {
+        console.error('[StemForge] Errore analisi metronomo da batteria:', err);
+        setErrorMessage('Impossibile generare il metronomo dalla traccia batteria.');
+        return null;
+      } finally {
+        setClickGenerating(false);
+      }
+    },
+    [track, clickGenerating, clickSettings, engine]
+  );
+
+  const handleToggleClick = useCallback(() => {
+    if (!track || clickGenerating) return;
+    if (!clickGenerated) {
+      void generateClickFromDrums(true);
+      return;
+    }
+    setClickSettings((prev) => ({ ...prev, enabled: !prev.enabled }));
+  }, [track, clickGenerating, clickGenerated, generateClickFromDrums]);
+  toggleClickRef.current = handleToggleClick;
+
   const handleUpdateClick = useCallback(
     (patch: Partial<ClickSettings>) => {
       const next = { ...clickSettings, ...patch };
@@ -1180,6 +1343,7 @@ export default function App() {
 
       const needsRebuild =
         patch.bpm !== undefined ||
+        patch.followDrums !== undefined ||
         patch.timeSignature !== undefined ||
         patch.subdivision !== undefined ||
         patch.sound !== undefined ||
@@ -1187,13 +1351,14 @@ export default function App() {
         patch.beatOffsetSec !== undefined ||
         patch.offsetMs !== undefined;
 
-      if (needsRebuild && track) {
+      if (needsRebuild && track && clickGenerated) {
         const ctx = engine.ensureContext();
         const newBuf = generateClickBuffer(
           ctx,
           track.duration,
           track.sampleRate,
-          next
+          next,
+          trackedBeats
         );
         const newPeaks = extractPeaks(newBuf);
         setClickBuffer(newBuf);
@@ -1201,7 +1366,7 @@ export default function App() {
         engine.updateClickBuffer(newBuf);
       }
     },
-    [clickSettings, track, engine]
+    [clickSettings, track, clickGenerated, trackedBeats, engine]
   );
 
   const handleAlignDownbeatHere = useCallback(() => {
@@ -1211,15 +1376,26 @@ export default function App() {
   }, [track, engine, handleUpdateClick]);
 
   const handleExport = async (target: 'mix' | 'click' | StemId) => {
-    if (!track || !clickBuffer || exportingTarget) return;
+    if (!track || exportingTarget) return;
     setExportingTarget(target);
     try {
+      let activeClickBuf = clickBuffer;
+      let activeClickSettings = clickSettings;
+
+      // Auto-generate Click from clean drums on demand if user clicks standalone Click export directly
+      if (target === 'click' && !activeClickBuf) {
+        const generated = await generateClickFromDrums(false);
+        if (!generated) return;
+        activeClickBuf = generated.buffer;
+        activeClickSettings = generated.settings;
+      }
+
       await renderAndDownloadWav({
         track,
         stemControls,
         masterFx,
-        clickSettings,
-        clickBuffer,
+        clickSettings: activeClickSettings,
+        clickBuffer: activeClickBuf,
         mode: target,
         includeFx: includeFxInExport,
       });
@@ -1398,7 +1574,7 @@ export default function App() {
                             ? `HTDemucs (${track.engineBackend === 'webgpu' ? 'WebGPU' : 'WASM'})`
                             : 'DSP Veloce'}
                   </span>
-                  {track.bpm && (
+                  {clickGenerated && (
                     <>
                       <span aria-hidden="true">·</span>
                       <span className="font-mono tabular-nums text-[#FBBF24]">
@@ -1545,15 +1721,15 @@ export default function App() {
               pitchSemitones={masterFx.pitchSemitones}
               loopEnabled={loopEnabled}
               clickEnabled={clickSettings.enabled}
+              clickGenerated={clickGenerated}
+              clickGenerating={clickGenerating}
               clickBpm={clickSettings.bpm}
               activePresetId={activePresetId}
               onTogglePlay={handleTogglePlay}
               onRestart={() => handleSeek(0)}
               onSkipBack={() => handleSeek(currentTime - 5)}
               onToggleLoop={() => setLoopEnabled((v) => !v)}
-              onToggleClick={() =>
-                setClickSettings((prev) => ({ ...prev, enabled: !prev.enabled }))
-              }
+              onToggleClick={handleToggleClick}
               onMasterVolumeChange={(val) =>
                 setMasterFx((prev) => ({ ...prev, volume: val }))
               }
@@ -1649,6 +1825,9 @@ export default function App() {
                     onVolumeChange={handleVolumeChange}
                     onToggleMute={handleToggleMute}
                     onToggleSolo={handleToggleSolo}
+                    onToggleEq={handleToggleStemEq}
+                    onToggleComp={handleToggleStemComp}
+                    onToggleFx={handleToggleStemFx}
                     onSelectFx={(stemId) => {
                       setSelectedFxTarget(stemId);
                       document
@@ -1662,17 +1841,23 @@ export default function App() {
               })}
             </div>
 
-            {/* Dedicated Synchronized Click Track Channel Strip */}
+            {/* Dedicated Synchronized Click Track Channel Strip (On-Demand from Isolated Drums) */}
             <ClickTrackRow
+              isGenerated={clickGenerated}
+              isGenerating={clickGenerating}
+              sourceLabel={clickSourceLabel}
+              hasTempoDrift={clickHasDrift}
+              hasTrackedBeats={trackedBeats.length >= 4}
               settings={clickSettings}
-              detectedBpm={track.bpm}
-              detectedOffset={track.beatOffset}
+              detectedBpm={detectedBpm}
+              detectedOffset={detectedOffset}
               peaks={clickPeaks}
               duration={track.duration}
               currentTime={currentTime}
               level={clickLevel}
               isExporting={exportingTarget === 'click'}
               loopRange={loopEnabled ? loopRange : null}
+              onGenerateFromDrums={() => void generateClickFromDrums(true)}
               onUpdate={handleUpdateClick}
               onAlignDownbeatHere={handleAlignDownbeatHere}
               onDownloadClick={() => void handleExport('click')}
@@ -1688,7 +1873,7 @@ export default function App() {
               Nessun brano caricato nel mixer
             </h2>
             <p className="mt-1.5 max-w-xl text-sm text-[#8A94A3]">
-              Incolla un link YouTube qui sopra oppure carica un file audio dal dispositivo per separare fino a 10 stem (Voce, Cassa, Rullante/Tom, Piatti, Basso, Chitarra Ritmica L, Chitarra Ritmica R, Chitarra Solista, Piano e Altri Strumenti) con traccia Click automatica.
+              Incolla un link YouTube qui sopra oppure carica un file audio dal dispositivo per separare fino a 10 stem (Voce, Cassa, Rullante/Tom, Piatti, Basso, Chitarra Ritmica L, Chitarra Ritmica R, Chitarra Solista, Piano e Altri Strumenti) e generare il metronomo ad alta precisione dalla batteria isolata.
             </p>
             <button
               type="button"
@@ -1713,8 +1898,11 @@ export default function App() {
           onToggleGlobalEq={handleToggleGlobalEq}
           onApplyEqPreset={handleApplyEqPreset}
           onResetCurrentEq={handleResetCurrentEq}
+          onUpdateCompressor={handleUpdateCompressor}
+          onResetCurrentCompressor={handleResetCurrentCompressor}
           onUpdateStemPan={handleUpdateStemPan}
           onUpdateStemReverbSend={handleUpdateStemReverbSend}
+          onToggleStemFx={handleToggleStemFx}
           onUpdateReverb={handleUpdateReverb}
           onUpdatePitch={(patch) =>
             setMasterFx((prev) => ({ ...prev, ...patch }))
@@ -1728,6 +1916,7 @@ export default function App() {
             sampleRate={track.sampleRate}
             activeStems={track.activeStems}
             clickSettings={clickSettings}
+            clickGenerated={clickGenerated}
             includeFx={includeFxInExport}
             exportingTarget={exportingTarget}
             stemControls={stemControls}

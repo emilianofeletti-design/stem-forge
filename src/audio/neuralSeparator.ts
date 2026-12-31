@@ -1,12 +1,10 @@
 import {
   SEPARATION_MODE_CONFIG,
-  createInitialClickSettings,
   type SeparatedTrack,
   type SeparationProgress,
   type Stage1Profile,
   type StemId,
 } from '../types/audio';
-import { detectBpmAndOffset, generateClickBuffer } from './clickTrack';
 import { getMdxCacheStatus, runStage1VocalSeparation } from './mdxSeparator';
 import { isModelCachedInOpfs, loadOrFetchModelBytes } from './modelCache';
 import {
@@ -954,25 +952,15 @@ export async function separateAudioBufferNeural(
 
   onProgress?.({
     stage: 'finalizing',
-    label: 'Rilevamento BPM, griglia Click e forme d’onda...',
+    label: 'Generazione forme d’onda e caricamento mixer...',
     percent: 96,
   });
 
-  const { bpm, beatOffset } = detectBpmAndOffset(neural.stems.drums);
-  const initialClick = createInitialClickSettings(bpm, beatOffset);
   const duration = neural.stems.vocals.duration;
-  const clickBuffer = generateClickBuffer(
-    audioCtx,
-    duration,
-    neural.sampleRate,
-    initialClick
-  );
-
   const peaks: Partial<Record<StemId, Float32Array>> = {};
   for (const id of activeStems) {
     peaks[id] = extractPeaks(outBuffers[id]!);
   }
-  const clickPeaks = extractPeaks(clickBuffer);
   const masterPeaks = extractPeaks(sourceBuffer);
 
   onProgress?.({
@@ -990,16 +978,16 @@ export async function separateAudioBufferNeural(
     thumbnailUrl: options.thumbnailUrl,
     duration,
     sampleRate: neural.sampleRate,
-    bpm,
-    beatOffset,
+    bpm: null,
+    beatOffset: 0,
     mode,
     engineUsed: modelId,
     engineBackend: neural.backend,
     activeStems,
     stems: outBuffers,
     peaks,
-    clickBuffer,
-    clickPeaks,
+    clickBuffer: null,
+    clickPeaks: null,
     masterPeaks,
   };
 }

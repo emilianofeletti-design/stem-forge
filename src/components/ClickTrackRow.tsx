@@ -1,9 +1,11 @@
 import React, { useRef } from 'react';
 import {
+  Activity,
   Crosshair,
   Download,
   Loader2,
   Power,
+  RefreshCw,
   RotateCcw,
   Volume2,
   VolumeX,
@@ -13,6 +15,11 @@ import { CLICK_SOUND_LABELS } from '../audio/clickTrack';
 import { WaveformCanvas } from './WaveformCanvas';
 
 interface ClickTrackRowProps {
+  isGenerated: boolean;
+  isGenerating: boolean;
+  sourceLabel: string;
+  hasTempoDrift: boolean;
+  hasTrackedBeats: boolean;
   settings: ClickSettings;
   detectedBpm: number;
   detectedOffset: number;
@@ -22,6 +29,7 @@ interface ClickTrackRowProps {
   level: number;
   isExporting: boolean;
   loopRange: [number, number] | null;
+  onGenerateFromDrums: () => void;
   onUpdate: (patch: Partial<ClickSettings>) => void;
   onAlignDownbeatHere: () => void;
   onDownloadClick: () => void;
@@ -39,6 +47,11 @@ function formatDb(vol: number): string {
 }
 
 export const ClickTrackRow: React.FC<ClickTrackRowProps> = ({
+  isGenerated,
+  isGenerating,
+  sourceLabel,
+  hasTempoDrift,
+  hasTrackedBeats,
   settings,
   detectedBpm,
   detectedOffset,
@@ -48,6 +61,7 @@ export const ClickTrackRow: React.FC<ClickTrackRowProps> = ({
   level,
   isExporting,
   loopRange,
+  onGenerateFromDrums,
   onUpdate,
   onAlignDownbeatHere,
   onDownloadClick,
@@ -69,11 +83,59 @@ export const ClickTrackRow: React.FC<ClickTrackRowProps> = ({
       }
       const avgMs = sum / (recent.length - 1);
       const bpm = Math.max(40, Math.min(240, Math.round((60000 / avgMs) * 2) / 2));
-      onUpdate({ bpm, enabled: true });
+      onUpdate({ bpm, followDrums: false, enabled: true });
     }
   };
 
   const clampBpm = (val: number) => Math.max(40, Math.min(240, Math.round(val * 2) / 2));
+
+  // Lazy on-demand placeholder before the user requests the Click track
+  if (!isGenerated) {
+    return (
+      <div className="flex flex-col gap-3 border-t border-white/[0.1] bg-[#11151C] px-4 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-5">
+        <div className="flex min-w-0 items-start gap-2.5">
+          <span
+            className="mt-1 h-3.5 w-1.5 shrink-0 rounded-full bg-[#475569]"
+            aria-hidden="true"
+          />
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-sm font-semibold text-[#F3F5F7]">
+                Traccia Click (su richiesta)
+              </h3>
+              <span className="font-mono text-[11px] text-[#8A94A3]">
+                Da batteria isolata
+              </span>
+            </div>
+            <p className="mt-0.5 text-xs text-[#8A94A3]">
+              Analizza Cassa e Rullante isolati solo quando serve: separazione più veloce, meno RAM e metronomo agganciato ai colpi reali del batterista.
+            </p>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={onGenerateFromDrums}
+          disabled={isGenerating}
+          className="inline-flex h-9 items-center justify-center gap-2 rounded-lg border border-[#FBBF24]/50 bg-[#FBBF24]/15 px-4 text-xs font-semibold text-[#FDE68A] transition-colors hover:bg-[#FBBF24]/25 disabled:opacity-60 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E85D2A]"
+        >
+          {isGenerating ? (
+            <>
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              Analisi batteria...
+            </>
+          ) : (
+            <>
+              <Activity className="h-3.5 w-3.5" />
+              Genera Metronomo da Batteria
+            </>
+          )}
+        </button>
+      </div>
+    );
+  }
+
+  const isLiveDrumMode = settings.followDrums && hasTrackedBeats;
 
   return (
     <div className="grid grid-cols-1 gap-4 border-t border-white/[0.1] bg-[#11151C] px-4 py-4 lg:grid-cols-[290px_1fr] lg:items-start lg:gap-5">
@@ -96,7 +158,12 @@ export const ClickTrackRow: React.FC<ClickTrackRowProps> = ({
                 </span>
               </div>
               <p className="truncate text-xs text-[#8A94A3]">
-                Metronomo dry sincronizzato · non alterato dal Pitch
+                {sourceLabel} ·{' '}
+                {isLiveDrumMode
+                  ? hasTempoDrift
+                    ? 'Agganciato live (tempo variabile)'
+                    : 'Agganciato ai colpi batteria'
+                  : 'Griglia BPM fissa · dry'}
               </p>
             </div>
           </div>
@@ -219,12 +286,52 @@ export const ClickTrackRow: React.FC<ClickTrackRowProps> = ({
 
         {/* Click Parameters Toolbar */}
         <div className="flex flex-wrap items-center gap-2 rounded-lg border border-white/[0.07] bg-[#0D1015] px-3 py-2 text-xs">
+          {/* Dynamic Drum-Locked vs Fixed BPM Grid Mode Toggle */}
+          {hasTrackedBeats && (
+            <div
+              role="radiogroup"
+              aria-label="Modalità sincronizzazione metronomo"
+              className="flex items-center gap-0.5 rounded-md bg-[#161A22] p-0.5"
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={settings.followDrums}
+                onClick={() => onUpdate({ followDrums: true, bpm: detectedBpm })}
+                title="Aggancia ogni battito ai colpi reali di Cassa e Rullante (segue anche le variazioni di tempo del batterista)"
+                className={`rounded px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  settings.followDrums
+                    ? 'bg-[#FBBF24]/20 text-[#FDE68A]'
+                    : 'text-[#8A94A3] hover:text-white'
+                }`}
+              >
+                Segui batteria
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={!settings.followDrums}
+                onClick={() => onUpdate({ followDrums: false })}
+                title="Griglia metronomica costante a BPM fissi modificabili manualmente"
+                className={`rounded px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  !settings.followDrums
+                    ? 'bg-[#252B36] text-white'
+                    : 'text-[#8A94A3] hover:text-white'
+                }`}
+              >
+                Griglia fissa
+              </button>
+            </div>
+          )}
+
           {/* BPM Stepper + Half/Double + Tap Tempo */}
           <div className="flex items-center gap-1 rounded-md bg-[#161A22] p-0.5">
             <button
               type="button"
-              onClick={() => onUpdate({ bpm: clampBpm(settings.bpm - 1) })}
-              title="Diminuisci di 1 BPM"
+              onClick={() =>
+                onUpdate({ bpm: clampBpm(settings.bpm - 1), followDrums: false })
+              }
+              title="Diminuisci di 1 BPM (passa a Griglia fissa)"
               className="flex h-7 w-6 items-center justify-center rounded font-mono text-xs text-[#CBD5E1] hover:bg-[#232832] hover:text-white"
             >
               −
@@ -239,7 +346,7 @@ export const ClickTrackRow: React.FC<ClickTrackRowProps> = ({
               onChange={(e) => {
                 const parsed = parseFloat(e.target.value);
                 if (Number.isFinite(parsed)) {
-                  onUpdate({ bpm: clampBpm(parsed) });
+                  onUpdate({ bpm: clampBpm(parsed), followDrums: false });
                 }
               }}
               className="h-7 w-14 bg-transparent text-center font-mono text-xs font-semibold tabular-nums text-[#F8FAFC] focus:outline-none"
@@ -247,8 +354,10 @@ export const ClickTrackRow: React.FC<ClickTrackRowProps> = ({
             <span className="pr-1 font-mono text-[10px] text-[#7E8898]">BPM</span>
             <button
               type="button"
-              onClick={() => onUpdate({ bpm: clampBpm(settings.bpm + 1) })}
-              title="Aumenta di 1 BPM"
+              onClick={() =>
+                onUpdate({ bpm: clampBpm(settings.bpm + 1), followDrums: false })
+              }
+              title="Aumenta di 1 BPM (passa a Griglia fissa)"
               className="flex h-7 w-6 items-center justify-center rounded font-mono text-xs text-[#CBD5E1] hover:bg-[#232832] hover:text-white"
             >
               +
@@ -257,8 +366,10 @@ export const ClickTrackRow: React.FC<ClickTrackRowProps> = ({
 
           <button
             type="button"
-            onClick={() => onUpdate({ bpm: clampBpm(settings.bpm / 2) })}
-            title="Dimezza BPM"
+            onClick={() =>
+              onUpdate({ bpm: clampBpm(settings.bpm / 2), followDrums: false })
+            }
+            title="Dimezza BPM (passa a Griglia fissa)"
             className="h-8 rounded-md border border-white/[0.08] bg-[#161A22] px-2 font-mono text-[11px] text-[#CBD5E1] transition-colors hover:border-white/20 hover:text-white whitespace-nowrap shrink-0"
           >
             ÷2
@@ -266,8 +377,10 @@ export const ClickTrackRow: React.FC<ClickTrackRowProps> = ({
 
           <button
             type="button"
-            onClick={() => onUpdate({ bpm: clampBpm(settings.bpm * 2) })}
-            title="Raddoppia BPM"
+            onClick={() =>
+              onUpdate({ bpm: clampBpm(settings.bpm * 2), followDrums: false })
+            }
+            title="Raddoppia BPM (passa a Griglia fissa)"
             className="h-8 rounded-md border border-white/[0.08] bg-[#161A22] px-2 font-mono text-[11px] text-[#CBD5E1] transition-colors hover:border-white/20 hover:text-white whitespace-nowrap shrink-0"
           >
             ×2
@@ -393,7 +506,8 @@ export const ClickTrackRow: React.FC<ClickTrackRowProps> = ({
 
           {(settings.bpm !== detectedBpm ||
             settings.offsetMs !== 0 ||
-            Math.abs(settings.beatOffsetSec - detectedOffset) > 0.005) && (
+            Math.abs(settings.beatOffsetSec - detectedOffset) > 0.005 ||
+            (hasTrackedBeats && !settings.followDrums)) && (
             <button
               type="button"
               onClick={() =>
@@ -401,15 +515,27 @@ export const ClickTrackRow: React.FC<ClickTrackRowProps> = ({
                   bpm: detectedBpm,
                   beatOffsetSec: detectedOffset,
                   offsetMs: 0,
+                  followDrums: hasTrackedBeats,
                 })
               }
-              title="Ripristina BPM e griglia rilevati automaticamente"
+              title="Ripristina BPM e aggancio batteria rilevati automaticamente"
               className="inline-flex h-8 items-center gap-1 rounded-md border border-white/[0.08] bg-[#161A22] px-2 text-[11px] text-[#94A3B8] transition-colors hover:text-white whitespace-nowrap shrink-0"
             >
               <RotateCcw className="h-3 w-3" />
               Auto
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={onGenerateFromDrums}
+            disabled={isGenerating}
+            title="Rianalizza la traccia batteria isolata"
+            className="inline-flex h-8 items-center gap-1 rounded-md border border-white/[0.08] bg-[#161A22] px-2 text-[11px] text-[#94A3B8] transition-colors hover:text-white disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className={`h-3 w-3 ${isGenerating ? 'animate-spin' : ''}`} />
+            Ricalcola
+          </button>
         </div>
       </div>
     </div>
