@@ -36,6 +36,9 @@ export interface RemoteServerHealth {
   fastStage2Model?: string;
   transcriptionReady?: boolean;
   transcriptionEngine?: string | null;
+  transcriptionEngines?: string[];
+  yourmt3Ready?: boolean;
+  dettatoReady?: boolean;
   lyricsReady?: boolean;
   lyricsEngine?: string | null;
   guitarSplitReady?: boolean;
@@ -274,6 +277,9 @@ export async function checkRemoteServerHealth(
       fastStage2Model?: string;
       transcriptionReady?: boolean;
       transcriptionEngine?: string | null;
+      transcriptionEngines?: string[];
+      yourmt3Ready?: boolean;
+      dettatoReady?: boolean;
       lyricsReady?: boolean;
       lyricsEngine?: string | null;
       guitarSplitReady?: boolean;
@@ -309,6 +315,11 @@ export async function checkRemoteServerHealth(
       fastStage2Model: data.fastStage2Model,
       transcriptionReady: Boolean(data.transcriptionReady),
       transcriptionEngine: data.transcriptionEngine ?? null,
+      transcriptionEngines: Array.isArray(data.transcriptionEngines)
+        ? data.transcriptionEngines
+        : [],
+      yourmt3Ready: Boolean(data.yourmt3Ready),
+      dettatoReady: Boolean(data.dettatoReady),
       lyricsReady: Boolean(data.lyricsReady),
       lyricsEngine: data.lyricsEngine ?? null,
       guitarSplitReady: Boolean(data.guitarSplitReady),
@@ -1455,8 +1466,10 @@ export interface LocalDettatoTrack {
   notes: LocalDettatoNote[];
 }
 
+export type LocalTranscriptionEngineId = 'auto' | 'yourmt3' | 'mr_mt3' | 'dettato';
+
 export interface LocalDettatoResponse {
-  engine: 'dettato';
+  engine: 'yourmt3' | 'mr_mt3' | 'dettato';
   device: string;
   elapsedSec: number;
   tracks: LocalDettatoTrack[];
@@ -1464,24 +1477,33 @@ export interface LocalDettatoResponse {
 
 /**
  * Sends an AudioBuffer to the user's local PC AI server (`/api/transcribe/jobs/raw`)
- * running `kobimusic/dettato` (Apache-2.0, 4-stage neural multi-instrument transcriber)
+ * running YourMT3+ / MR-MT3 (Transformer MoE) or Dettato AI (Apache-2.0)
  * and polls asynchronously with zero HTTP timeouts even on CPU-only PCs.
  */
 export async function transcribeAudioOnLocalServer(params: {
   serverUrl?: string;
   apiKey?: string;
   audioBuffer: AudioBuffer;
+  engine?: LocalTranscriptionEngineId;
   onProgress?: (p: { label: string; percent: number }) => void;
   signal?: AbortSignal;
 }): Promise<LocalDettatoResponse> {
-  const { audioBuffer, apiKey, onProgress, signal } = params;
+  const { audioBuffer, apiKey, engine = 'auto', onProgress, signal } = params;
   const base = normalizeServerUrl(params.serverUrl || DEFAULT_LOCAL_SERVER_URL);
   if (!isValidServerUrl(base)) {
     throw new Error('URL motore PC Locale non valido.');
   }
 
   if (signal?.aborted) throw new DOMException('Trascrizione annullata', 'AbortError');
-  onProgress?.({ label: 'Invio audio al motore Dettato AI sul PC Locale...', percent: 8 });
+  const engineTag =
+    engine === 'yourmt3'
+      ? 'YourMT3+'
+      : engine === 'mr_mt3'
+        ? 'MR-MT3'
+        : engine === 'dettato'
+          ? 'Dettato AI'
+          : 'AI Pro';
+  onProgress?.({ label: `Invio audio al motore ${engineTag} sul PC Locale...`, percent: 8 });
 
   const wavBlob = encodeAudioBufferToWav(audioBuffer);
   const headers: Record<string, string> = {
@@ -1491,8 +1513,13 @@ export async function transcribeAudioOnLocalServer(params: {
     headers.Authorization = `Bearer ${apiKey.trim()}`;
   }
 
+  const qs = new URLSearchParams({
+    ext: '.wav',
+    engine,
+  }).toString();
+
   const startRes = await fetch(
-    `${base}/api/transcribe/jobs/raw?ext=.wav`,
+    `${base}/api/transcribe/jobs/raw?${qs}`,
     withLoopbackFetchInit(base, {
       method: 'POST',
       headers,

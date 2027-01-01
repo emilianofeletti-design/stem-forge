@@ -722,8 +722,296 @@ def _is_dettato_installed() -> bool:
         return False
 
 
+def _is_mt3_installed() -> bool:
+    try:
+        return importlib.util.find_spec("mt3_infer") is not None
+    except Exception:
+        return False
+
+
+def _is_scipy_installed() -> bool:
+    try:
+        return importlib.util.find_spec("scipy") is not None
+    except Exception:
+        return False
+
+
+def _available_transcription_engines() -> List[str]:
+    engines: List[str] = []
+    if _is_mt3_installed():
+        engines.append("yourmt3")
+        engines.append("mr_mt3")
+    if _is_dettato_installed():
+        engines.append("dettato")
+    return engines
+
+
+_GM_PROGRAM_LABELS: Dict[int, str] = {
+    0: "Pianoforte",
+    1: "Pianoforte Bright",
+    2: "Piano Elettrico",
+    4: "Piano Elettrico",
+    5: "Piano Elettrico",
+    16: "Organo",
+    17: "Organo",
+    18: "Organo Rock",
+    19: "Organo",
+    24: "Chitarra Classica",
+    25: "Chitarra Acustica",
+    26: "Chitarra Jazz",
+    27: "Chitarra Pulita",
+    28: "Chitarra Muted",
+    29: "Chitarra Overdrive",
+    30: "Chitarra Distorta",
+    31: "Chitarra Armonici",
+    32: "Contrabbasso",
+    33: "Basso Elettrico",
+    34: "Basso Plettro",
+    35: "Basso Fretless",
+    36: "Basso Slap",
+    37: "Basso Slap",
+    38: "Synth Bass",
+    39: "Synth Bass",
+    40: "Violino",
+    41: "Viola",
+    42: "Violoncello",
+    48: "Archi",
+    49: "Archi",
+    52: "Voce / Coro",
+    53: "Voce",
+    54: "Voce Synth",
+    56: "Tromba",
+    65: "Sax Contralto",
+    66: "Sax Tenore",
+    73: "Flauto",
+    80: "Synth Lead",
+    81: "Synth Lead",
+    88: "Synth Pad",
+}
+
+
+def _gm_program_label(program: int, is_drum: bool, fallback_name: str = "") -> str:
+    if is_drum:
+        return "Batteria"
+    if program in _GM_PROGRAM_LABELS:
+        return _GM_PROGRAM_LABELS[program]
+    if 0 <= program <= 7:
+        return "Pianoforte"
+    if 16 <= program <= 23:
+        return "Organo / Tastiere"
+    if 24 <= program <= 31:
+        return "Chitarra"
+    if 32 <= program <= 39:
+        return "Basso"
+    if 52 <= program <= 55:
+        return "Voce"
+    if 80 <= program <= 95:
+        return "Tastiere / Synth"
+    return fallback_name.strip() or f"Strumento GM {program}"
+
+
+def _parse_mido_midi_to_tracks(midi_file: object) -> List[Dict[str, object]]:
+    """Converts any mido.MidiFile (from YourMT3+, MR-MT3, or Dettato) into StemForge tracks."""
+    tpq = max(1, int(getattr(midi_file, "ticks_per_beat", 480) or 480))
+    tracks = getattr(midi_file, "tracks", None) or []
+
+    # 1. Build global tempo map [(abs_tick, tempo_us_per_beat)] across all tracks
+    tempo_events: List[Tuple[int, int]] = [(0, 500000)]
+    for tr in tracks:
+        abs_tick = 0
+        for msg in tr:
+            abs_tick += int(getattr(msg, "time", 0) or 0)
+            if getattr(msg, "type", "") == "set_tempo":
+                tempo_val = int(getattr(msg, "tempo", 500000) or 500000)
+                tempo_events.append((abs_tick, max(100000, tempo_val)))
+    tempo_events.sort(key=lambda x: x[0])
+
+    # Precompute cumulative seconds at each tempo breakpoint
+    tempo_segments: List[Tuple[int, float, int]] = []
+    cur_sec = 0.0
+    prev_tick = 0
+    prev_tempo = 500000
+    for tick, tempo in tempo_events:
+        if tick > prev_tick:
+            cur_sec += ((tick - prev_tick) / tpq) * (prev_tempo / 1_000_000.0)
+        if tempo_segments and tempo_segments[-1][0] == tick:
+            tempo_segments[-1] = (tick, cur_sec, tempo)
+        else:
+            tempo_segments.append((tick, cur_sec, tempo))
+        prev_tick = tick
+        prev_tempo = tempo
+
+    def ticks_to_sec(tick: int) -> float:
+        # Find last segment with seg_tick <= tick
+        lo, hi = 0, len(tempo_segments) - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if tempo_segments[mid][0] <= tick:
+                lo = mid
+            else:
+                hi = mid - 1
+        seg_tick, seg_sec, seg_tempo = tempo_segments[lo]
+        return seg_sec + ((tick - seg_tick) / tpq) * (seg_tempo / 1_000_000.0)
+
+    # 2. Extract notes grouped by (is_drum, program)
+    grouped_notes: Dict[Tuple[bool, int], List[Dict[str, object]]] = {}
+    grouped_names: Dict[Tuple[bool, int], str] = {}
+
+    for tr in tracks:
+        tr_name = str(getattr(tr, "name", "") or "").strip()
+        abs_tick = 0
+        channel_program: Dict[int, int] = {}
+        active: Dict[Tuple[int, int], List[Tuple[float, float, int]]] = {}
+
+        for msg in tr:
+            abs_tick += int(getattr(msg, "time", 0) or 0)
+            mtype = getattr(msg, "type", "")
+            if mtype == "program_change":
+                ch = int(getattr(msg, "channel", 0) or 0)
+                channel_program[ch] = int(getattr(msg, "program", 0) or 0)
+            elif mtype == "note_on" and int(getattr(msg, "velocity", 0) or 0) > 0:
+                ch = int(getattr(msg, "channel", 0) or 0)
+                pitch = int(getattr(msg, "note", 60) or 60)
+                vel = max(0.15, min(1.0, float(getattr(msg, "velocity", 90)) / 127.0))
+                prog = channel_program.get(ch, 0)
+                onset_sec = ticks_to_sec(abs_tick)
+                active.setdefault((ch, pitch), []).append((onset_sec, vel, prog))
+            elif mtype == "note_off" or (
+                mtype == "note_on" and int(getattr(msg, "velocity", 0) or 0) == 0
+            ):
+                ch = int(getattr(msg, "channel", 0) or 0)
+                pitch = int(getattr(msg, "note", 60) or 60)
+                stack = active.get((ch, pitch))
+                if not stack:
+                    continue
+                onset_sec, vel, prog = stack.pop(0)
+                end_sec = ticks_to_sec(abs_tick)
+                dur = max(0.04, min(6.0, end_sec - onset_sec))
+                is_drum = ch == 9
+                key = (is_drum, 0 if is_drum else prog)
+                if key not in grouped_names:
+                    grouped_names[key] = _gm_program_label(prog, is_drum, tr_name)
+                conf = max(0.48, min(0.99, 0.56 + 0.42 * vel))
+                grouped_notes.setdefault(key, []).append(
+                    {
+                        "midi": pitch,
+                        "startSec": round(max(0.0, onset_sec), 4),
+                        "durationSec": round(dur, 4),
+                        "velocity": round(vel, 3),
+                        "confidence": round(conf, 3),
+                    }
+                )
+
+        # Close any dangling notes cleanly
+        end_of_track_sec = ticks_to_sec(abs_tick)
+        for (ch, pitch), stack in active.items():
+            is_drum = ch == 9
+            for onset_sec, vel, prog in stack:
+                dur = max(0.06, min(2.0, end_of_track_sec - onset_sec))
+                key = (is_drum, 0 if is_drum else prog)
+                if key not in grouped_names:
+                    grouped_names[key] = _gm_program_label(prog, is_drum, tr_name)
+                conf = max(0.48, min(0.99, 0.56 + 0.42 * vel))
+                grouped_notes.setdefault(key, []).append(
+                    {
+                        "midi": pitch,
+                        "startSec": round(max(0.0, onset_sec), 4),
+                        "durationSec": round(dur, 4),
+                        "velocity": round(vel, 3),
+                        "confidence": round(conf, 3),
+                    }
+                )
+
+    out_tracks: List[Dict[str, object]] = []
+    for (is_drum, prog), notes_list in grouped_notes.items():
+        if not notes_list:
+            continue
+        notes_list.sort(key=lambda n: (n["startSec"], n["midi"]))
+        out_tracks.append(
+            {
+                "name": grouped_names.get((is_drum, prog), _gm_program_label(prog, is_drum)),
+                "program": prog,
+                "isDrum": is_drum,
+                "notes": notes_list,
+            }
+        )
+
+    out_tracks.sort(key=lambda t: len(t["notes"]), reverse=True)
+    return out_tracks
+
+
+def _load_mono_16k(audio_path: Path) -> np.ndarray:
+    """Loads any WAV/FLAC/OGG file via soundfile and resamples cleanly to 16 kHz mono float32."""
+    audio, sr = sf.read(str(audio_path), dtype="float32", always_2d=True)
+    mono = audio.mean(axis=1).astype(np.float32)
+    target_sr = 16000
+    if sr == target_sr or len(mono) == 0:
+        return mono
+    try:
+        from math import gcd
+        from scipy.signal import resample_poly
+
+        g = gcd(sr, target_sr)
+        return resample_poly(mono, target_sr // g, sr // g).astype(np.float32)
+    except Exception:
+        n_out = max(1, int(round(len(mono) * (target_sr / float(sr)))))
+        x_old = np.linspace(0.0, 1.0, len(mono), endpoint=False)
+        x_new = np.linspace(0.0, 1.0, n_out, endpoint=False)
+        return np.interp(x_new, x_old, mono).astype(np.float32)
+
+
+class _MT3Manager:
+    """Lazy-loads YourMT3+ / MR-MT3 via openmirlab/mt3-infer (MIT/Apache-2.0) on local PC."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._models: Dict[str, object] = {}
+        self._device: str = "cpu"
+
+    def _resolve_device(self) -> str:
+        dev = str(manager.device_info.get("device") or "cpu")
+        if dev in ("cuda", "mps"):
+            return dev
+        return "cpu"
+
+    def transcribe(self, audio_path: Path, model_name: str = "yourmt3") -> Tuple[List[Dict[str, object]], str]:
+        clean_name = model_name if model_name in ("yourmt3", "mr_mt3", "mt3_pytorch") else "yourmt3"
+        import mt3_infer
+
+        device = self._resolve_device()
+        self._device = device
+        audio_16k = _load_mono_16k(audio_path)
+
+        with self._lock:
+            midi_obj = None
+            if hasattr(mt3_infer, "load_model"):
+                model = self._models.get(clean_name)
+                if model is None:
+                    # Free previous MT3 model on CPU/low-VRAM machines before loading another
+                    if self._models:
+                        self._models.clear()
+                        gc.collect()
+                    try:
+                        model = mt3_infer.load_model(clean_name, device=device)
+                    except TypeError:
+                        model = mt3_infer.load_model(clean_name)
+                    self._models[clean_name] = model
+                try:
+                    midi_obj = model.transcribe(audio_16k, sr=16000)
+                except TypeError:
+                    midi_obj = model.transcribe(audio_16k)
+            else:
+                try:
+                    midi_obj = mt3_infer.transcribe(audio_16k, model=clean_name, sr=16000, device=device)
+                except TypeError:
+                    midi_obj = mt3_infer.transcribe(audio_16k, model=clean_name, sr=16000)
+
+        tracks = _parse_mido_midi_to_tracks(midi_obj)
+        return tracks, device
+
+
 class _DettatoManager:
-    """Lazy-loads kobimusic/dettato (Apache-2.0) once and reuses it across transcription jobs."""
+    """Lazy-loads kobimusic/dettato (Apache-2.0) supporting both top-level dettato.transcribe and class APIs."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -736,17 +1024,44 @@ class _DettatoManager:
             return dev
         return "cpu"
 
-    def get_model(self):
+    def transcribe(self, audio_path: Path, job_dir: Path) -> Tuple[List[Dict[str, object]], str]:
+        import dettato
+
+        device = self._resolve_device()
+        self._device = device
         with self._lock:
-            if self._model is not None:
-                return self._model, self._device
-            from dettato import Dettato
+            result = None
+            if hasattr(dettato, "transcribe"):
+                try:
+                    result = dettato.transcribe(str(audio_path), device=device)
+                except TypeError:
+                    result = dettato.transcribe(str(audio_path))
+            elif hasattr(dettato, "Dettato"):
+                if self._model is None:
+                    self._model = dettato.Dettato.from_pretrained(device)
+                result = self._model.transcribe(str(audio_path))
+            else:
+                from dettato.transcriber import Transcriber
 
-            self._device = self._resolve_device()
-            self._model = Dettato.from_pretrained(self._device)
-            return self._model, self._device
+                if self._model is None:
+                    self._model = Transcriber.from_pretrained(device)
+                result = self._model.transcribe(str(audio_path))
+
+        tracks = _serialize_dettato_tracks(result)
+        if not tracks and hasattr(result, "save_midi"):
+            try:
+                import mido
+
+                tmp_mid = job_dir / "dettato_out.mid"
+                result.save_midi(str(tmp_mid))
+                if tmp_mid.is_file():
+                    tracks = _parse_mido_midi_to_tracks(mido.MidiFile(str(tmp_mid)))
+            except Exception as exc:
+                print(f"[StemForge] Dettato save_midi fallback warning: {exc}", flush=True)
+        return tracks, device
 
 
+mt3_manager = _MT3Manager()
 dettato_manager = _DettatoManager()
 _tx_jobs_lock = threading.Lock()
 _tx_jobs_state: Dict[str, Dict[str, object]] = {}
@@ -789,7 +1104,6 @@ def _serialize_dettato_tracks(result: object) -> List[Dict[str, object]]:
             dur = max(0.04, min(6.0, end - onset))
             vel = vel_raw / 127.0 if vel_raw > 1.0 else vel_raw
             vel = max(0.15, min(1.0, vel))
-            # Confidence scales naturally with velocity so the browser Sensitivity slider stays useful
             conf = max(0.45, min(0.99, 0.55 + 0.44 * vel))
             notes_out.append(
                 {
@@ -805,7 +1119,7 @@ def _serialize_dettato_tracks(result: object) -> List[Dict[str, object]]:
             notes_out.sort(key=lambda n: (n["startSec"], n["midi"]))
             out_tracks.append(
                 {
-                    "name": name,
+                    "name": _gm_program_label(program, is_drum, name),
                     "program": program,
                     "isDrum": is_drum,
                     "notes": notes_out,
@@ -824,18 +1138,18 @@ def _update_tx_job(job_id: str, **updates: object) -> None:
             entry["updatedAt"] = time.time()
 
 
-def _run_transcribe_worker(input_path: Path, job_id: str, job_dir: Path) -> None:
+def _run_transcribe_worker(
+    input_path: Path, job_id: str, job_dir: Path, engine: str = "yourmt3"
+) -> None:
     t0 = time.perf_counter()
+    engine_label = (
+        "YourMT3+ Transformer"
+        if engine == "yourmt3"
+        else "MR-MT3 Transformer"
+        if engine == "mr_mt3"
+        else "Dettato AI"
+    )
     try:
-        _update_tx_job(
-            job_id,
-            status="running",
-            stage="loading_model",
-            stageLabel="Caricamento Dettato AI (4 modelli neurali · prima volta scarica ~110 MB)...",
-            percent=18,
-        )
-        model, device = dettato_manager.get_model()
-
         # If input is non-WAV and ffmpeg is missing, convert cleanly via soundfile
         audio_for_model = input_path
         if input_path.suffix.lower() in (".ogg", ".opus", ".flac") and not shutil.which("ffmpeg"):
@@ -850,11 +1164,23 @@ def _run_transcribe_worker(input_path: Path, job_id: str, job_dir: Path) -> None
         _update_tx_job(
             job_id,
             status="running",
-            stage="transcribing",
-            stageLabel=f"Trascrizione neurale Dettato AI su {device.upper()} (note + separazione strumenti + batteria)...",
-            percent=45,
+            stage="loading_model",
+            stageLabel=f"Caricamento {engine_label} sul PC Locale (prima volta scarica pesi AI)...",
+            percent=22,
         )
-        result = model.transcribe(str(audio_for_model))
+
+        _update_tx_job(
+            job_id,
+            status="running",
+            stage="transcribing",
+            stageLabel=f"Trascrizione neurale multi-strumento con {engine_label}...",
+            percent=48,
+        )
+
+        if engine in ("yourmt3", "mr_mt3"):
+            tracks_payload, device = mt3_manager.transcribe(audio_for_model, model_name=engine)
+        else:
+            tracks_payload, device = dettato_manager.transcribe(audio_for_model, job_dir)
 
         _update_tx_job(
             job_id,
@@ -863,17 +1189,16 @@ def _run_transcribe_worker(input_path: Path, job_id: str, job_dir: Path) -> None
             stageLabel="Organizzazione tracce MIDI e rifinitura note...",
             percent=92,
         )
-        tracks_payload = _serialize_dettato_tracks(result)
         elapsed = round(time.perf_counter() - t0, 2)
 
         _update_tx_job(
             job_id,
             status="done",
             stage="done",
-            stageLabel="Trascrizione Dettato AI completata!",
+            stageLabel=f"Trascrizione {engine_label} completata!",
             percent=100,
             result={
-                "engine": "dettato",
+                "engine": engine,
                 "device": device,
                 "elapsedSec": elapsed,
                 "tracks": tracks_payload,
@@ -882,13 +1207,13 @@ def _run_transcribe_worker(input_path: Path, job_id: str, job_dir: Path) -> None
         )
     except Exception as exc:
         tb = traceback.format_exc()
-        print(f"[StemForge] Transcribe Job {job_id} Exception: {exc}\n{tb}", flush=True)
+        print(f"[StemForge] Transcribe Job {job_id} ({engine}) Exception: {exc}\n{tb}", flush=True)
         _update_tx_job(
             job_id,
             status="error",
             stage="error",
-            stageLabel=f"Errore Dettato AI: {exc}",
-            error=f"Errore Dettato AI: {exc}",
+            stageLabel=f"Errore {engine_label}: {exc}",
+            error=f"Errore {engine_label}: {exc}",
         )
     finally:
         shutil.rmtree(job_dir, ignore_errors=True)
@@ -1193,8 +1518,12 @@ def _split_guitar_lead_rhythm_server(
 @app.get("/health")
 def health() -> Dict[str, object]:
     manager.touch()
+    mt3_ready = _is_mt3_installed()
     dettato_ready = _is_dettato_installed()
     whisper_ready = _is_faster_whisper_installed()
+    scipy_ready = _is_scipy_installed()
+    tx_engines = _available_transcription_engines()
+    primary_tx = tx_engines[0] if tx_engines else None
     return {
         "status": "ok",
         "device": manager.device_info["device"],
@@ -1210,11 +1539,14 @@ def health() -> Dict[str, object]:
         "stage1Model": STAGE1_MODEL,
         "stage2Model": STAGE2_MODEL,
         "fastStage2Model": FAST_STAGE2_MODEL,
-        "transcriptionReady": dettato_ready,
-        "transcriptionEngine": "dettato" if dettato_ready else None,
+        "transcriptionReady": bool(tx_engines),
+        "transcriptionEngine": primary_tx,
+        "transcriptionEngines": tx_engines,
+        "yourmt3Ready": mt3_ready,
+        "dettatoReady": dettato_ready,
         "lyricsReady": whisper_ready,
         "lyricsEngine": "faster-whisper" if whisper_ready else None,
-        "guitarSplitReady": True,
+        "guitarSplitReady": scipy_ready,
     }
 
 
@@ -1669,14 +2001,22 @@ def download_stem(job_id: str, stem: str):
 async def create_transcribe_job_raw(
     request: Request,
     ext: str = ".wav",
+    engine: str = "auto",
 ):
-    """Non-blocking binary upload for Dettato AI multi-instrument transcription on local PC."""
+    """Non-blocking binary upload for YourMT3+ / MR-MT3 / Dettato AI neural transcription on local PC."""
     manager.touch()
-    if not _is_dettato_installed():
+    available = _available_transcription_engines()
+    if not available:
         raise HTTPException(
             status_code=501,
-            detail="Dettato AI non ancora installato sul PC Locale. Clicca 'Aggiorna PC Locale' in StemForge per installarlo in 1 clic.",
+            detail="Nessun motore AI di trascrizione installato sul PC Locale (YourMT3+ / Dettato). Clicca 'Aggiorna PC Locale (AI Pro)' in StemForge.",
         )
+
+    req_engine = (engine or "auto").strip().lower()
+    if req_engine == "auto" or req_engine not in available:
+        resolved_engine = available[0]
+    else:
+        resolved_engine = req_engine
 
     safe_ext = ext.lower().strip()
     if not safe_ext.startswith("."):
@@ -1706,8 +2046,14 @@ async def create_transcribe_job_raw(
         raise HTTPException(status_code=500, detail=f"Errore ricezione audio trascrizione: {exc}")
 
     now = time.time()
+    engine_name = (
+        "YourMT3+"
+        if resolved_engine == "yourmt3"
+        else "MR-MT3"
+        if resolved_engine == "mr_mt3"
+        else "Dettato AI"
+    )
     with _tx_jobs_lock:
-        # Keep only recent transcription job entries in memory
         if len(_tx_jobs_state) > 20:
             for old_id in list(_tx_jobs_state.keys())[:-10]:
                 if _tx_jobs_state[old_id].get("status") not in ("queued", "running"):
@@ -1716,11 +2062,11 @@ async def create_transcribe_job_raw(
             "jobId": job_id,
             "status": "queued",
             "stage": "queued",
-            "stageLabel": "Audio ricevuto: avvio Dettato AI sul PC Locale...",
+            "stageLabel": f"Audio ricevuto: avvio {engine_name} sul PC Locale...",
             "percent": 10,
             "startedAt": now,
             "updatedAt": now,
-            "engine": "dettato",
+            "engine": resolved_engine,
             "device": manager.device_info["device"],
             "result": None,
             "error": None,
@@ -1729,14 +2075,14 @@ async def create_transcribe_job_raw(
     manager.begin_job()
     threading.Thread(
         target=_run_transcribe_worker,
-        args=(input_path, job_id, job_dir),
+        args=(input_path, job_id, job_dir, resolved_engine),
         daemon=True,
     ).start()
 
     return {
         "jobId": job_id,
         "status": "queued",
-        "engine": "dettato",
+        "engine": resolved_engine,
         "device": manager.device_info["device"],
     }
 

@@ -2360,6 +2360,7 @@ export default function App() {
                         stemControls={stemControls}
                         clickSettings={clickSettings}
                         clickGenerated={clickGenerated}
+                        trackedBeats={trackedBeats}
                         currentTime={currentTime}
                         isPlaying={isPlaying}
                         ensureAudioContext={() => engine.ensureContext()}

@@ -147,10 +147,18 @@ if not "!PIP_ERR!"=="0" (
     exit /b 1
 )
 
-echo [INFO] Installazione motore AI trascrizione spartiti Dettato ^(Apache-2.0^)...
-"%VENV_PIP%" install --prefer-binary dettato
+echo [INFO] Installazione motore Transformer trascrizione spartiti YourMT3+ / MR-MT3 ^(PyPI^)...
+"%VENV_PIP%" install --prefer-binary mido mt3-infer
 if not !errorlevel! == 0 (
-    echo [AVVISO] Dettato AI non installato automaticamente; la separazione stem resta pienamente attiva.
+    echo [AVVISO] YourMT3+ non installato automaticamente; provo Dettato AI...
+) else (
+    echo [OK] YourMT3+ / MR-MT3 installato per trascrizione spartiti multi-strumento!
+)
+
+echo [INFO] Installazione motore AI trascrizione Dettato ^(GitHub ZIP, senza git^)...
+"%VENV_PIP%" install --prefer-binary "https://github.com/kobimusic/dettato/archive/refs/heads/main.zip"
+if not !errorlevel! == 0 (
+    echo [AVVISO] Dettato AI non installato automaticamente; restano attivi YourMT3+ e Basic Pitch.
 ) else (
     echo [OK] Dettato AI installato per trascrizione spartiti e tablatura pro!
 )

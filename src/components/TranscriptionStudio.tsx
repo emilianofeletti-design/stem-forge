@@ -68,7 +68,10 @@ import {
   transcribeVocalsToLyrics,
   type WhisperModelChoice,
 } from '../audio/lyricsTranscriber';
-import { quantizeTrackToMeasures } from '../audio/scoreQuantizer';
+import {
+  detectMusicalKey,
+  quantizeTrackToMeasures,
+} from '../audio/scoreQuantizer';
 import {
   exportLyricsToLrc,
   exportTracksToMidi,
@@ -80,13 +83,14 @@ import { ScoreQuickEditor } from './ScoreQuickEditor';
 import { playDrumPiecePreview, playMidiNotePreview } from '../audio/notePreviewSynth';
 
 type StudioWorkspaceLayout = 'split' | 'editor' | 'score';
-type TranscriptionEngineChoice = 'dettato' | 'browser';
+type TranscriptionEngineChoice = 'yourmt3' | 'dettato' | 'browser';
 
 interface TranscriptionStudioProps {
   track: SeparatedTrack;
   stemControls: Record<StemId, StemControlState>;
   clickSettings: ClickSettings;
   clickGenerated?: boolean;
+  trackedBeats?: number[];
   currentTime: number;
   isPlaying: boolean;
   ensureAudioContext: () => AudioContext;
@@ -115,6 +119,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   stemControls,
   clickSettings,
   clickGenerated = false,
+  trackedBeats = [],
   currentTime,
   isPlaying,
   ensureAudioContext,
@@ -146,7 +151,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   const [whisperModel, setWhisperModel] = useState<WhisperModelChoice>('tiny');
   const [editingLyrics, setEditingLyrics] = useState(false);
 
-  const [quantize, setQuantize] = useState<QuantizeGrid>(8);
+  const [quantize, setQuantize] = useState<QuantizeGrid>(16);
   const [sensitivity, setSensitivity] = useState<number>(0.55);
   const [styleProfile, setStyleProfile] = useState<TranscriptionStyleProfile>('auto');
   const [stereoFocus, setStereoFocus] = useState<StereoFocusMode>('full');
@@ -156,7 +161,11 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   const [selectedNoteId, setSelectedNoteId] = useState<string | null>(null);
   const [localExpanded, setLocalExpanded] = useState(false);
   const [engineChoice, setEngineChoice] = useState<TranscriptionEngineChoice>(() =>
-    serverHealth?.ok && serverHealth?.transcriptionReady ? 'dettato' : 'browser'
+    serverHealth?.ok && serverHealth?.yourmt3Ready
+      ? 'yourmt3'
+      : serverHealth?.ok && (serverHealth?.dettatoReady || serverHealth?.transcriptionReady)
+        ? 'dettato'
+        : 'browser'
   );
   const userTouchedEngineRef = useRef(false);
 
@@ -164,22 +173,37 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
   const [statusError, setStatusError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
-  const dettatoAvailable = Boolean(serverHealth?.ok && serverHealth?.transcriptionReady);
+  const yourmt3Available = Boolean(serverHealth?.ok && serverHealth?.yourmt3Ready);
+  const dettatoAvailable = Boolean(
+    serverHealth?.ok &&
+      (serverHealth?.dettatoReady ||
+        (serverHealth?.transcriptionReady && !serverHealth?.yourmt3Ready))
+  );
+  const anyLocalTxAvailable = yourmt3Available || dettatoAvailable;
   const lyricsServerReady = Boolean(serverHealth?.ok && serverHealth?.lyricsReady);
   const localServerNeedsProUpdate = Boolean(
     serverHealth?.ok &&
-      (!serverHealth?.transcriptionReady ||
+      (!serverHealth?.yourmt3Ready ||
         !serverHealth?.lyricsReady ||
         !serverHealth?.guitarSplitReady)
   );
   const activeEngine: TranscriptionEngineChoice =
-    dettatoAvailable && engineChoice === 'dettato' ? 'dettato' : 'browser';
+    engineChoice === 'yourmt3' && yourmt3Available
+      ? 'yourmt3'
+      : engineChoice === 'dettato' && dettatoAvailable
+        ? 'dettato'
+        : engineChoice !== 'browser' && yourmt3Available
+          ? 'yourmt3'
+          : engineChoice !== 'browser' && dettatoAvailable
+            ? 'dettato'
+            : 'browser';
 
   useEffect(() => {
-    if (dettatoAvailable && !userTouchedEngineRef.current) {
-      setEngineChoice('dettato');
+    if (!userTouchedEngineRef.current) {
+      if (yourmt3Available) setEngineChoice('yourmt3');
+      else if (dettatoAvailable) setEngineChoice('dettato');
     }
-  }, [dettatoAvailable]);
+  }, [yourmt3Available, dettatoAvailable]);
 
   const isExpanded = onToggleMaximized ? false : localExpanded;
 
@@ -222,6 +246,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
       bpm: activeBpm,
       timeSignature: clickSettings.timeSignature,
       beatOffsetSec: clickSettings.beatOffsetSec || track.beatOffset || 0,
+      trackedBeats,
       quantize,
     });
   }, [
@@ -232,8 +257,14 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
     activeBpm,
     clickSettings.timeSignature,
     clickSettings.beatOffsetSec,
+    trackedBeats,
     quantize,
   ]);
+
+  const detectedKey = useMemo(() => {
+    if (!activeTrackData || activeTrackData.instrument === 'drums') return null;
+    return detectMusicalKey(activeTrackData.notes);
+  }, [activeTrackData]);
 
   const selectedNote = useMemo(() => {
     if (!activeTrackData || !selectedNoteId) return null;
@@ -418,18 +449,19 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
 
       const ctx = ensureAudioContext();
 
-      if (activeEngine === 'dettato') {
+      if (activeEngine === 'yourmt3' || activeEngine === 'dettato') {
         const targetId: StemId | 'mix' = selectedTarget === 'all' ? 'mix' : selectedTarget;
         const ctrl = targetId === 'mix' ? null : stemControls[targetId];
         const stemLabel = targetId === 'mix' ? 'Brano Intero' : ctrl?.label ?? targetId;
 
-        const dettatoTracks = await transcribeWithLocalDettato({
+        const localTracks = await transcribeWithLocalDettato({
           track,
           targetId,
           label: stemLabel,
           color: ctrl?.color ?? '#E85D2A',
           ctx,
           serverUrl,
+          localEngine: activeEngine,
           sensitivity,
           styleProfile,
           stereoFocus,
@@ -440,13 +472,13 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
 
         setTranscribedTracks((prev) => {
           const next = { ...prev };
-          for (const td of dettatoTracks) {
+          for (const td of localTracks) {
             next[td.id] = td;
           }
           return next;
         });
-        if (dettatoTracks.length > 0) {
-          setViewedTrackId(dettatoTracks[0].id);
+        if (localTracks.length > 0) {
+          setViewedTrackId(localTracks[0].id);
         }
         setSelectedNoteId(null);
         return;
@@ -655,27 +687,46 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
             ))}
           </select>
 
-          {/* AI Transcription Engine Switcher: Dettato AI (Local PC Pro) vs Basic Pitch (Browser) */}
-          {dettatoAvailable && (
+          {/* AI Transcription Engine Switcher: YourMT3+ / Dettato AI (Local PC Pro) vs Basic Pitch (Browser) */}
+          {anyLocalTxAvailable && (
             <div
               className="flex items-center gap-0.5 rounded border border-[#10B981]/35 bg-[#1B1F26] p-0.5"
-              title="Dettato AI (PC Locale) separa e trascrive più chitarre e strumenti con precisione superiore"
+              title="Scegli il motore AI sul PC Locale: YourMT3+ (Transformer MoE per chitarre e multi-strumento) o Dettato AI"
             >
-              <button
-                type="button"
-                disabled={Boolean(progress)}
-                onClick={() => {
-                  userTouchedEngineRef.current = true;
-                  setEngineChoice('dettato');
-                }}
-                className={`rounded px-2 py-0.5 text-[10px] font-semibold transition-colors whitespace-nowrap ${
-                  activeEngine === 'dettato'
-                    ? 'bg-[#10B981] text-[#082018]'
-                    : 'text-[#AEB6C2] hover:text-white'
-                }`}
-              >
-                Dettato AI (PC)
-              </button>
+              {yourmt3Available && (
+                <button
+                  type="button"
+                  disabled={Boolean(progress)}
+                  onClick={() => {
+                    userTouchedEngineRef.current = true;
+                    setEngineChoice('yourmt3');
+                  }}
+                  className={`rounded px-2 py-0.5 text-[10px] font-semibold transition-colors whitespace-nowrap ${
+                    activeEngine === 'yourmt3'
+                      ? 'bg-[#10B981] text-[#082018]'
+                      : 'text-[#AEB6C2] hover:text-white'
+                  }`}
+                >
+                  YourMT3+ (PC)
+                </button>
+              )}
+              {dettatoAvailable && (
+                <button
+                  type="button"
+                  disabled={Boolean(progress)}
+                  onClick={() => {
+                    userTouchedEngineRef.current = true;
+                    setEngineChoice('dettato');
+                  }}
+                  className={`rounded px-2 py-0.5 text-[10px] font-semibold transition-colors whitespace-nowrap ${
+                    activeEngine === 'dettato'
+                      ? 'bg-[#10B981] text-[#082018]'
+                      : 'text-[#AEB6C2] hover:text-white'
+                  }`}
+                >
+                  Dettato AI (PC)
+                </button>
+              )}
               <button
                 type="button"
                 disabled={Boolean(progress)}
@@ -698,7 +749,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
             <button
               type="button"
               onClick={() => downloadStandaloneLocalInstaller(detectUserOs())}
-              title="Scarica l'installer aggiornato per attivare sul PC Locale: Separazione Chitarra Solista 4096-pt, Dettato AI e Faster-Whisper"
+              title="Scarica l'installer aggiornato per attivare sul PC Locale: YourMT3+ Transformer, Dettato AI, Separazione Chitarra Solista 4096-pt e Faster-Whisper"
               className="inline-flex h-7 items-center gap-1 rounded border border-[#10B981]/50 bg-[#10B981]/15 px-2.5 text-[11px] font-semibold text-[#6EE7B7] transition-colors hover:bg-[#10B981]/25 whitespace-nowrap"
             >
               <Download className="h-3 w-3" />
@@ -717,13 +768,17 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
             ) : (
               <Sparkles className="h-3.5 w-3.5" />
             )}
-            {activeEngine === 'dettato'
+            {activeEngine === 'yourmt3'
               ? selectedTarget === 'all'
-                ? 'Trascrivi Brano (Dettato AI)'
-                : 'Trascrivi con Dettato AI'
-              : selectedTarget === 'all'
-                ? 'Trascrivi Tutto'
-                : 'Trascrivi Traccia'}
+                ? 'Trascrivi Brano (YourMT3+)'
+                : 'Trascrivi con YourMT3+'
+              : activeEngine === 'dettato'
+                ? selectedTarget === 'all'
+                  ? 'Trascrivi Brano (Dettato AI)'
+                  : 'Trascrivi con Dettato AI'
+                : selectedTarget === 'all'
+                  ? 'Trascrivi Tutto'
+                  : 'Trascrivi Traccia'}
           </button>
 
           {/* Compact Live BPM & Time Signature Grid Controls */}
@@ -875,6 +930,7 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
                     bpm: activeBpm,
                     timeSignature: clickSettings.timeSignature,
                     beatOffsetSec: clickSettings.beatOffsetSec || track.beatOffset || 0,
+                    trackedBeats,
                     quantize,
                   })
                 }
@@ -1018,6 +1074,14 @@ export const TranscriptionStudio: React.FC<TranscriptionStudioProps> = ({
                   </button>
                 );
               })}
+              {detectedKey && (
+                <span
+                  title="Tonalità stimata automaticamente dalle note trascritte"
+                  className="ml-1 rounded border border-white/10 bg-[#1B1F26] px-2 py-0.5 font-mono text-[10px] text-[#FCD34D]"
+                >
+                  {detectedKey.label} ({detectedKey.shortLabel})
+                </span>
+              )}
             </div>
 
             {/* Live Non-Destructive Controls */}

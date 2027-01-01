@@ -26,7 +26,10 @@ import {
   type TranscriptionStyleProfile,
 } from '../types/transcription';
 import { loadOrFetchModelBytes } from './modelCache';
-import { transcribeAudioOnLocalServer } from './remoteBackend';
+import {
+  transcribeAudioOnLocalServer,
+  type LocalTranscriptionEngineId,
+} from './remoteBackend';
 
 const ORT_WASM_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
 
@@ -1956,6 +1959,7 @@ export async function transcribeWithLocalDettato(params: {
   ctx: AudioContext;
   serverUrl?: string;
   apiKey?: string;
+  localEngine?: LocalTranscriptionEngineId;
   sensitivity: number;
   styleProfile?: TranscriptionStyleProfile;
   stereoFocus?: StereoFocusMode;
@@ -1971,6 +1975,7 @@ export async function transcribeWithLocalDettato(params: {
     ctx,
     serverUrl,
     apiKey,
+    localEngine = 'auto',
     sensitivity,
     styleProfile = 'auto',
     stereoFocus = 'full',
@@ -1993,10 +1998,10 @@ export async function transcribeWithLocalDettato(params: {
     onProgress?.({
       label:
         stereoFocus === 'center'
-          ? 'Pre-isolamento spettrale Centro (Lead) prima di Dettato AI...'
+          ? 'Pre-isolamento spettrale Centro (Lead) prima dell’AI...'
           : stereoFocus === 'left'
-            ? 'Pre-isolamento spettrale Sinistra (L) prima di Dettato AI...'
-            : 'Pre-isolamento spettrale Destra (R) prima di Dettato AI...',
+            ? 'Pre-isolamento spettrale Sinistra (L) prima dell’AI...'
+            : 'Pre-isolamento spettrale Destra (R) prima dell’AI...',
       percent: 5,
     });
     audioToSend = await extractStereoFocusAudioBuffer(
@@ -2013,18 +2018,32 @@ export async function transcribeWithLocalDettato(params: {
     serverUrl,
     apiKey,
     audioBuffer: audioToSend,
+    engine: localEngine,
     onProgress,
     signal,
   });
 
+  const engineUsedTag: TranscribedTrackData['engineUsed'] =
+    response.engine === 'yourmt3'
+      ? 'yourmt3-local'
+      : response.engine === 'mr_mt3'
+        ? 'mr-mt3-local'
+        : 'dettato-local';
+  const engineDisplayName =
+    response.engine === 'yourmt3'
+      ? 'YourMT3+'
+      : response.engine === 'mr_mt3'
+        ? 'MR-MT3'
+        : 'Dettato AI';
+
   if (!response.tracks || response.tracks.length === 0) {
     return [
       {
-        id: targetId === 'mix' ? 'dettato-mix' : `${targetId}-dettato`,
-        label: `${label} (Dettato AI)`,
+        id: targetId === 'mix' ? `${response.engine}-mix` : `${targetId}-${response.engine}`,
+        label: `${label} (${engineDisplayName})`,
         color,
         instrument: fallbackInst,
-        engineUsed: 'dettato-local',
+        engineUsed: engineUsedTag,
         styleProfile,
         stereoFocus,
         fretboardZone,
@@ -2043,7 +2062,7 @@ export async function transcribeWithLocalDettato(params: {
       if (inst === 'drums') {
         const piece = mapGmDrumMidiToPiece(n.midi);
         return {
-          id: nextNoteId('det'),
+          id: nextNoteId('ai'),
           midi: DRUM_PIECE_META[piece].midi,
           drumPiece: piece,
           startSec: n.startSec,
@@ -2053,7 +2072,7 @@ export async function transcribeWithLocalDettato(params: {
         };
       }
       return {
-        id: nextNoteId('det'),
+        id: nextNoteId('ai'),
         midi: n.midi,
         startSec: n.startSec,
         durationSec: n.durationSec,
@@ -2082,11 +2101,11 @@ export async function transcribeWithLocalDettato(params: {
         : tr.name;
 
     return {
-      id: `dettato-${targetId}-${idx}`,
+      id: `${response.engine}-${targetId}-${idx}`,
       label: cleanLabel,
       color: trackColor,
       instrument: inst,
-      engineUsed: 'dettato-local',
+      engineUsed: engineUsedTag,
       styleProfile,
       stereoFocus,
       fretboardZone,
@@ -2097,7 +2116,7 @@ export async function transcribeWithLocalDettato(params: {
   });
 
   onProgress?.({
-    label: `Dettato AI completato (${out.length} ${out.length === 1 ? 'traccia' : 'tracce'} in ${response.elapsedSec}s)`,
+    label: `${engineDisplayName} completato (${out.length} ${out.length === 1 ? 'traccia' : 'tracce'} in ${response.elapsedSec}s)`,
     percent: 100,
   });
 

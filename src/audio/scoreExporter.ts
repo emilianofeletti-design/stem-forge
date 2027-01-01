@@ -13,7 +13,11 @@ import {
   type QuantizeGrid,
   type TranscribedTrackData,
 } from '../types/transcription';
-import { parseTimeSignature, quantizeTrackToMeasures } from './scoreQuantizer';
+import {
+  detectMusicalKey,
+  parseTimeSignature,
+  quantizeTrackToMeasures,
+} from './scoreQuantizer';
 import { triggerBlobDownload } from './wavExporter';
 
 function slugify(name: string): string {
@@ -259,6 +263,7 @@ export function exportTracksToMusicXml(params: {
   bpm: number;
   timeSignature: TimeSignature;
   beatOffsetSec: number;
+  trackedBeats?: number[];
   quantize: QuantizeGrid;
 }): void {
   const {
@@ -269,6 +274,7 @@ export function exportTracksToMusicXml(params: {
     bpm,
     timeSignature,
     beatOffsetSec,
+    trackedBeats,
     quantize,
   } = params;
 
@@ -284,6 +290,7 @@ export function exportTracksToMusicXml(params: {
     const isDrum = t.instrument === 'drums';
     const isBass = t.instrument === 'bass';
     const tuning = GUITAR_TUNINGS[t.tuningId];
+    const detectedKey = isDrum ? null : detectMusicalKey(t.notes);
 
     partListLines.push(
       `    <score-part id="${partId}">`,
@@ -298,6 +305,7 @@ export function exportTracksToMusicXml(params: {
       bpm: safeBpm,
       timeSignature,
       beatOffsetSec,
+      trackedBeats,
       quantize,
     });
 
@@ -309,7 +317,7 @@ export function exportTracksToMusicXml(params: {
       if (mIdx === 0) {
         mLines.push(`      <attributes>`);
         mLines.push(`        <divisions>4</divisions>`); // 4 divisions per quarter = 16th resolution
-        mLines.push(`        <key><fifths>0</fifths></key>`);
+        mLines.push(`        <key><fifths>${detectedKey ? detectedKey.fifths : 0}</fifths></key>`);
         mLines.push(
           `        <time><beats>${beatsPerMeasure}</beats><beat-type>${beatUnit}</beat-type></time>`
         );

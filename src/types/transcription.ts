@@ -160,7 +160,14 @@ export interface TranscribedTrackData {
   label: string;
   color: string;
   instrument: InstrumentProfile;
-  engineUsed: 'dettato-local' | 'basic-pitch-onnx' | 'drum-onset-dsp' | 'polyphonic-dsp' | 'manual';
+  engineUsed:
+    | 'yourmt3-local'
+    | 'mr-mt3-local'
+    | 'dettato-local'
+    | 'basic-pitch-onnx'
+    | 'drum-onset-dsp'
+    | 'polyphonic-dsp'
+    | 'manual';
   styleProfile?: TranscriptionStyleProfile;
   stereoFocus?: StereoFocusMode;
   fretboardZone?: FretboardZone;

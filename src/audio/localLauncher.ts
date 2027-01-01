@@ -208,10 +208,18 @@ function buildWindowsSelfContainedBat(): string {
     '    exit /b 1',
     ')',
     '',
-    'echo [INFO] Installazione motore AI trascrizione spartiti Dettato ^(Apache-2.0^)...',
-    '"%VENV_PIP%" install --prefer-binary dettato',
+    'echo [INFO] Installazione motore Transformer trascrizione spartiti YourMT3+ / MR-MT3 ^(PyPI^)...',
+    '"%VENV_PIP%" install --prefer-binary mido mt3-infer',
     'if not !errorlevel! == 0 (',
-    '    echo [AVVISO] Dettato AI non installato automaticamente; la separazione stem resta pienamente attiva.',
+    '    echo [AVVISO] YourMT3+ non installato automaticamente; provo Dettato AI...',
+    ') else (',
+    '    echo [OK] YourMT3+ / MR-MT3 installato per trascrizione spartiti multi-strumento!',
+    ')',
+    '',
+    'echo [INFO] Installazione motore AI trascrizione Dettato ^(GitHub ZIP, senza git^)...',
+    '"%VENV_PIP%" install --prefer-binary "https://github.com/kobimusic/dettato/archive/refs/heads/main.zip"',
+    'if not !errorlevel! == 0 (',
+    '    echo [AVVISO] Dettato AI non installato automaticamente; restano attivi YourMT3+ e Basic Pitch.',
     ') else (',
     '    echo [OK] Dettato AI installato per trascrizione spartiti e tablatura pro!',
     ')',
@@ -349,8 +357,10 @@ fi
 "$BASE/.venv/bin/pip" install --upgrade pip setuptools wheel >/dev/null 2>&1
 echo "[INFO] Installazione librerie AI precompilate (puo richiedere 3-5 minuti al primo avvio)..."
 "$BASE/.venv/bin/pip" install --prefer-binary fastapi "uvicorn[standard]" python-multipart soundfile numpy scipy yt-dlp "audio-separator[cpu]>=0.30.0"
-echo "[INFO] Installazione Dettato AI (trascrizione spartiti pro)..."
-"$BASE/.venv/bin/pip" install --prefer-binary dettato || echo "[AVVISO] Dettato AI non installato; la separazione stem resta attiva."
+echo "[INFO] Installazione YourMT3+ / MR-MT3 (trascrizione spartiti Transformer)..."
+"$BASE/.venv/bin/pip" install --prefer-binary mido mt3-infer || echo "[AVVISO] YourMT3+ non installato; provo Dettato AI."
+echo "[INFO] Installazione Dettato AI (GitHub ZIP)..."
+"$BASE/.venv/bin/pip" install --prefer-binary "https://github.com/kobimusic/dettato/archive/refs/heads/main.zip" || echo "[AVVISO] Dettato AI non installato; restano attivi YourMT3+ e separazione stem."
 echo "[INFO] Installazione Faster-Whisper (testo karaoke locale)..."
 "$BASE/.venv/bin/pip" install --prefer-binary faster-whisper || echo "[AVVISO] Faster-Whisper non installato; resta attivo Whisper nel browser."
 
@@ -488,8 +498,10 @@ else
   "$BASE/.venv/bin/pip" install --prefer-binary fastapi "uvicorn[standard]" python-multipart soundfile numpy scipy yt-dlp "audio-separator[cpu]>=0.30.0"
   DEFAULT_S1="UVR-MDX-NET-Voc_FT.onnx"
 fi
-echo "[INFO] Installazione Dettato AI (trascrizione spartiti pro)..."
-"$BASE/.venv/bin/pip" install --prefer-binary dettato || echo "[AVVISO] Dettato AI non installato; la separazione stem resta attiva."
+echo "[INFO] Installazione YourMT3+ / MR-MT3 (trascrizione spartiti Transformer)..."
+"$BASE/.venv/bin/pip" install --prefer-binary mido mt3-infer || echo "[AVVISO] YourMT3+ non installato; provo Dettato AI."
+echo "[INFO] Installazione Dettato AI (GitHub ZIP)..."
+"$BASE/.venv/bin/pip" install --prefer-binary "https://github.com/kobimusic/dettato/archive/refs/heads/main.zip" || echo "[AVVISO] Dettato AI non installato; restano attivi YourMT3+ e separazione stem."
 echo "[INFO] Installazione Faster-Whisper (testo karaoke locale)..."
 "$BASE/.venv/bin/pip" install --prefer-binary faster-whisper || echo "[AVVISO] Faster-Whisper non installato; resta attivo Whisper nel browser."
 
